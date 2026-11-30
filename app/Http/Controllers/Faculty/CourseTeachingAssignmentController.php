@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Faculty;
 
 use App\Http\Controllers\Controller;
+use App\Http\Middleware\AssignmentSemester;
 use App\Models\Course;
 use App\Models\Curriculum;
 use App\Models\Departments;
@@ -14,6 +15,8 @@ use App\Models\Semester;
 use App\Models\User;
 use App\Services\ScheduleHistoryRecorder;
 use App\Services\Scheduling\Department\CrossDepartmentApprovalGate;
+use App\Services\Scheduling\Schedule\InstructorAssignmentMeetings;
+use App\Services\Scheduling\Schedule\InstructorAssignmentWorkspace;
 use App\Services\Scheduling\Schedule\ScheduleAuthorizationService;
 use App\Services\Scheduling\Support\SchedulingPolicy;
 use App\Services\SystemNotificationService;
@@ -21,7 +24,6 @@ use App\Support\ApiCache;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Collection;
-use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 
 class CourseTeachingAssignmentController extends Controller
@@ -41,6 +43,7 @@ class CourseTeachingAssignmentController extends Controller
     public function __construct(
         private readonly SystemNotificationService $notifications,
         private readonly CrossDepartmentApprovalGate $approvalGate,
+        private readonly InstructorAssignmentWorkspace $instructorWorkspace,
         private readonly ScheduleAuthorizationService $authorization,
     ) {}
 
@@ -71,7 +74,7 @@ class CourseTeachingAssignmentController extends Controller
                 ->whereIn('id', $ids)
                 ->where(fn ($scope) => $scope->whereNull('program_id')->orWhereNotIn('program_id', $headManagedProgramIds))
                 ->pluck('id'));
-        $courses = $this->departmentCourses($departmentId, $curriculumIds, $activePeriod);
+        $courses = $activeSemester === null ? collect() : $this->departmentCourses($departmentId, $curriculumIds, $activePeriod);
         $headManagedCourseIds = $this->authorization->headManagedCourseIds($request, $courses->pluck('id')->map('intval')->all());
         $instructorClasses = $this->classesWithInstructor($courses->pluck('id')->map('intval')->all());
         $sectionAssignments = $this->sectionAssignments(
@@ -91,21 +94,33 @@ class CourseTeachingAssignmentController extends Controller
                 ->whereNull('section_teaching_program_id')
                 ->orWhereNotIn('section_teaching_program_id', $headManagedProgramIds)))
             ->distinct()->pluck('course_id')->map('intval');
-        $incoming = Course::query()->with(['department', 'teachingDepartment', 'teachingProgram', 'teachingSourceProgram', 'program'])
+        $incomingRowsByCourse = collect();
+        if ($activeSemester !== null) {
+            $semesterId = (int) $activeSemester->id;
+            $rows = $this->instructorWorkspace->query($semesterId, $departmentId, $programId)
+                ->delegatedTo($departmentId)->with(['course', 'section', 'faculty:id'])->get();
+            $visible = $this->instructorWorkspace->visible($request, $rows, $departmentId, $semesterId);
+            $incomingRowsByCourse = $this->instructorWorkspace->incoming($visible, $departmentId)->groupBy('course_id');
+        }
+        $incoming = $activeSemester === null ? collect() : Course::query()->with(['department', 'teachingDepartment', 'teachingProgram', 'teachingSourceProgram', 'program'])
             ->where('status', 'active')
-            ->where(fn ($handed) => $handed->delegatedTo($departmentId, $programId)->orWhereIn('courses.id', $sectionLevelCourseIds))
-            ->when($headManagedProgramIds !== [], fn ($query) => $query->where(fn ($scope) => $scope
-                ->whereNull('teaching_program_id')
-                ->orWhereNotIn('teaching_program_id', $headManagedProgramIds)))
+            ->where(fn ($handed) => $handed
+                ->where(fn ($catalog) => $catalog->delegatedTo($departmentId, $programId)
+                    ->when($programId !== null, fn ($scope) => $scope->where('teaching_program_id', $programId))
+                    ->when($headManagedProgramIds !== [], fn ($query) => $query->where(fn ($scope) => $scope
+                        ->whereNull('teaching_program_id')->orWhereNotIn('teaching_program_id', $headManagedProgramIds))))
+                ->orWhereIn('courses.id', $sectionLevelCourseIds->merge($incomingRowsByCourse->keys())->unique()))
             ->when($activePeriod !== null, fn ($query) => $query->whereIn(
                 'courses.id',
                 $this->coursesPlacedInSemester($activePeriod),
             ))
-            ->orderBy('course_code')->get()->map(fn (Course $course): array => $this->presentIncoming($course, $departmentId))->values();
+            ->orderBy('course_code')->get()->map(fn (Course $course): array => $this->presentIncoming(
+                $course, $departmentId, $incomingRowsByCourse->get($course->id, collect()),
+            ))->values();
 
         return response()->json([
             'current_department_id' => $departmentId,
-            'cross_department_unlocked' => $this->approvalGate->isOpenFor($request->user()),
+            'cross_department_unlocked' => $this->approvalGate->isOpenFor($request->user(), $activeSemester?->id),
             'assignment_restrictions' => $this->targetRestrictions($request->user()),
             'has_active_curriculum' => $curriculumIds->isNotEmpty(),
             'active_semester' => $activeSemester === null ? null : [
@@ -146,16 +161,16 @@ class CourseTeachingAssignmentController extends Controller
 
     private function activeSemester(): ?Semester
     {
-        $locked = request()->attributes->get('course_assignment_semester');
+        $locked = request()->attributes->get(AssignmentSemester::ATTRIBUTE);
         if ($locked instanceof Semester) {
             return $locked;
         }
 
-        return Cache::remember(
-            ApiCache::key('semesters.active'),
-            ApiCache::LOOKUP_TTL_SECONDS,
-            fn () => Semester::query()->where('is_active', true)->first(),
-        );
+        if (! request()->attributes->has('active_semester')) {
+            request()->attributes->set('active_semester', Semester::current());
+        }
+
+        return request()->attributes->get('active_semester');
     }
 
     private static function pivotSemester(?string $semesterPeriod): ?int
@@ -480,7 +495,7 @@ class CourseTeachingAssignmentController extends Controller
             return $own;
         }
 
-        if ($locked = $this->refuseIfInstructorAssigned($course, $teachingDepartmentId)) {
+        if ($locked = $this->refuseIfInstructorAssigned($course, $teachingDepartmentId, $teachingProgramId)) {
             return $locked;
         }
 
@@ -528,12 +543,12 @@ class CourseTeachingAssignmentController extends Controller
         }
         $instructorClasses = $this->classesWithInstructor($courses->pluck('id')->map('intval')->all());
         $locked = $courses->filter(fn (Course $course): bool => ($instructorClasses[(int) $course->id] ?? 0) > 0
-            && $this->effectiveTeachingDepartmentId($course, $targetId) !== $this->effectiveTeachingDepartmentId($course, $this->storedTeachingDepartmentId($course)));
+            && $this->teachingTargetChanges($course, $targetId, $targetProgramId));
         if ($locked->isNotEmpty()) {
             $codes = $locked->pluck('course_code')->sort()->values()->implode(', ');
 
             return response()->json([
-                'message' => "{$codes} already ".($locked->count() === 1 ? 'has' : 'have').' an instructor assigned this semester, so another department cannot be assigned to teach '.($locked->count() === 1 ? 'it' : 'them').'. Remove those instructor assignments first.',
+                'message' => "{$codes} already ".($locked->count() === 1 ? 'has' : 'have').' an instructor assigned this semester. Remove those instructor assignments before changing the teaching assignment.',
                 'locked_course_ids' => $locked->pluck('id')->map('intval')->values()->all(),
             ], 422);
         }
@@ -553,17 +568,25 @@ class CourseTeachingAssignmentController extends Controller
         $changedCourses = $courses->filter(fn (Course $course): bool => $course->wasChanged(['teaching_department_id', 'teaching_program_id', 'teaching_source_program_id']));
         $count = $changedCourses->count();
         if ($count > 0) {
+            $semesterId = (int) $request->attributes->get(AssignmentSemester::ATTRIBUTE)->id;
+            $waiting = $this->coursesWaitingForApproval($changedCourses->modelKeys(), $targetId, $targetProgramId, $semesterId);
+            $allWaiting = count($waiting) === $count;
+            $availability = match (true) {
+                $allWaiting => CrossDepartmentApprovalGate::INCOMING_MESSAGE,
+                $waiting !== [] => 'Approved offerings are available in Cross-Department. The rest are awaiting final VPAA approval.',
+                default => 'View Cross-Department.',
+            };
             $this->notifications->notifyRoles(
                 ['secretary', 'program_head'],
                 'incoming_cross_department_courses',
                 'Cross-department courses assigned',
-                "{$source} assigned {$count} course".($count === 1 ? '' : 's')." to {$target}. View Cross-Department.",
+                "{$source} assigned {$count} course".($count === 1 ? '' : 's')." to {$target}. {$availability}",
                 $actor,
                 $targetId,
-                $this->activeSemester()?->id,
+                $semesterId,
                 null,
-                ['course_ids' => $changedCourses->pluck('id')->values()->all(), 'source_department_id' => $actor?->department_id, 'teaching_department_id' => $targetId, 'teaching_program_id' => $targetProgramId],
-                $targetProgramId === null ? null : [$targetProgramId],
+                ['course_ids' => $changedCourses->modelKeys(), 'source_department_id' => $actor?->department_id,
+                    'teaching_department_id' => $targetId, 'teaching_program_id' => $targetProgramId, 'awaiting_vpaa_approval' => $allWaiting],
             );
         }
 
@@ -583,7 +606,7 @@ class CourseTeachingAssignmentController extends Controller
             return $headManaged;
         }
 
-        if ($locked = $this->refuseIfInstructorAssigned($course, null)) {
+        if ($locked = $this->refuseIfInstructorAssigned($course, null, null)) {
             return $locked;
         }
 
@@ -618,7 +641,7 @@ class CourseTeachingAssignmentController extends Controller
         $instructorClasses = $this->classesWithInstructor($courses->pluck('id')->map('intval')->all());
         [$locked, $removable] = $courses->partition(
             fn (Course $course): bool => ($instructorClasses[(int) $course->id] ?? 0) > 0
-                && $this->effectiveTeachingDepartmentId($course, null) !== $this->effectiveTeachingDepartmentId($course, $this->storedTeachingDepartmentId($course))
+                && $this->teachingTargetChanges($course, null, null)
         );
 
         DB::transaction(fn () => $removable->each(fn (Course $course) => $course->update([
@@ -698,9 +721,7 @@ class CourseTeachingAssignmentController extends Controller
                 'source_department_id' => $actor?->department_id,
                 'teaching_department_id' => $targetId,
                 'teaching_program_id' => $targetProgramId,
-                'program_ids' => $targetProgramId === null ? null : [$targetProgramId],
             ],
-            $targetProgramId === null ? null : [$targetProgramId],
         );
 
         return response()->json([
@@ -925,21 +946,25 @@ class CourseTeachingAssignmentController extends Controller
             ->all();
     }
 
-    private function storedTeachingDepartmentId(Course $course): ?int
+    private function teachingTargetChanges(Course $course, ?int $teachingDepartmentId, ?int $teachingProgramId): bool
     {
-        return $course->teaching_department_id === null ? null : (int) $course->teaching_department_id;
+        $currentDepartment = $course->teaching_department_id ?? $course->department_id;
+        $requestedDepartment = $teachingDepartmentId ?? $course->department_id;
+        if ((int) $currentDepartment !== (int) $requestedDepartment) {
+            return true;
+        }
+
+        // Removing a delegation restores a major's owning program when it has one.
+        $requestedCourse = clone $course;
+        $requestedCourse->teaching_department_id = $teachingDepartmentId;
+        $requestedCourse->teaching_program_id = $teachingProgramId;
+
+        return SchedulingPolicy::requiredTeachingProgramId($course) !== SchedulingPolicy::requiredTeachingProgramId($requestedCourse);
     }
 
-    private function effectiveTeachingDepartmentId(Course $course, ?int $override): ?int
+    private function refuseIfInstructorAssigned(Course $course, ?int $teachingDepartmentId, ?int $teachingProgramId): ?JsonResponse
     {
-        return $override ?? ($course->department_id === null ? null : (int) $course->department_id);
-    }
-
-    private function refuseIfInstructorAssigned(Course $course, ?int $teachingDepartmentId): ?JsonResponse
-    {
-        $unchanged = $this->effectiveTeachingDepartmentId($course, $teachingDepartmentId)
-            === $this->effectiveTeachingDepartmentId($course, $this->storedTeachingDepartmentId($course));
-        if ($unchanged) {
+        if (! $this->teachingTargetChanges($course, $teachingDepartmentId, $teachingProgramId)) {
             return null;
         }
 
@@ -949,7 +974,7 @@ class CourseTeachingAssignmentController extends Controller
         }
 
         return response()->json([
-            'message' => "{$course->course_code} already has an instructor assigned in {$classes} ".($classes === 1 ? 'class' : 'classes').' this semester, so another department cannot be assigned to teach it. Remove those instructor assignments first.',
+            'message' => "{$course->course_code} already has an instructor assigned in {$classes} ".($classes === 1 ? 'class' : 'classes').' this semester. Remove those instructor assignments before changing who teaches this course.',
             'instructor_assigned_classes' => $classes,
         ], 422);
     }
@@ -967,28 +992,47 @@ class CourseTeachingAssignmentController extends Controller
             $course->load(['department', 'teachingDepartment', 'teachingProgram', 'teachingSourceProgram']);
             $source = $this->sourceLabel(collect([$course]), $actor);
             $target = $course->teachingProgram?->shortLabel() ?? $course->teachingDepartment?->department_name;
+            $semesterId = $this->activeSemester()?->id;
+            $waiting = $semesterId !== null
+                && $this->coursesWaitingForApproval([(int) $course->id], $teachingDepartmentId, $teachingProgramId, (int) $semesterId) !== [];
+            $availability = $waiting ? ' '.CrossDepartmentApprovalGate::INCOMING_MESSAGE : '';
             $this->notifications->notifyRoles(
                 ['secretary', 'program_head'],
                 'incoming_cross_department_course',
                 'Cross-department course assigned',
-                "{$source} assigned {$course->course_code} to {$target}.",
+                "{$source} assigned {$course->course_code} to {$target}.{$availability}",
                 $actor,
                 $teachingDepartmentId,
-                $this->activeSemester()?->id,
+                $semesterId,
                 null,
                 [
                     'course_id' => $course->id,
                     'course_code' => $course->course_code,
                     'source_department_id' => $course->department_id,
                     'teaching_department_id' => $teachingDepartmentId,
+                    'teaching_program_id' => $teachingProgramId,
+                    'awaiting_vpaa_approval' => $waiting,
                 ],
-                $teachingProgramId === null ? null : [$teachingProgramId],
             );
         }
 
         ApiCache::forgetGroups(['instructor_assignments.index', 'courses.index', 'initial.data']);
 
         $course->load(['department', 'teachingDepartment', 'teachingProgram', 'program']);
+    }
+
+    /** @param list<int> $courseIds @return list<int> */
+    private function coursesWaitingForApproval(array $courseIds, int $receivingDepartmentId, ?int $receivingProgramId, int $semesterId): array
+    {
+        $rows = Schedule::query()->where('semester_id', $semesterId)->whereIn('course_id', $courseIds)
+            ->followsCourseDelegation()->with('section')->get()
+            ->filter(fn (Schedule $row): bool => (int) $row->department_id !== $receivingDepartmentId
+                || ($receivingProgramId !== null && (int) ($row->section?->program_id ?? $row->program_id) !== $receivingProgramId));
+        $unapproved = array_fill_keys($this->approvalGate->unapprovedIncomingIds($rows, $receivingDepartmentId, $semesterId), true);
+        $ready = $rows->filter(fn (Schedule $row): bool => ! isset($unapproved[$row->id])
+            && in_array($row->status, SchedulingPolicy::INSTRUCTOR_ASSIGNED_STATUSES, true))->pluck('course_id');
+
+        return $rows->pluck('course_id')->unique()->diff($ready)->map('intval')->values()->all();
     }
 
     /**
@@ -1188,21 +1232,18 @@ class CourseTeachingAssignmentController extends Controller
             'curriculum_program_code' => $course->getAttribute('curriculum_program_code'),
             'curriculum_program_name' => $course->getAttribute('curriculum_program_name'),
             'curriculum_program_major' => $course->getAttribute('curriculum_program_major'),
-            'delegable' => SchedulingPolicy::isDelegableCourse($course),
+            // Both categories support delegation. The destination and actor determine eligibility.
+            'delegable' => true,
             'is_major' => SchedulingPolicy::isMajorCourse($course),
             'instructor_assigned_classes' => $instructorAssignedClasses,
             'effective_teaching_department_id' => SchedulingPolicy::assignedTeachingDepartmentId($course),
         ];
     }
 
-    private function presentIncoming(Course $course, int $departmentId): array
+    /** @param Collection<int, Schedule> $rows */
+    private function presentIncoming(Course $course, int $departmentId, Collection $rows): array
     {
-        // Only the classes this department teaches now, decided per class: a section it returned
-        // is gone, a returned section handed here on its own counts.
-        $scheduleQuery = $course->schedules()->whereHas('academicSemester', fn ($query) => $query->where('is_active', true))
-            ->delegatedTo($departmentId);
-        $scheduleCount = (clone $scheduleQuery)->count();
-        $unassignedCount = (clone $scheduleQuery)->whereDoesntHave('faculty')->count();
+        $pendingClasses = $this->instructorWorkspace->pendingClassCount($rows);
 
         return [
             'id' => (int) $course->id, 'course_code' => $course->course_code, 'course_name' => $course->course_name,
@@ -1210,11 +1251,15 @@ class CourseTeachingAssignmentController extends Controller
             'source_department_code' => $course->department?->department_code, 'source_department_name' => $course->department?->department_name,
             'source_program_id' => $course->teaching_source_program_id === null ? null : (int) $course->teaching_source_program_id,
             'source_program_label' => $course->teachingSourceProgram?->shortLabel(),
-            'teaching_department_id' => (int) $course->teaching_department_id, 'year_level' => $course->year_level === null ? null : (int) $course->year_level,
-            'units' => $course->units, 'assignment_status' => $scheduleCount === 0 ? 'Awaiting schedule' : ($unassignedCount > 0 ? 'Instructor assignment pending' : 'Ready for teaching'),
-            'schedule_count' => $scheduleCount,
+            'teaching_department_id' => $departmentId, 'year_level' => $course->year_level === null ? null : (int) $course->year_level,
+            'units' => $course->units, 'assignment_status' => $rows->isEmpty() ? 'Awaiting schedule' : ($pendingClasses > 0 ? 'Instructor assignment pending' : 'Ready for teaching'),
+            'schedule_count' => $rows->count(),
+            'class_count' => $rows->unique(InstructorAssignmentMeetings::classKey(...))->count(),
+            'pending_class_count' => $pendingClasses,
             // Handed here section by section rather than as a whole course.
-            'section_level' => (int) ($course->teaching_department_id ?? 0) !== $departmentId,
+            'section_level' => $rows->isEmpty()
+                ? (int) ($course->teaching_department_id ?? 0) !== $departmentId
+                : $rows->every(fn (Schedule $row): bool => SchedulingPolicy::isDetachedClass($row)),
         ];
     }
 }

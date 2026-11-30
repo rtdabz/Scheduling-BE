@@ -6,6 +6,7 @@ namespace App\Services\Scheduling\Schedule;
 
 use App\Models\Course;
 use App\Models\Curriculum;
+use App\Models\Faculty;
 use App\Models\Program;
 use App\Models\Schedule;
 use App\Models\Sections;
@@ -18,6 +19,8 @@ use Illuminate\Support\Facades\DB;
 
 final class ScheduleAuthorizationService
 {
+    public const INSTRUCTOR_PROGRAM_FORBIDDEN_MESSAGE = 'Program Heads can only assign instructors from their assigned program.';
+
     public function departmentHasProgram(int $departmentId): bool
     {
         return Program::query()->where('department_id', $departmentId)->exists();
@@ -80,6 +83,19 @@ final class ScheduleAuthorizationService
         $scope = $this->programScope($request);
 
         return $scope === null || ($programId !== null && $programId !== '' && $scope === (int) $programId);
+    }
+
+    /** @param iterable<int|null> $facultyIds */
+    public function instructorIdsBelongToProgram(Request $request, iterable $facultyIds): bool
+    {
+        $programId = $this->programScope($request);
+        if ($programId === null) {
+            return true;
+        }
+
+        $ids = $this->normalizeIds(collect($facultyIds)->all());
+
+        return $ids === [] || Faculty::query()->whereKey($ids)->where('program_id', $programId)->count() === count($ids);
     }
 
     public function scopeCurriculaToProgram(EloquentBuilder $curricula, Request $request): EloquentBuilder

@@ -19,6 +19,28 @@ class SectionNameUniquenessTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_stale_and_missing_active_semesters_cannot_create_sections(): void
+    {
+        $fixture = $this->fixture();
+        $previous = $fixture['semester'];
+        $next = Semester::create(['academic_year' => '2026-2027', 'semester' => '2nd', 'is_active' => true]);
+        $section = $this->payload($fixture, 'BSIT 1C');
+        $expectPrevious = ['expected_active_semester_id' => $previous->id];
+
+        $this->actingAs($fixture['secretary'])->postJson('/api/sections', $section + $expectPrevious)->assertConflict();
+        $this->postJson('/api/sections/batch', ['sections' => [$section]] + $expectPrevious)->assertConflict();
+        $this->assertDatabaseCount('sections', 0);
+
+        $this->postJson('/api/sections/batch', ['sections' => [$section], 'expected_active_semester_id' => $next->id])
+            ->assertCreated()->assertJsonPath('sections.0.semester_id', $next->id);
+        $next->update(['is_active' => false]);
+
+        $other = $this->payload($fixture, 'BSIT 1D');
+        $this->postJson('/api/sections', $other)->assertUnprocessable();
+        $this->postJson('/api/sections/batch', ['sections' => [$other]])->assertUnprocessable();
+        $this->assertDatabaseCount('sections', 1);
+    }
+
     public function test_a_section_cannot_reuse_a_live_name_in_the_same_department_and_semester(): void
     {
         $fixture = $this->fixture();

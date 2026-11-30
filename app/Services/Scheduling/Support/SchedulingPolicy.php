@@ -1812,6 +1812,37 @@ final class SchedulingPolicy
         };
     }
 
+    public static function instructorAssignmentEditError(Schedule $schedule, ?int $requestedFacultyId, bool $allowRetainedRemoval = false): ?string
+    {
+        $stageError = self::instructorAssignmentCompletionError($schedule);
+        if ($schedule->status === 'finalized' || ($requestedFacultyId === null && ! $allowRetainedRemoval)) {
+            return $stageError;
+        }
+
+        // Local timetable editors may clear a retained instructor before approval.
+        $currentFacultyId = $schedule->faculty_id === null ? null : (int) $schedule->faculty_id;
+        if ($requestedFacultyId === null || $requestedFacultyId === $currentFacultyId) {
+            return null;
+        }
+
+        if ($schedule->faculty_assignment_done) {
+            return 'Instructor assignments are marked done. Choose Edit Assignments before changing them.';
+        }
+
+        return $stageError;
+    }
+
+    public static function instructorAssignmentCompletionError(Schedule $schedule): ?string
+    {
+        if (in_array($schedule->status, self::INSTRUCTOR_ASSIGNABLE_STATUSES, true)) {
+            return null;
+        }
+
+        return $schedule->status === 'finalized'
+            ? 'A finalized schedule cannot be reassigned.'
+            : 'Instructor assignment is available only after VPAA approval.';
+    }
+
     /** The department that assigns this class's instructor (the same rule everywhere). */
     public static function scheduleTeachingDepartmentId(Schedule $schedule): ?int
     {
@@ -1836,11 +1867,6 @@ final class SchedulingPolicy
         }
 
         return null;
-    }
-
-    public static function isDelegableCourse(Course $course): bool
-    {
-        return ! self::isMajorCourse($course);
     }
 
     /** @param Course|array<string, mixed> $course */

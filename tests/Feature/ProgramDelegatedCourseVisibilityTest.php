@@ -15,6 +15,7 @@ use App\Models\User;
 use App\Services\Scheduling\Generation\GenerationCourseSelection;
 use App\Services\Scheduling\Schedule\DelegatedCourseSchedules;
 use App\Services\Scheduling\Schedule\ProgramCourseVisibility;
+use App\Support\ApiCache;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Request;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -270,6 +271,67 @@ class ProgramDelegatedCourseVisibilityTest extends TestCase
         $this->assertContains($f['handed']->id, array_column($data->json('courses'), 'id'));
     }
 
+    public function test_single_save_cannot_move_a_staffed_course_to_another_program_in_the_same_college(): void
+    {
+        $f = $this->fixture();
+        $other = Program::create(['department_id' => $f['department']->id, 'code' => 'NEW', 'name' => 'New program']);
+        $this->actingAs($f['targetHead'])->patchJson('/api/instructor-assignments/'.$f['row']->id, [
+            'faculty_id' => $f['targetFaculty']->id,
+        ])->assertOk();
+
+        $url = '/api/course-teaching-assignments/'.$f['handed']->id;
+        $payload = ['teaching_department_id' => $f['department']->id, 'expected_active_semester_id' => $f['semester']->id];
+        $this->actingAs($f['sourceHead'])->patchJson($url, $payload + ['teaching_program_id' => $f['target']->id])->assertOk();
+        $this->patchJson($url, $payload + ['teaching_program_id' => $other->id])
+            ->assertUnprocessable()->assertJsonPath('instructor_assigned_classes', 1);
+
+        $this->assertDatabaseHas('course_teaching_assignments', [
+            'course_id' => $f['handed']->id, 'semester_id' => $f['semester']->id, 'teaching_program_id' => $f['target']->id,
+        ]);
+        $this->assertSame($f['targetFaculty']->id, $f['row']->refresh()->faculty_id);
+    }
+
+    public function test_batch_save_refuses_a_staffed_program_change_without_moving_other_courses(): void
+    {
+        $f = $this->fixture();
+        $other = Program::create(['department_id' => $f['department']->id, 'code' => 'NEW', 'name' => 'New program']);
+        $f['row']->update(['faculty_id' => $f['targetFaculty']->id]);
+
+        $payload = [
+            'course_ids' => [$f['handed']->id, $f['plain']->id],
+            'teaching_department_id' => $f['department']->id,
+            'teaching_program_id' => $other->id,
+            'expected_active_semester_id' => $f['semester']->id,
+        ];
+        $this->actingAs($f['sourceHead'])->postJson('/api/course-teaching-assignments/batch', $payload)
+            ->assertUnprocessable()->assertJsonPath('locked_course_ids', [$f['handed']->id]);
+        $this->assertSame($f['target']->id, $f['handed']->refresh()->teaching_program_id);
+        $this->assertNull($f['plain']->refresh()->teaching_program_id);
+
+        $f['row']->update(['faculty_id' => null]);
+        $this->postJson('/api/course-teaching-assignments/batch', $payload)->assertOk();
+        $this->assertSame($other->id, $f['handed']->refresh()->teaching_program_id);
+        $this->assertSame($other->id, $f['plain']->refresh()->teaching_program_id);
+    }
+
+    public function test_removing_a_staffed_same_college_program_delegation_is_refused(): void
+    {
+        $f = $this->fixture();
+        $f['row']->update(['faculty_id' => $f['targetFaculty']->id]);
+        $f['plain']->update(['teaching_department_id' => $f['department']->id, 'teaching_program_id' => $f['target']->id]);
+
+        $url = '/api/course-teaching-assignments/'.$f['handed']->id;
+        $this->actingAs($f['sourceHead'])->patchJson($url, ['teaching_department_id' => null])
+            ->assertUnprocessable()->assertJsonPath('instructor_assigned_classes', 1);
+        $this->deleteJson($url)->assertUnprocessable()->assertJsonPath('instructor_assigned_classes', 1);
+        $this->postJson('/api/course-teaching-assignments/batch-remove', ['course_ids' => [$f['handed']->id, $f['plain']->id]])
+            ->assertOk()->assertJsonPath('locked_course_ids', [$f['handed']->id])->assertJsonPath('course_ids', [$f['plain']->id]);
+
+        $this->assertSame($f['target']->id, $f['handed']->refresh()->teaching_program_id);
+        $this->assertSame($f['targetFaculty']->id, $f['row']->refresh()->faculty_id);
+        $this->assertNull($f['plain']->refresh()->teaching_program_id);
+    }
+
     public function test_only_the_requested_semesters_delegation_is_used(): void
     {
         $f = $this->fixture();
@@ -371,6 +433,112 @@ class ProgramDelegatedCourseVisibilityTest extends TestCase
         $this->actingAs($f['sourceHead'])->patchJson('/api/instructor-assignments/'.$incoming->id, ['faculty_id' => null])->assertOk();
         $this->assertNull($incoming->fresh()->faculty_id);
         $this->assertSame($f['targetFaculty']->id, (int) $bscd->fresh()->faculty_id);
+    }
+
+    public static function localMinorOwners(): array
+    {
+        return [
+            'program-owned minor' => [false],
+            'shared minor' => [true],
+        ];
+    }
+
+    #[DataProvider('localMinorOwners')]
+    public function test_a_program_head_can_assign_and_clear_local_minors_with_the_same_scope_in_each_workflow(bool $shared): void
+    {
+        $f = $this->fixture();
+        if ($shared) {
+            $f['plain']->update(['department_id' => null, 'program_id' => null]);
+        }
+        $minor = $f['row']->replicate()->fill(['course_id' => $f['plain']->id, 'day' => 'Tuesday']);
+        $minor->save();
+        $ownFaculty = $f['targetFaculty']->replicate()->fill(['program_id' => $f['source']->id]);
+        $ownFaculty->save();
+
+        $endpoint = "/api/instructor-assignments/{$minor->id}";
+        $bulk = ['assignments' => [['schedule_ids' => [$minor->id], 'faculty_id' => $ownFaculty->id]]];
+        $this->actingAs($f['targetHead'])->patchJson($endpoint, ['faculty_id' => null])->assertForbidden();
+        $this->patchJson('/api/schedules/batch-faculty', $bulk)->assertForbidden();
+        $this->assertNotContains($minor->id, array_column($this->getJson('/api/instructor-assignments')->json('schedules'), 'id'));
+
+        $this->actingAs($f['sourceHead'])->patchJson($endpoint, ['faculty_id' => $f['targetFaculty']->id])->assertUnprocessable();
+        $this->putJson("/api/schedules/{$minor->id}", ['faculty_id' => $f['targetFaculty']->id])->assertUnprocessable();
+        $this->assertContains($minor->id, array_column($this->getJson('/api/instructor-assignments')->json('schedules'), 'id'));
+        $initialData = $this->getJson('/api/initial-data')->assertOk();
+        $this->assertTrue(collect($initialData->json('schedules'))->firstWhere('id', $minor->id)['instructor_assignment_visible']);
+        $this->patchJson($endpoint, ['faculty_id' => $ownFaculty->id])->assertOk();
+        $this->assertEquals($ownFaculty->id, $minor->fresh()->faculty_id);
+        $this->patchJson($endpoint, ['faculty_id' => null])->assertOk();
+        $this->assertNull($minor->fresh()->faculty_id);
+        $this->patchJson('/api/schedules/batch-faculty', $bulk)->assertOk();
+        $this->assertEquals($ownFaculty->id, $minor->fresh()->faculty_id);
+        $this->deleteJson("/api/instructor-assignments/sections/{$f['sourceSection']->id}")->assertOk();
+        $this->assertNull($minor->fresh()->faculty_id);
+    }
+
+    public function test_department_only_incoming_minors_are_staffed_by_the_office_even_when_the_course_has_an_owner(): void
+    {
+        $f = $this->fixture();
+        $offering = Departments::create(['department_name' => 'Engineering', 'department_code' => 'COE']);
+        $offeringProgram = Program::create(['department_id' => $offering->id, 'code' => 'BSCE', 'name' => 'BSCE']);
+        $section = $f['sourceSection']->replicate()->fill([
+            'department_id' => $offering->id, 'program_id' => $offeringProgram->id, 'section_name' => 'BSCE 1A',
+        ]);
+        $section->save();
+        $f['plain']->update(['teaching_department_id' => $f['department']->id, 'teaching_program_id' => null]);
+        $row = $f['row']->replicate()->fill([
+            'department_id' => $offering->id, 'program_id' => $offeringProgram->id,
+            'section_id' => $section->id, 'course_id' => $f['plain']->id,
+        ]);
+        $row->save();
+
+        $endpoint = "/api/instructor-assignments/{$row->id}";
+        $listed = $this->actingAs($f['sourceHead'])->getJson('/api/instructor-assignments')->assertOk();
+        $this->assertNotContains($row->id, array_column($listed->json('schedules'), 'id'));
+        $this->patchJson($endpoint, ['faculty_id' => null])->assertForbidden();
+        $this->patchJson('/api/schedules/batch-faculty', [
+            'assignments' => [['schedule_ids' => [$row->id], 'faculty_id' => null]],
+        ])->assertForbidden();
+
+        $listed = $this->actingAs($f['office'])->getJson('/api/instructor-assignments')->assertOk();
+        $this->assertContains($row->id, array_column($listed->json('schedules'), 'id'));
+        $this->patchJson($endpoint, ['faculty_id' => $f['targetFaculty']->id])->assertOk();
+    }
+
+    public function test_return_capability_distinguishes_explicit_delegation_from_implicit_teaching_and_checks_every_meeting(): void
+    {
+        $f = $this->fixture();
+        $f['targetCourse']->update(['course_category' => 'major']);
+        $implicit = $f['row']->replicate()->fill(['course_id' => $f['targetCourse']->id, 'day' => 'Tuesday']);
+        $implicit->save();
+        $targetSection = Sections::query()->where('program_id', $f['target']->id)->firstOrFail();
+        $local = $f['row']->replicate()->fill(['section_id' => $targetSection->id, 'program_id' => $f['target']->id]);
+        $local->save();
+        $underReview = $f['row']->replicate()->fill(['day' => 'Wednesday', 'status' => 'approved_by_dean']);
+        $underReview->save();
+
+        $this->actingAs($f['targetHead']);
+        $list = fn () => collect($this->getJson('/api/instructor-assignments')->assertOk()->json('schedules'))->keyBy('id');
+        $initial = $list();
+        $this->assertFalse($initial[$implicit->id]['instructor_assignment_returnable']);
+        $this->assertFalse($initial[$local->id]['instructor_assignment_returnable']);
+        $this->assertFalse($initial[$f['row']->id]['instructor_assignment_returnable']);
+        $this->assertFalse($initial->has($underReview->id));
+
+        $endpoint = '/api/instructor-assignments/return-sections';
+        $this->postJson($endpoint, ['schedule_ids' => [$f['row']->id]])->assertUnprocessable();
+        $underReview->update(['status' => 'faculty_assignment']);
+        ApiCache::forgetGroups(['initial.data']);
+        $approved = $list();
+        $this->assertTrue($approved[$f['row']->id]['instructor_assignment_returnable']);
+        $this->assertTrue($approved[$underReview->id]['instructor_assignment_returnable']);
+        $this->postJson($endpoint, ['schedule_ids' => [$f['row']->id, $implicit->id]])->assertForbidden();
+        $this->postJson($endpoint, ['schedule_ids' => [$local->id]])->assertForbidden();
+        $this->assertNull($f['row']->fresh()->delegation_returned_from_department_id);
+
+        $this->postJson($endpoint, ['schedule_ids' => [$f['row']->id]])->assertOk()->assertJsonCount(2, 'schedule_ids');
+        $this->assertNull($implicit->fresh()->delegation_returned_from_department_id);
+        $this->assertNotNull($underReview->fresh()->delegation_returned_from_department_id);
     }
 
     private function hidden(User $actor): array

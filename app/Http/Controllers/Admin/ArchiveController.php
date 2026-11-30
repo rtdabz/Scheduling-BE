@@ -8,6 +8,7 @@ use App\Models\Faculty;
 use App\Models\Program;
 use App\Models\Rooms;
 use App\Models\SchedulingAuditLog;
+use App\Models\Semester;
 use App\Models\User;
 use App\Services\AdministrativeRoleSlots;
 use App\Services\Archive\ArchiveCatalog;
@@ -157,7 +158,10 @@ class ArchiveController extends Controller
             return $this->alreadyRestored($type, $record->fresh() ?? $record);
         }
 
-        ApiCache::forgetGroups(self::CACHE_GROUPS);
+        ApiCache::forgetGroups([
+            ...self::CACHE_GROUPS,
+            ...($type === 'faculties' ? ['instructor_assignments.index'] : []),
+        ]);
 
         $primary = $restored[0];
         $linkedCount = count($restored) - 1;
@@ -186,6 +190,9 @@ class ArchiveController extends Controller
     private function restoreRecord(Request $request, string $type, string $modelClass, int $id): ?array
     {
         return DB::transaction(function () use ($request, $type, $modelClass, $id): ?array {
+            if ($modelClass === Faculty::class) {
+                Semester::query()->orderBy('id')->lockForUpdate()->get();
+            }
             // An archived account's role and scope cannot change, so the unlocked read is safe
             // for choosing the scope lock, which must be taken before the account row lock.
             $scope = $modelClass === User::class ? User::withTrashed()->find($id, ['role', 'department_id', 'program_id']) : null;

@@ -15,6 +15,7 @@ class CurriculumClassificationRule extends Model
         'enabled' => 'boolean',
     ];
 
-    /** Rules always match by prefix and are always enabled; the columns stay for stored history. */
     public const KIND_PREFIX = 'prefix';
+
+    public const KIND_EXACT = 'exact';
 }

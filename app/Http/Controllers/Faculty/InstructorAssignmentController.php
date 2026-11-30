@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Faculty;
 
 use App\Http\Controllers\Concerns\EnforcesFacultyUnitCeiling;
 use App\Http\Controllers\Controller;
+use App\Http\Middleware\AssignmentSemester;
 use App\Models\Course;
 use App\Models\Departments;
 use App\Models\Faculty;
@@ -18,12 +19,14 @@ use App\Services\FacultyLoadService;
 use App\Services\ScheduleHistoryRecorder;
 use App\Services\Scheduling\Department\CrossDepartmentApprovalGate;
 use App\Services\Scheduling\Engine\RuleEngine;
-use App\Services\Scheduling\Schedule\ManualHybridFacultyAssignmentResolver;
+use App\Services\Scheduling\Schedule\InstructorAssignmentMeetings;
+use App\Services\Scheduling\Schedule\InstructorAssignmentWorkspace;
 use App\Services\Scheduling\Schedule\ProgramCourseVisibility;
 use App\Services\Scheduling\Schedule\ScheduleAuthorizationService;
 use App\Services\Scheduling\Support\SchedulingPolicy;
 use App\Services\SystemNotificationService;
 use App\Support\ApiCache;
+use Illuminate\Database\Eloquent\Collection as ScheduleCollection;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Collection;
@@ -36,13 +39,12 @@ class InstructorAssignmentController extends Controller
 
     private const ASSIGNABLE_STATUSES = SchedulingPolicy::INSTRUCTOR_ASSIGNABLE_STATUSES;
 
-    private const VISIBLE_STATUSES = SchedulingPolicy::INSTRUCTOR_ASSIGNED_STATUSES;
-
     public function __construct(
         private readonly RuleEngine $ruleEngine,
         private readonly SystemNotificationService $notifications,
         private readonly FacultyLoadService $facultyLoad,
-        private readonly ManualHybridFacultyAssignmentResolver $manualHybridAssignments,
+        private readonly InstructorAssignmentMeetings $assignmentMeetings,
+        private readonly InstructorAssignmentWorkspace $workspace,
         private readonly ScheduleHistoryRecorder $historyRecorder,
         private readonly CrossDepartmentApprovalGate $approvalGate,
         private readonly ScheduleAuthorizationService $authorization,
@@ -59,18 +61,19 @@ class InstructorAssignmentController extends Controller
             ? (int) ($request->user()?->program_id ?? 0)
             : null;
 
+        $activeSemester = Semester::current();
         $cacheKey = ApiCache::compositeKey('instructor_assignments.index', [
             'departments.index', 'courses.index', 'faculty.index', 'rooms.index',
             'sections.index', 'semesters.index', 'initial.data', 'initial.data.schedules',
         ], [
             'department_id' => $departmentId,
             'program_id' => $programId,
-            'version' => 6,
+            'active_semester_id' => $activeSemester?->id,
+            'active_semester_revision' => $activeSemester?->getRawOriginal('updated_at'),
+            'version' => 8,
         ]);
 
-        $data = Cache::remember($cacheKey, ApiCache::LOOKUP_TTL_SECONDS, function () use ($departmentId, $programId) {
-            $activeSemester = Semester::query()->where('is_active', true)->first();
-
+        $data = Cache::remember($cacheKey, ApiCache::LOOKUP_TTL_SECONDS, function () use ($departmentId, $programId, $activeSemester) {
             if (! $activeSemester) {
                 return [
                     'active_semester' => null,
@@ -82,39 +85,12 @@ class InstructorAssignmentController extends Controller
                 ];
             }
 
-            $schedules = Schedule::query()
+            $schedules = $this->workspace->query((int) $activeSemester->id, $departmentId, $programId)
                 ->with(['section', 'course.department', 'course.program', 'faculty', 'room', 'department'])
-                ->where('semester_id', $activeSemester->id)
-                // Only VPAA-approved rows. A row still in Draft, Submitted or Dean review stays
-                // out of view even when it already carries a (retained) instructor.
-                ->whereIn('status', self::VISIBLE_STATUSES)
-                ->whereHas('course', fn ($query) => $query->where('status', 'active'))
-                ->where(function ($query) use ($departmentId) {
-                    $query->where('department_id', $departmentId)
-                        ->orWhere(fn ($delegated) => $delegated->delegatedTo($departmentId));
-                })
-                // Handed to the program per class (course-level, or section-level once returned).
-                ->when($programId !== null, fn ($query) => $query->where(fn ($scoped) => $scoped
-                    ->whereHas('course', fn ($course) => $course->where('program_id', $programId))
-                    ->orWhere(fn ($handed) => $handed->handedToProgram($programId))))
                 ->orderBy('department_id')
                 ->orderBy('day')
                 ->orderBy('start_time')
                 ->get();
-
-            // Another college's delegated classes enter Cross-Department only once the VPAA has
-            // approved that college's whole timetable — the same gate that opens its Course
-            // Assignment. Partially approved or recalled colleges stay out of view; any kept
-            // instructors remain recorded.
-            $unapproved = $this->approvalGate->awaitingApproval(
-                $schedules->pluck('department_id')->reject(fn ($id): bool => (int) $id === $departmentId),
-                (int) $activeSemester->id,
-            );
-            if ($unapproved !== []) {
-                $schedules = $schedules
-                    ->reject(fn (Schedule $schedule): bool => in_array((int) $schedule->department_id, $unapproved, true))
-                    ->values();
-            }
 
             $faculties = Faculty::query()
                 ->with(['department', 'program', 'availabilities'])
@@ -149,8 +125,8 @@ class InstructorAssignmentController extends Controller
         });
 
         $rows = collect($data['schedules'] ?? []);
-        $hidden = app(ProgramCourseVisibility::class)->hiddenInstructorScheduleIds($request, $rows);
-        $data['schedules'] = $rows->reject(fn (Schedule $row): bool => in_array((int) $row->id, $hidden, true))->values();
+        $semesterId = (int) ($data['active_semester']?->id ?? 0);
+        $data['schedules'] = $this->workspace->visible($request, $rows, $departmentId, $semesterId);
         $visibleCourses = $data['schedules']->pluck('course_id')->unique()->all();
         foreach (['courses', 'subjects'] as $key) {
             $data[$key] = collect($data[$key] ?? [])->filter(fn (Course $course): bool => in_array($course->id, $visibleCourses))->values();
@@ -158,6 +134,17 @@ class InstructorAssignmentController extends Controller
         $visibleDepartments = $data['schedules']->pluck('department_id')->unique()->all();
         $data['departments'] = collect($data['departments'] ?? [])
             ->filter(fn (Departments $department): bool => in_array($department->id, $visibleDepartments))->values();
+        $data['schedules'] = $this->assignmentMeetings->forWorkspace($data['schedules']);
+        $incoming = $this->workspace->incoming($data['schedules'], $departmentId)->pluck('id')->flip();
+        $candidates = $data['schedules']->filter(fn (Schedule $row): bool => $this->isDelegatedHere($row, $departmentId)
+            && in_array($row->status, self::ASSIGNABLE_STATUSES, true) && ! $row->hasAssignedInstructor());
+        $classes = $this->returnClasses($candidates, $semesterId);
+        $returnable = $this->returnAuthorizedClasses($request, $classes, $departmentId)
+            ->filter(fn (Collection $rows): bool => $this->returnClassBlockReason($rows) === null);
+        foreach ($data['schedules'] as $row) {
+            $row->setAttribute('instructor_assignment_incoming', $incoming->has($row->id));
+            $row->setAttribute('instructor_assignment_returnable', $returnable->has(self::returnClassKey($row)));
+        }
 
         return response()->json($data);
     }
@@ -165,7 +152,7 @@ class InstructorAssignmentController extends Controller
     public function update(Request $request, Schedule $schedule): JsonResponse
     {
         $validated = $request->validate([
-            'faculty_id' => 'present|nullable|integer|exists:faculties,id',
+            'faculty_id' => 'present|nullable|integer|exists:faculties,id,deleted_at,NULL',
         ]);
 
         $departmentId = (int) ($request->user()?->department_id ?? 0);
@@ -180,15 +167,6 @@ class InstructorAssignmentController extends Controller
         }
 
         $isMajor = SchedulingPolicy::isMajorCourse($course);
-
-        if ($request->user()?->role === 'program_head') {
-            $requiredProgramId = SchedulingPolicy::requiredTeachingProgramId($course);
-            if ($requiredProgramId === null || $requiredProgramId !== (int) ($request->user()?->program_id ?? 0)) {
-                return response()->json([
-                    'message' => 'Program Heads can only assign courses assigned to their program.',
-                ], 403);
-            }
-        }
 
         if ((int) $teachingDepartmentId !== $departmentId) {
             return response()->json([
@@ -206,15 +184,24 @@ class InstructorAssignmentController extends Controller
             return response()->json(['message' => ScheduleAuthorizationService::MAJOR_INSTRUCTOR_FORBIDDEN_MESSAGE], 403);
         }
 
-        if (! in_array($schedule->status, self::ASSIGNABLE_STATUSES, true)) {
-            return response()->json([
-                'message' => $schedule->status === 'finalized'
-                    ? 'A finalized schedule cannot be reassigned.'
-                    : 'Instructor assignment is available only after VPAA approval.',
-            ], 422);
-        }
+        $activeSemesterId = (int) $request->attributes->get(AssignmentSemester::ATTRIBUTE)->id;
+        AssignmentSemester::ensureTarget((int) $schedule->semester_id, $activeSemesterId);
 
         $facultyId = $validated['faculty_id'] === null ? null : (int) $validated['faculty_id'];
+        $linkedSchedules = $this->assignmentMeetings->linked($schedule);
+        if ($linkedSchedules->contains(fn (Schedule $meeting): bool => ! $this->userCanManageInstructor($request, $meeting, $departmentId))) {
+            return response()->json(['message' => 'You can only assign instructors for linked meetings your department teaches.'], 403);
+        }
+        $this->assignmentMeetings->reopenArchivedAssignments($linkedSchedules);
+        foreach ($linkedSchedules as $linkedSchedule) {
+            if ($error = SchedulingPolicy::instructorAssignmentEditError($linkedSchedule, $facultyId)) {
+                return response()->json(['message' => $error], 422);
+            }
+        }
+        if ($waiting = $this->approvalGate->incomingRefusal($linkedSchedules, $departmentId, $activeSemesterId)) {
+            return $waiting;
+        }
+
         $faculty = $facultyId === null ? null : Faculty::query()->findOrFail($facultyId);
         if ($faculty !== null && ((int) $faculty->department_id !== $departmentId || $faculty->status !== 'active')) {
             return response()->json([
@@ -222,13 +209,9 @@ class InstructorAssignmentController extends Controller
             ], 422);
         }
 
-        if (
-            $request->user()?->role === 'program_head'
-            && $faculty !== null
-            && (int) $faculty->program_id !== (int) ($request->user()?->program_id ?? 0)
-        ) {
+        if ($faculty !== null && ! $this->authorization->payloadBelongsToProgram($request, $faculty->program_id)) {
             return response()->json([
-                'message' => 'Program Heads can only assign instructors from their assigned program.',
+                'message' => ScheduleAuthorizationService::INSTRUCTOR_PROGRAM_FORBIDDEN_MESSAGE,
             ], 422);
         }
 
@@ -246,7 +229,6 @@ class InstructorAssignmentController extends Controller
             ], 422);
         }
 
-        $linkedSchedules = $this->linkedMeetingBlocks($schedule);
         $linkedScheduleIds = $linkedSchedules->pluck('id')->all();
         $violations = [];
 
@@ -266,7 +248,6 @@ class InstructorAssignmentController extends Controller
             ], 422);
         }
 
-        $activeSemesterId = $this->activeSemesterId();
         $projection = null;
         if ($faculty !== null) {
             $incoming = array_values(array_filter([$this->loadPairForSchedule($schedule)]));
@@ -331,7 +312,7 @@ class InstructorAssignmentController extends Controller
                 ->get();
         });
 
-        ApiCache::forgetGroups(['instructor_assignments.index', 'faculty.index', 'initial.data']);
+        DB::afterCommit(fn () => ApiCache::forgetGroups(['instructor_assignments.index', 'faculty.index', 'initial.data']));
 
         if ($request->user() && $linkedSchedules->contains(fn (Schedule $row): bool => ($row->faculty_id === null ? null : (int) $row->faculty_id) !== $facultyId)) {
             $this->notifications->notifyInstructorAssignmentProgress($updatedSchedules->first(), $request->user(), $updatedSchedules->modelKeys());
@@ -402,8 +383,8 @@ class InstructorAssignmentController extends Controller
             return response()->json(['message' => 'Your account must belong to a department.'], 422);
         }
 
-        $activeSemesterId = $this->activeSemesterId();
-        if ($activeSemesterId === null || $sections->contains(
+        $activeSemesterId = (int) $request->attributes->get(AssignmentSemester::ATTRIBUTE)->id;
+        if ($sections->contains(
             static fn (Sections $section): bool => (int) $section->semester_id !== $activeSemesterId
         )) {
             return response()->json(['message' => 'Instructor assignments can only be cleared for the active semester.'], 422);
@@ -417,12 +398,24 @@ class InstructorAssignmentController extends Controller
             ->where('semester_id', $activeSemesterId)
             ->whereIn('section_id', $sectionIds)
             ->whereIn('status', self::ASSIGNABLE_STATUSES)
-            ->where('faculty_assignment_done', false)
-            ->whereNotNull('faculty_id')
+            ->has('faculty')
+            ->orderBy('id')
+            ->lockForUpdate()
             ->get();
-        $targetSchedules = $sectionSchedules
-            ->filter(fn (Schedule $schedule): bool => $this->userCanManageInstructor($request, $schedule, $departmentId))
-            ->values();
+        $eligible = $sectionSchedules->filter(fn (Schedule $schedule): bool => $this->userCanManageInstructor($request, $schedule, $departmentId));
+        $targetSchedules = new ScheduleCollection;
+        foreach ($this->assignmentMeetings->groups($eligible) as $group) {
+            if ($group->contains(fn (Schedule $meeting): bool => SchedulingPolicy::instructorAssignmentCompletionError($meeting) !== null
+                || ! $this->userCanManageInstructor($request, $meeting, $departmentId))
+                || $this->approvalGate->unapprovedIncomingIds($group, $departmentId, $activeSemesterId) !== []) {
+                continue;
+            }
+            $this->assignmentMeetings->reopenArchivedAssignments($group);
+            if ($group->contains(fn (Schedule $meeting): bool => $meeting->faculty_assignment_done)) {
+                continue;
+            }
+            $targetSchedules = $targetSchedules->merge($group->loadMissing('faculty')->filter(fn (Schedule $meeting): bool => $meeting->hasAssignedInstructor()));
+        }
 
         if ($targetSchedules->isEmpty()) {
             return response()->json([
@@ -501,7 +494,7 @@ class InstructorAssignmentController extends Controller
             ->whereIn('id', $facultyIds->all())
             ->get();
         $this->facultyLoad->decorateMany($affectedFaculties, $activeSemesterId, true);
-        ApiCache::forgetGroups(['instructor_assignments.index', 'faculty.index', 'initial.data']);
+        DB::afterCommit(fn () => ApiCache::forgetGroups(['instructor_assignments.index', 'faculty.index', 'initial.data']));
 
         return response()->json([
             'message' => $section !== null
@@ -535,41 +528,27 @@ class InstructorAssignmentController extends Controller
             return response()->json(['message' => 'Your account must belong to a department.'], 422);
         }
 
-        $activeSemesterId = $this->activeSemesterId();
+        $activeSemesterId = (int) $request->attributes->get(AssignmentSemester::ATTRIBUTE)->id;
         $seeds = Schedule::query()->whereIn('id', $validated['schedule_ids'])->get(['id', 'semester_id', 'section_id', 'course_id']);
-        if ($activeSemesterId === null || $seeds->contains(static fn (Schedule $seed): bool => (int) $seed->semester_id !== $activeSemesterId)) {
+        if ($seeds->contains(static fn (Schedule $seed): bool => (int) $seed->semester_id !== $activeSemesterId)) {
             return response()->json(['message' => 'Sections can only be returned for the active semester.'], 422);
         }
 
-        $classes = Schedule::query()
-            ->with(['course.department', 'course.teachingDepartment', 'section', 'faculty'])
-            ->where('semester_id', $activeSemesterId)
-            ->where(function ($query) use ($seeds): void {
-                foreach ($seeds->unique(static fn (Schedule $seed): string => $seed->section_id.':'.$seed->course_id) as $seed) {
-                    $query->orWhere(fn ($class) => $class->where('section_id', $seed->section_id)->where('course_id', $seed->course_id));
-                }
-            })
-            ->orderBy('id')
-            ->get()
-            ->groupBy(static fn (Schedule $row): string => $row->section_id.':'.$row->course_id);
+        $classes = $this->returnClasses($seeds, $activeSemesterId, lock: true);
+        if ($classes->isEmpty() || $seeds->count() !== count($validated['schedule_ids'])) {
+            return response()->json(['message' => 'A selected schedule no longer exists.'], 422);
+        }
 
         // The caller must currently teach every class through a delegation it has not returned.
-        $notOurs = $classes->filter(fn (Collection $rows): bool => $rows->contains(fn (Schedule $row): bool => ! $this->isDelegatedHere($row, $departmentId)
-            || ! $this->userCanManageInstructor($request, $row, $departmentId)));
-        if ($notOurs->isNotEmpty()) {
+        if ($classes->count() !== $this->returnAuthorizedClasses($request, $classes, $departmentId)->count()) {
             return response()->json([
-                'message' => 'You can only return sections that another department assigned to yours and that you may manage.',
+                'message' => 'You can only return sections explicitly assigned to your college or program that you may manage.',
             ], 403);
         }
 
         $blocked = $classes->map(function (Collection $rows): ?array {
             $first = $rows->first();
-            $reason = match (true) {
-                $rows->contains(static fn (Schedule $row): bool => $row->faculty !== null) => 'An instructor is already assigned, so this section stays with your department.',
-                $rows->contains(static fn (Schedule $row): bool => ! in_array($row->status, self::ASSIGNABLE_STATUSES, true)) => 'This section is not open for instructor assignment.',
-                $rows->contains(static fn (Schedule $row): bool => (bool) $row->faculty_assignment_done) => 'Instructor assignments are marked done. Choose Edit Assignments first.',
-                default => null,
-            };
+            $reason = $this->returnClassBlockReason($rows);
 
             return $reason === null ? null : [
                 'section_id' => (int) $first->section_id,
@@ -589,6 +568,9 @@ class InstructorAssignmentController extends Controller
         }
 
         $rows = $classes->flatten(1)->values();
+        if ($waiting = $this->approvalGate->incomingRefusal($rows, $departmentId, $activeSemesterId)) {
+            return $waiting;
+        }
         $scheduleIds = $rows->pluck('id')->map('intval')->values()->all();
         $actor = $request->user();
         $clearedCourseIds = DB::transaction(function () use ($rows, $scheduleIds, $departmentId, $activeSemesterId, $actor): array {
@@ -596,7 +578,6 @@ class InstructorAssignmentController extends Controller
             // An archived instructor's id goes too: the class is no longer this department's to restore.
             // The class is detached from the course-level delegation and any section-level
             // target is cleared: it is the offering department's again, to keep or hand on.
-            Schedule::query()->whereIn('id', $scheduleIds)->lockForUpdate()->get();
             Schedule::query()->whereIn('id', $scheduleIds)->update([
                 'delegation_returned_from_department_id' => $departmentId,
                 'delegation_returned_at' => now(),
@@ -632,7 +613,7 @@ class InstructorAssignmentController extends Controller
             return $cleared;
         });
 
-        ApiCache::forgetGroups(['instructor_assignments.index', 'faculty.index', 'initial.data', 'courses.index']);
+        DB::afterCommit(fn () => ApiCache::forgetGroups(['instructor_assignments.index', 'faculty.index', 'initial.data', 'courses.index']));
         if ($actor !== null) {
             $this->notifySectionsReturned($classes, $actor, $activeSemesterId);
         }
@@ -653,6 +634,63 @@ class InstructorAssignmentController extends Controller
         ]);
     }
 
+    /** @return Collection<string, Collection<int, Schedule>> */
+    private function returnClasses(Collection $seeds, int $semesterId, bool $lock = false): Collection
+    {
+        if ($seeds->isEmpty()) {
+            return collect();
+        }
+
+        return Schedule::query()
+            ->with(['course.department', 'section', 'faculty'])
+            ->where('semester_id', $semesterId)
+            ->when($lock, function ($query) use ($seeds): void {
+                $query->where(function ($scope) use ($seeds): void {
+                    foreach ($seeds->groupBy('section_id') as $sectionId => $sectionRows) {
+                        $scope->orWhere(fn ($class) => $class->where('section_id', $sectionId)
+                            ->whereIntegerInRaw('course_id', $sectionRows->pluck('course_id')->unique()->all()));
+                    }
+                })->lockForUpdate();
+            }, fn ($query) => $query
+                ->whereIntegerInRaw('section_id', $seeds->pluck('section_id')->unique()->all())
+                ->whereIntegerInRaw('course_id', $seeds->pluck('course_id')->unique()->all()))
+            ->orderBy('id')
+            ->get()
+            ->toBase()
+            ->groupBy(self::returnClassKey(...))
+            ->only($seeds->map(self::returnClassKey(...))->unique()->all());
+    }
+
+    private static function returnClassKey(Schedule $row): string
+    {
+        return $row->section_id.':'.$row->course_id;
+    }
+
+    private function returnAuthorizedClasses(Request $request, Collection $classes, int $departmentId): Collection
+    {
+        if ($classes->isEmpty()) {
+            return $classes;
+        }
+        $hidden = array_fill_keys(app(ProgramCourseVisibility::class)
+            ->hiddenInstructorScheduleIds($request, $classes->flatten(1)), true);
+
+        return $classes->filter(fn (Collection $rows): bool => $rows->every(fn (Schedule $row): bool => ! isset($hidden[$row->id])
+            && $this->isDelegatedHere($row, $departmentId))
+            && ! $this->authorization->majorInstructorAssignmentBlocked($request, $rows));
+    }
+
+    private function returnClassBlockReason(Collection $rows): ?string
+    {
+        $hasArchivedInstructor = $rows->contains(static fn (Schedule $row): bool => $row->faculty_id !== null && ! $row->hasAssignedInstructor());
+
+        return match (true) {
+            $rows->contains(static fn (Schedule $row): bool => $row->hasAssignedInstructor()) => 'An instructor is already assigned, so this section stays with your department.',
+            $rows->contains(static fn (Schedule $row): bool => ! in_array($row->status, self::ASSIGNABLE_STATUSES, true)) => 'This section is not open for instructor assignment.',
+            ! $hasArchivedInstructor && $rows->contains(static fn (Schedule $row): bool => (bool) $row->faculty_assignment_done) => 'Instructor assignments are marked done. Choose Edit Assignments first.',
+            default => null,
+        };
+    }
+
     /** The class reached this department through a delegation, course- or section-level. */
     private function isDelegatedHere(Schedule $row, int $departmentId): bool
     {
@@ -661,8 +699,14 @@ class InstructorAssignmentController extends Controller
             return false;
         }
 
-        // Within one department, only a hand-over to another program is a delegation.
-        return (int) $row->department_id !== $departmentId || $course->teaching_program_id !== null;
+        if ((int) $row->department_id !== $departmentId) {
+            return true;
+        }
+
+        $offeringProgramId = $row->section?->program_id ?? $row->program_id;
+
+        return $course->teaching_program_id !== null && $offeringProgramId !== null
+            && (int) $course->teaching_program_id !== (int) $offeringProgramId;
     }
 
     /**
@@ -699,26 +743,6 @@ class InstructorAssignmentController extends Controller
             });
     }
 
-    private function linkedMeetingBlocks(Schedule $schedule)
-    {
-        $hybridComponents = $this->manualHybridAssignments->resolve($schedule)
-            ->filter(fn (Schedule $component): bool => in_array($component->status, self::ASSIGNABLE_STATUSES, true))
-            ->values();
-
-        if ($hybridComponents->count() > 1) {
-            return $hybridComponents;
-        }
-
-        return Schedule::query()
-            ->where('semester_id', $schedule->semester_id)
-            ->where('section_id', $schedule->section_id)
-            ->where('course_id', $schedule->course_id)
-            ->where('department_id', $schedule->department_id)
-            ->where('preferred_pattern', $schedule->preferred_pattern)
-            ->whereIn('status', self::ASSIGNABLE_STATUSES)
-            ->get();
-    }
-
     private function userCanManageInstructor(Request $request, Schedule $schedule, int $departmentId): bool
     {
         if (app(ProgramCourseVisibility::class)->hiddenInstructorScheduleIds($request, [$schedule]) !== []) {
@@ -733,17 +757,6 @@ class InstructorAssignmentController extends Controller
             return false;
         }
 
-        if ($this->authorization->majorInstructorAssignmentBlocked($request, [$schedule])) {
-            return false;
-        }
-
-        if ($request->user()?->role !== 'program_head') {
-            return true;
-        }
-
-        $requiredProgramId = SchedulingPolicy::requiredTeachingProgramId($course);
-
-        return $requiredProgramId !== null
-            && $requiredProgramId === (int) ($request->user()?->program_id ?? 0);
+        return ! $this->authorization->majorInstructorAssignmentBlocked($request, [$schedule]);
     }
 }

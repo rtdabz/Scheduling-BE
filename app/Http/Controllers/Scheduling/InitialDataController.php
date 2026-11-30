@@ -7,6 +7,7 @@ use App\Models\Course;
 use App\Models\CourseTeachingAssignment;
 use App\Models\Curriculum;
 use App\Models\Departments;
+use App\Models\Faculty;
 use App\Models\Rooms;
 use App\Models\Schedule;
 use App\Models\ScheduleSplit;
@@ -16,6 +17,7 @@ use App\Models\Sections;
 use App\Models\Semester;
 use App\Models\User;
 use App\Services\FacultyLoadService;
+use App\Services\Scheduling\Schedule\InstructorAssignmentMeetings;
 use App\Services\Scheduling\Schedule\ProgramCourseVisibility;
 use App\Services\Scheduling\Schedule\ScheduleAuthorizationService;
 use App\Services\Scheduling\ScheduleSignatories;
@@ -61,6 +63,7 @@ class InitialDataController extends Controller
     public function __invoke(Request $request): JsonResponse
     {
         $user = $request->user();
+        $activeSemester = Semester::current();
         $include = $this->requestedSections($request);
         $requestedGroups = $include ?? self::OPTIONAL_SECTIONS;
         if (in_array('sections', $requestedGroups, true)) {
@@ -71,6 +74,8 @@ class InitialDataController extends Controller
             $requestedGroups,
         );
         $cacheKey = ApiCache::compositeKey('initial.data', $sectionGroups, [
+            'active_semester_id' => $activeSemester?->id,
+            'active_semester_revision' => $activeSemester?->getRawOriginal('updated_at'),
             'program_visibility_version' => 1,
             'include' => $include,
             'role' => (string) ($user?->role ?? ''),
@@ -92,7 +97,7 @@ class InitialDataController extends Controller
             $cacheKey,
             self::CACHE_TTL_SECONDS,
             fn (): string => json_encode(
-                $this->buildPayload($request),
+                $this->buildPayload($request, $activeSemester),
                 JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE,
             ),
         );
@@ -201,7 +206,7 @@ class InitialDataController extends Controller
         return $reset;
     }
 
-    private function buildPayload(Request $request): array
+    private function buildPayload(Request $request, ?Semester $activeSemester): array
     {
         $include = $this->requestedSections($request);
         $wants = static fn (string $section): bool => $include === null
@@ -217,11 +222,6 @@ class InitialDataController extends Controller
         $viewerDepartmentId = $departmentId;
         $facultyDepartmentId = $user->role === 'program_head' ? $departmentId : null;
         $facultyProgramId = $user->role === 'program_head' ? (int) ($user->program_id ?? 0) : null;
-        $activeSemester = Cache::remember(
-            ApiCache::key('semesters.active'),
-            ApiCache::LOOKUP_TTL_SECONDS,
-            fn () => Semester::query()->where('is_active', true)->first(),
-        );
         $activeSemesterId = $activeSemester?->id;
         $grantWindows = $departmentId !== null && $activeSemesterId !== null && $wants('rooms')
             ? app(RoomAccessPolicy::class)->grantWindowsFor((int) $departmentId, (int) $activeSemesterId)
@@ -285,7 +285,9 @@ class InitialDataController extends Controller
                 ->pluck('course_id')
                 ->map('intval');
 
-        if ($wants('courses') && $activeCurriculumList->isNotEmpty()) {
+        if ($activeSemester === null) {
+            $courses = collect();
+        } elseif ($wants('courses') && $activeCurriculumList->isNotEmpty()) {
             $semOrder = ['1st' => 1, '2nd' => 2, 'summer' => 3];
             $activePeriod = match ($activeSemester?->semester) {
                 '1st' => 1,
@@ -400,16 +402,12 @@ class InitialDataController extends Controller
                     ->each(fn (Course $course) => $course->setAttribute('delegated_only', true));
         }
 
-        $sections = ! $wants('sections') ? collect() : Sections::query()
+        $sections = ! $wants('sections') || $activeSemesterId === null ? collect() : Sections::query()
             ->with(['department', 'program', 'academicSemester', 'curriculum'])
             ->whereHas('program')
             ->when($departmentId !== null, fn (Builder $query) => $query->where('department_id', $departmentId))
             ->when($facultyProgramId !== null, fn (Builder $query) => $query->where('program_id', $facultyProgramId))
-            // The active semester's sections, plus legacy sections never linked to a semester. Matching the
-            // "1st"/"2nd" label as well pulled in same-named sections from other academic years.
-            ->when($activeSemesterId !== null, fn (Builder $query) => $query->where(
-                fn (Builder $q) => $q->where('semester_id', $activeSemesterId)->orWhereNull('semester_id'),
-            ))
+            ->where('semester_id', $activeSemesterId)
             ->tap(fn (Builder $query) => $this->paginateInSql($query, 'sections', $request, $pageSize))
             ->get();
         if ($sections->isNotEmpty()) {
@@ -437,7 +435,8 @@ class InitialDataController extends Controller
                     ->orWhere(fn (Builder $delegated) => $delegated->delegatedTo($departmentId)),
             ))
             ->tap(fn (Builder $query) => $this->authorization->scopeSchedulesToProgram($query, $request))
-            ->when($activeSemesterId !== null, fn (Builder $query) => $query->where('semester_id', $activeSemesterId))
+            ->when($activeSemesterId !== null, fn (Builder $query) => $query->where('semester_id', $activeSemesterId),
+                fn (Builder $query) => $query->whereRaw('1 = 0'))
             ->when($visibleStatuses !== null, fn (Builder $query) => $query->whereIn('status', $visibleStatuses));
         $scheduleRelations = [
             'academicSemester:id,academic_year,semester',
@@ -498,7 +497,8 @@ class InitialDataController extends Controller
                 'withdrawer:id,name',
             ])
             ->when($departmentId !== null, fn (Builder $query) => $query->where('department_id', $departmentId))
-            ->when($activeSemesterId !== null, fn (Builder $query) => $query->where('semester_id', $activeSemesterId))
+            ->when($activeSemesterId !== null, fn (Builder $query) => $query->where('semester_id', $activeSemesterId),
+                fn (Builder $query) => $query->whereRaw('1 = 0'))
             ->orderByDesc('revision_number');
         if ($returnsSubmissions) {
             $scheduleSubmissions = $submissionsQuery()->get();
@@ -567,6 +567,10 @@ class InitialDataController extends Controller
                 $submission->unsetRelation($relation)->setAttribute(Str::snake($relation), $submission->actor_snapshots[$column] ?? null);
             }
         });
+
+        if ($activeSemesterId !== null) {
+            $schedules = app(InstructorAssignmentMeetings::class)->forWorkspace($schedules);
+        }
 
         $schedules->each(function ($schedule) use ($viewerDepartmentId): void {
             if (SchedulingPolicy::delegatedAwayTo($schedule) !== null
@@ -770,8 +774,9 @@ class InitialDataController extends Controller
             ->whereIn('id', $rows->pluck('room_id')->filter()->unique()->values())
             ->whereIn('room_code', ['ONLINE', 'FIELD'])
             ->pluck('room_code', 'id');
+        $liveFaculty = Faculty::query()->whereKey($rows->pluck('faculty_id')->filter()->unique()->all())->pluck('id')->flip();
 
-        return $rows->map(static function (object $row) use ($splits, $teachingDepartmentByClass, $virtualRoomCodes, $viewerDepartmentId): array {
+        return $rows->map(static function (object $row) use ($splits, $teachingDepartmentByClass, $virtualRoomCodes, $liveFaculty, $viewerDepartmentId): array {
             // Per class: a returned section is taught by its own section-level department.
             $teachingDepartmentId = $row->delegation_returned_from_department_id !== null
                 ? $row->section_teaching_department_id
@@ -784,6 +789,7 @@ class InitialDataController extends Controller
                 && (int) $viewerDepartmentId === (int) $row->department_id
                 && ! (bool) $row->faculty_assignment_done;
             $split = $splits->get($row->id);
+            $hasInstructor = $row->faculty_id !== null && $liveFaculty->has((int) $row->faculty_id);
 
             return [
                 'id' => (int) $row->id,
@@ -791,7 +797,7 @@ class InitialDataController extends Controller
                 'department_id' => $row->department_id === null ? null : (int) $row->department_id,
                 'section_id' => $row->section_id === null ? null : (int) $row->section_id,
                 'course_id' => $row->course_id === null ? null : (int) $row->course_id,
-                'faculty_id' => $facultyHidden || $row->faculty_id === null ? null : (int) $row->faculty_id,
+                'faculty_id' => $facultyHidden || ! $hasInstructor ? null : (int) $row->faculty_id,
                 'room_id' => $row->room_id === null ? null : (int) $row->room_id,
                 'room' => isset($virtualRoomCodes[$row->room_id]) ? ['room_code' => $virtualRoomCodes[$row->room_id]] : null,
                 'day' => $row->day,
@@ -800,7 +806,7 @@ class InitialDataController extends Controller
                 'mode' => $row->mode,
                 'is_hybrid' => (bool) $row->is_hybrid,
                 'preferred_pattern' => $row->preferred_pattern,
-                'faculty_assignment_done' => (bool) $row->faculty_assignment_done,
+                'faculty_assignment_done' => $hasInstructor && (bool) $row->faculty_assignment_done,
                 'delegation_returned_from_department_id' => $row->delegation_returned_from_department_id === null ? null : (int) $row->delegation_returned_from_department_id,
                 'section_teaching_department_id' => $row->section_teaching_department_id === null ? null : (int) $row->section_teaching_department_id,
                 'section_teaching_program_id' => $row->section_teaching_program_id === null ? null : (int) $row->section_teaching_program_id,

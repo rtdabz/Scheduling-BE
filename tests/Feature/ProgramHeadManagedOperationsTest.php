@@ -260,7 +260,8 @@ class ProgramHeadManagedOperationsTest extends TestCase
         $semester = Semester::create(['academic_year' => '2026-2027', 'semester' => '1st', 'is_active' => true, 'is_enabled' => true]);
         $cas = Departments::create(['department_name' => 'College of Arts and Sciences', 'department_code' => 'CAS']);
         $ccs = Departments::create(['department_name' => 'College of Computing', 'department_code' => 'CCS']);
-        Program::create(['department_id' => $ccs->id, 'code' => 'BSIT', 'name' => 'Information Technology']);
+        $lenderProgram = Program::create(['department_id' => $ccs->id, 'code' => 'BSIT', 'name' => 'Information Technology']);
+        $this->createApprovedTimetable($semester, $lenderProgram);
         $closed = Rooms::create(['room_code' => 'CAS-1', 'room_type' => 'lecture', 'status' => 'available', 'department_id' => $cas->id]);
         $replacement = Rooms::create(['room_code' => 'CAS-2', 'room_type' => 'lecture', 'status' => 'available', 'department_id' => $cas->id]);
         $reuseRoom = Rooms::create(['room_code' => 'REUSE-SHARED', 'room_type' => 'lecture', 'status' => 'available', 'department_id' => null]);

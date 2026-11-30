@@ -6,16 +6,19 @@ use App\Http\Controllers\Faculty\CourseTeachingAssignmentController;
 use App\Models\Course;
 use App\Models\Curriculum;
 use App\Models\Departments;
+use App\Models\Faculty;
 use App\Models\Program;
 use App\Models\Rooms;
 use App\Models\Schedule;
 use App\Models\Sections;
 use App\Models\Semester;
+use App\Models\SystemNotification;
 use App\Models\User;
 use App\Services\Scheduling\Department\CrossDepartmentApprovalGate;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Testing\TestResponse;
+use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\TestCase;
 
 /**
@@ -31,11 +34,30 @@ class ProgramHeadCourseAssignmentAccessTest extends TestCase
 {
     use RefreshDatabase;
 
-    public function test_an_approved_program_opens_course_assignment_while_a_sibling_is_still_pending(): void
+    public static function receivingRoles(): array
+    {
+        return [['secretary'], ['program_head']];
+    }
+
+    #[DataProvider('receivingRoles')]
+    public function test_an_approved_programs_handoff_is_actionable_while_a_sibling_is_still_pending(string $receivingRole): void
     {
         $f = $this->fixture();
-        $this->section($f, $f['bsit'], 'BSIT 1A', 'faculty_assignment');
+        $own = $this->section($f, $f['bsit'], 'BSIT 1A', 'faculty_assignment');
         $this->section($f, $f['bscs'], 'BSCS 1A', 'draft');
+        $targetProgramId = $receivingRole === 'program_head' ? $f['casProgram']->id : null;
+        $receiver = $this->grantCapabilities(User::factory()->create([
+            'role' => $receivingRole, 'department_id' => $f['cas']->id, 'program_id' => $targetProgramId,
+        ]));
+        $other = $this->grantCapabilities(User::factory()->create([
+            'role' => $receivingRole === 'program_head' ? 'secretary' : 'program_head',
+            'department_id' => $f['cas']->id,
+            'program_id' => $receivingRole === 'program_head' ? null : $f['casProgram']->id,
+        ]));
+        $instructor = Faculty::create([
+            'first_name' => 'Receiving', 'last_name' => 'Instructor', 'department_id' => $f['cas']->id,
+            'program_id' => $targetProgramId, 'employment_type' => 'full-time', 'max_units' => 21, 'status' => 'active',
+        ]);
 
         $this->actingAs($f['itHead'])
             ->getJson("/api/departments/{$f['dept']->id}/schedule-status")
@@ -47,11 +69,93 @@ class ProgramHeadCourseAssignmentAccessTest extends TestCase
             ->assertOk()
             ->assertJsonPath('cross_department_unlocked', true);
 
-        $this->actingAs($f['itHead'])
-            ->patchJson("/api/course-teaching-assignments/{$f['itCourse']->id}", ['teaching_department_id' => $f['cas']->id])
-            ->assertOk();
+        $this->actingAs($f['itHead'])->patchJson("/api/course-teaching-assignments/{$f['itCourse']->id}", [
+            'teaching_department_id' => $f['cas']->id, 'teaching_program_id' => $targetProgramId,
+        ])->assertOk();
 
         $this->assertSame($f['cas']->id, (int) $f['itCourse']->fresh()->teaching_department_id);
+        $this->assertSame($f['bsit']->id, (int) $f['itCourse']->fresh()->teaching_source_program_id);
+        $notice = SystemNotification::query()->where('type', 'incoming_cross_department_course')->sole();
+        $this->assertEquals($receiver->id, $notice->user_id);
+        $this->assertFalse($notice->metadata['awaiting_vpaa_approval']);
+        $this->actingAs($other)->getJson('/api/instructor-assignments')->assertOk()->assertJsonCount(0, 'schedules');
+        $this->getJson('/api/notifications')->assertOk()->assertJsonPath('unread_count', 0);
+
+        $this->actingAs($receiver)->getJson('/api/instructor-assignments')
+            ->assertOk()->assertJsonPath('schedules.0.id', $own->id);
+        $this->getJson("/api/departments/{$f['cas']->id}/schedule-status")
+            ->assertOk()->assertJsonPath('cross_department_pending', 1);
+        $this->patchJson("/api/instructor-assignments/{$own->id}", ['faculty_id' => $instructor->id])->assertOk();
+        $this->assertEquals($instructor->id, $own->fresh()->faculty_id);
+
+        $this->section($f, $f['bsit'], 'BSIT 1B', 'approved_by_dean');
+        $this->getJson('/api/instructor-assignments')->assertOk()->assertJsonCount(0, 'schedules');
+        $this->patchJson("/api/instructor-assignments/{$own->id}", ['faculty_id' => null])->assertUnprocessable()
+            ->assertJsonPath('error_code', CrossDepartmentApprovalGate::ERROR_CODE);
+        $this->assertEquals($instructor->id, $own->fresh()->faculty_id);
+    }
+
+    public function test_a_returned_section_can_be_handed_on_when_its_offering_program_is_approved(): void
+    {
+        $f = $this->fixture();
+        $own = $this->section($f, $f['bsit'], 'BSIT 1A', 'faculty_assignment');
+        $this->section($f, $f['bscs'], 'BSCS 1A', 'draft');
+        $own->update(['delegation_returned_from_department_id' => $f['cas']->id, 'delegation_returned_at' => now()]);
+        $receiver = $this->grantCapabilities(User::factory()->create(['role' => 'director', 'department_id' => $f['cas']->id]));
+        $this->grantCapabilities(User::factory()->create([
+            'role' => 'program_head', 'department_id' => $f['cas']->id, 'program_id' => $f['casProgram']->id, 'is_active' => false,
+        ]));
+
+        $this->actingAs($f['itHead'])->postJson('/api/course-teaching-assignments/sections', [
+            'schedule_ids' => [$own->id], 'teaching_department_id' => $f['cas']->id, 'teaching_program_id' => $f['casProgram']->id,
+        ])->assertOk()->assertJsonPath('sections_assigned', 1);
+        $notice = SystemNotification::query()->where('type', 'incoming_cross_department_courses')->sole();
+        $this->assertEquals($receiver->id, $notice->user_id);
+        $this->assertSame([$f['casProgram']->id], $notice->metadata['program_ids']);
+        $this->actingAs($receiver)->getJson('/api/instructor-assignments')
+            ->assertOk()->assertJsonPath('schedules.0.id', $own->id);
+        $this->getJson('/api/notifications')->assertOk()->assertJsonPath('data.0.id', $notice->id)->assertJsonPath('unread_count', 1);
+        $this->getJson("/api/departments/{$f['cas']->id}/schedule-status")
+            ->assertOk()->assertJsonPath('cross_department_pending', 1);
+    }
+
+    public function test_a_shared_handoffs_other_offerings_wait_for_the_college_and_do_not_create_an_actionable_alert(): void
+    {
+        $f = $this->fixture();
+        $this->section($f, $f['bsit'], 'BSIT 1A', 'approved');
+        $offering = $this->section($f, $f['bscs'], 'BSCS 1A', 'faculty_assignment');
+        $offering->update(['course_id' => $f['sharedCourse']->id]);
+        $pending = $this->section($f, $f['bscs'], 'BSCS 1B', 'approved_by_dean');
+        $localSection = $offering->section->replicate()->fill([
+            'department_id' => $f['cas']->id, 'program_id' => $f['casProgram']->id, 'section_name' => 'BACAS 1A',
+        ]);
+        $localSection->save();
+        $local = $offering->replicate()->fill([
+            'section_id' => $localSection->id, 'department_id' => $f['cas']->id, 'program_id' => $f['casProgram']->id,
+        ]);
+        $local->save();
+        $receiver = $this->grantCapabilities(User::factory()->create(['role' => 'secretary', 'department_id' => $f['cas']->id]));
+
+        $this->actingAs($f['itHead'])->postJson('/api/course-teaching-assignments/batch', [
+            'course_ids' => [$f['sharedCourse']->id], 'teaching_department_id' => $f['cas']->id,
+        ])->assertOk();
+        $notice = SystemNotification::query()->where('user_id', $receiver->id)->where('type', 'incoming_cross_department_courses')->sole();
+        $this->assertTrue($notice->metadata['awaiting_vpaa_approval']);
+        $this->assertStringContainsString(CrossDepartmentApprovalGate::INCOMING_MESSAGE, $notice->message);
+
+        $this->actingAs($receiver)->getJson('/api/instructor-assignments')
+            ->assertOk()->assertJsonCount(1, 'schedules')->assertJsonPath('schedules.0.id', $local->id);
+        $statusUrl = "/api/departments/{$f['cas']->id}/schedule-status";
+        $this->getJson($statusUrl)->assertOk()->assertJsonPath('cross_department_pending', 0);
+        $this->patchJson("/api/instructor-assignments/{$offering->id}", ['faculty_id' => null])->assertUnprocessable()
+            ->assertJsonPath('error_code', CrossDepartmentApprovalGate::ERROR_CODE);
+        $this->patchJson('/api/schedules/batch-faculty', [
+            'assignments' => [['schedule_ids' => [$offering->id], 'faculty_id' => null]],
+        ])->assertUnprocessable()->assertJsonPath('error_code', CrossDepartmentApprovalGate::ERROR_CODE);
+
+        $pending->update(['status' => 'faculty_assignment']);
+        $this->getJson('/api/instructor-assignments')->assertOk()->assertJsonFragment(['id' => $offering->id])->assertJsonCount(2, 'schedules');
+        $this->getJson($statusUrl)->assertOk()->assertJsonPath('cross_department_pending', 1);
     }
 
     public function test_the_pending_program_head_stays_locked(): void
@@ -205,7 +309,7 @@ class ProgramHeadCourseAssignmentAccessTest extends TestCase
     {
         $dept = Departments::create(['department_name' => 'College of Computing', 'department_code' => 'CCS']);
         $cas = Departments::create(['department_name' => 'College of Arts and Sciences', 'department_code' => 'CAS']);
-        Program::create(['department_id' => $cas->id, 'code' => 'BACAS', 'name' => 'Arts and Sciences']);
+        $casProgram = Program::create(['department_id' => $cas->id, 'code' => 'BACAS', 'name' => 'Arts and Sciences']);
         $bsit = Program::create(['department_id' => $dept->id, 'code' => 'BSIT', 'name' => 'Information Technology']);
         $bscs = Program::create(['department_id' => $dept->id, 'code' => 'BSCS', 'name' => 'Computer Science']);
         $semester = Semester::create(['academic_year' => '2026-2027', 'semester' => '1st', 'is_active' => true, 'is_enabled' => true]);
@@ -253,6 +357,7 @@ class ProgramHeadCourseAssignmentAccessTest extends TestCase
         return [
             'dept' => $dept,
             'cas' => $cas,
+            'casProgram' => $casProgram,
             'bsit' => $bsit,
             'bscs' => $bscs,
             'semester' => $semester,

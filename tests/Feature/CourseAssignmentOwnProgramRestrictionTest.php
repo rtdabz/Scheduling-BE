@@ -283,15 +283,18 @@ class CourseAssignmentOwnProgramRestrictionTest extends TestCase
      */
     private function fixture(): array
     {
-        Semester::create(['academic_year' => '2026-2027', 'semester' => '1st', 'is_active' => true, 'is_enabled' => true]);
+        $semester = Semester::create(['academic_year' => '2026-2027', 'semester' => '1st', 'is_active' => true, 'is_enabled' => true]);
         $ccs = Departments::create(['department_name' => 'College of Computing', 'department_code' => 'CCS']);
         $solo = Departments::create(['department_name' => 'College of Nursing', 'department_code' => 'CON']);
         $cas = Departments::create(['department_name' => 'College of Arts and Sciences', 'department_code' => 'CAS']);
-        Program::create(['department_id' => $cas->id, 'code' => 'BACAS', 'name' => 'Arts and Sciences']);
+        $bacas = Program::create(['department_id' => $cas->id, 'code' => 'BACAS', 'name' => 'Arts and Sciences']);
         $bsit = Program::create(['department_id' => $ccs->id, 'code' => 'BSIT', 'name' => 'Information Technology']);
         $bscs = Program::create(['department_id' => $ccs->id, 'code' => 'BSCS', 'name' => 'Computer Science']);
         $bsis = Program::create(['department_id' => $ccs->id, 'code' => 'BSIS', 'name' => 'Information Systems']);
         $bsn = Program::create(['department_id' => $solo->id, 'code' => 'BSN', 'name' => 'Nursing']);
+        foreach ([$bacas, $bsit, $bscs, $bsis, $bsn] as $program) {
+            $this->createApprovedTimetable($semester, $program);
+        }
 
         $course = fn (string $code, Departments $dept) => Course::create([
             'course_code' => $code, 'course_name' => "{$code} Course", 'lecture_hours' => 3, 'lab_hours' => 0,

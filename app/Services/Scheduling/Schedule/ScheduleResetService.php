@@ -55,14 +55,14 @@ final class ScheduleResetService
      */
     public function preview(Request $request, int $semesterId, array $sectionIds): array
     {
-        return $this->describe($this->plan($request, $semesterId, $sectionIds, locked: false));
+        $semester = $this->requireActiveSemester($semesterId, locked: false);
+
+        return $this->describe($this->plan($request, $semester, $sectionIds, locked: false));
     }
 
     /**
-     * Deletes the reviewed target, or nothing. Locks: the semester scheduling lock first (as every
-     * schedule write takes it), then, as the first statement of the transaction, the department
-     * workflow row lock used by submission, recall, and review. The whole plan is recomputed under
-     * both locks and must still match the reviewed token.
+     * Lock the scheduling scope, then the semester rows shared with activation, then the department
+     * workflow rows used by submission and review. Recompute the plan before deleting anything.
      *
      * @param  list<int>  $sectionIds
      * @return array<string, mixed>
@@ -70,16 +70,18 @@ final class ScheduleResetService
     public function reset(Request $request, int $semesterId, array $sectionIds, string $expectedToken): array
     {
         // Unlocked preflight: fails fast and names the departments whose workflow rows to lock.
-        $preflight = $this->plan($request, $semesterId, $sectionIds, locked: false);
+        $semester = $this->requireActiveSemester($semesterId, locked: false);
+        $preflight = $this->plan($request, $semester, $sectionIds, locked: false);
         $departmentIds = $preflight['sections']->pluck('department_id')->map('intval')->unique()->sort()->values()->all();
 
         $plan = $this->scheduleWriteLock->execute([$semesterId], fn (): array => DB::transaction(
             function () use ($request, $semesterId, $sectionIds, $expectedToken, $departmentIds): array {
+                $semester = $this->requireActiveSemester($semesterId, locked: true);
                 foreach ($departmentIds as $departmentId) {
                     Departments::query()->whereKey($departmentId)->lockForUpdate()->value('id');
                 }
 
-                $plan = $this->plan($request, $semesterId, $sectionIds, locked: true);
+                $plan = $this->plan($request, $semester, $sectionIds, locked: true);
                 if (! hash_equals($plan['token'], $expectedToken)) {
                     throw new ScheduleResetRejected(409, [
                         'message' => 'The schedules for these sections changed after you reviewed them. Review the updated counts and confirm again.',
@@ -139,25 +141,33 @@ final class ScheduleResetService
         ];
     }
 
-    /**
-     * @param  list<int>  $sectionIds
-     * @return array{semester: Semester, sections: Collection<int, Sections>, section_ids: list<int>, schedules: Collection<int, Schedule>, split_ids: list<int>, archived_split_ids: list<int>, assigned: Collection<int, Schedule>, cross_department_released: Collection<int, Schedule>, token: string}
-     */
-    private function plan(Request $request, int $semesterId, array $sectionIds, bool $locked): array
+    private function requireActiveSemester(int $semesterId, bool $locked): Semester
     {
-        $sectionIds = array_values(array_unique(array_map('intval', $sectionIds)));
-        sort($sectionIds);
-
-        $semester = Semester::query()->find($semesterId);
-        if ($semester === null) {
-            throw new ScheduleResetRejected(422, ['message' => 'The selected semester no longer exists.', 'code' => 'reset_scope_invalid']);
+        if ($locked) {
+            $active = Semester::lockPeriods()->where('is_active', true);
+            $semester = $active->count() === 1 ? $active->first() : null;
+        } else {
+            $semester = Semester::current();
         }
-        if (! $semester->is_active) {
+        if ((int) $semester?->id !== $semesterId) {
             throw new ScheduleResetRejected(422, [
                 'message' => 'Only the active semester\'s schedules can be reset. Past terms stay in Schedule History.',
                 'code' => 'reset_scope_invalid',
             ]);
         }
+
+        return $semester;
+    }
+
+    /**
+     * @param  list<int>  $sectionIds
+     * @return array{semester: Semester, sections: Collection<int, Sections>, section_ids: list<int>, schedules: Collection<int, Schedule>, split_ids: list<int>, archived_split_ids: list<int>, assigned: Collection<int, Schedule>, cross_department_released: Collection<int, Schedule>, token: string}
+     */
+    private function plan(Request $request, Semester $semester, array $sectionIds, bool $locked): array
+    {
+        $semesterId = (int) $semester->id;
+        $sectionIds = array_values(array_unique(array_map('intval', $sectionIds)));
+        sort($sectionIds);
 
         $sections = Sections::query()->whereIn('id', $sectionIds)->orderBy('id')
             ->when($locked, fn ($query) => $query->lockForUpdate())

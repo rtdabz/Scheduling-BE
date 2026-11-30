@@ -143,6 +143,20 @@ class CrossDepartmentApprovalGateTest extends TestCase
             ->putJson("/api/course-teaching-assignments/{$fixture['casCourse']->id}", ['teaching_department_id' => $fixture['it']->id]));
     }
 
+    public function test_a_finalized_meeting_cannot_unlock_a_partially_approved_section(): void
+    {
+        $fixture = $this->fixture();
+        $finalized = $this->ownSchedule($fixture, 'finalized');
+        $draft = $finalized->replicate()->fill(['status' => 'draft', 'day' => 'Wednesday']);
+        $draft->save();
+
+        $this->actingAs($fixture['casSecretary'])->getJson("/api/departments/{$fixture['cas']->id}/schedule-status")
+            ->assertOk()->assertJsonPath('cross_department_unlocked', false);
+        $this->assertLocked($this->putJson("/api/course-teaching-assignments/{$fixture['casCourse']->id}", [
+            'teaching_department_id' => $fixture['it']->id,
+        ]));
+    }
+
     public function test_the_gate_follows_approval_status_changes(): void
     {
         $fixture = $this->fixture();

@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Scheduling;
 use App\Exceptions\ScheduleConflictException;
 use App\Http\Controllers\Concerns\EnforcesFacultyUnitCeiling;
 use App\Http\Controllers\Controller;
+use App\Http\Middleware\AssignmentSemester;
 use App\Models\Course;
 use App\Models\Faculty;
 use App\Models\Rooms;
@@ -15,6 +16,7 @@ use App\Models\Sections;
 use App\Models\Semester;
 use App\Services\FacultyLoadService;
 use App\Services\ScheduleHistoryRecorder;
+use App\Services\Scheduling\Department\CrossDepartmentApprovalGate;
 use App\Services\Scheduling\Engine\RuleEngine;
 use App\Services\Scheduling\Generation\ComponentRequiredDays;
 use App\Services\Scheduling\Lock\SchedulingScopeLock;
@@ -24,7 +26,7 @@ use App\Services\Scheduling\Recommendations\RecommendationSource;
 use App\Services\Scheduling\Schedule\BatchConflictMessages;
 use App\Services\Scheduling\Schedule\BatchConflictValidator;
 use App\Services\Scheduling\Schedule\DelegatedCourseSchedules;
-use App\Services\Scheduling\Schedule\ManualHybridFacultyAssignmentResolver;
+use App\Services\Scheduling\Schedule\InstructorAssignmentMeetings;
 use App\Services\Scheduling\Schedule\ProgramCourseVisibility;
 use App\Services\Scheduling\Schedule\SameTimePartnerMover;
 use App\Services\Scheduling\Schedule\ScheduleAuthorizationService;
@@ -40,6 +42,7 @@ use App\Services\TimeslotService;
 use App\Support\ApiCache;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
+use Illuminate\Http\Exceptions\HttpResponseException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Collection;
@@ -67,7 +70,8 @@ class ScheduleController extends Controller
         private readonly BatchConflictValidator $batchConflicts,
         private readonly FacultyLoadService $facultyLoad,
         private readonly ScheduleAuthorizationService $authorization,
-        private readonly ManualHybridFacultyAssignmentResolver $manualHybridAssignments,
+        private readonly CrossDepartmentApprovalGate $approvalGate,
+        private readonly InstructorAssignmentMeetings $assignmentMeetings,
         private readonly ScheduleHistoryRecorder $historyRecorder,
         private readonly SchedulingScopeLock $scheduleWriteLock,
         private readonly SameTimePartnerMover $sameTimePartners,
@@ -487,11 +491,6 @@ class ScheduleController extends Controller
                     return response()->json(['message' => $refusal], 422);
                 }
             }
-            if (in_array('faculty_id', $providedFields, true)
-                && (int) ($operation['faculty_id'] ?? 0) !== (int) ($existing->faculty_id ?? 0)
-                && app(ProgramCourseVisibility::class)->hiddenInstructorScheduleIds($request, [$existing]) !== []) {
-                return response()->json(['message' => ProgramCourseVisibility::ASSIGNED_ELSEWHERE], 403);
-            }
             $statusOnlyUpdate = array_key_exists('status', $operation)
                 && $operation['status'] !== $existing->status
                 && ! in_array($operation['status'], ['finalized', 'reassignment'], true)
@@ -532,8 +531,10 @@ class ScheduleController extends Controller
         $releasedInstructorRows = new \Illuminate\Database\Eloquent\Collection;
 
         try {
-            $this->withScheduleWriteLock($this->conflictScopeSemesterIds($validated['operations'], $deleteIds), function () use ($validated, $deleteIds, $mergedIgnoreIds, $componentRequiredDays, &$savedSchedules, &$notificationScheduleIds, &$deletedScheduleIds, &$resolvedConflicts, &$releasedInstructorRows): void {
-                DB::transaction(function () use ($validated, $deleteIds, $mergedIgnoreIds, $componentRequiredDays, &$savedSchedules, &$notificationScheduleIds, &$deletedScheduleIds, &$resolvedConflicts, &$releasedInstructorRows): void {
+            $semesterIds = [...$this->conflictScopeSemesterIds($validated['operations'], $deleteIds), ...$existingBatchSchedules->pluck('semester_id')];
+            $this->withScheduleWriteLock($semesterIds, function () use ($request, $validated, $deleteIds, $mergedIgnoreIds, $componentRequiredDays, $providedOperationFields, &$savedSchedules, &$notificationScheduleIds, &$deletedScheduleIds, &$resolvedConflicts, &$releasedInstructorRows): void {
+                DB::transaction(function () use ($request, $validated, $deleteIds, $mergedIgnoreIds, $componentRequiredDays, $providedOperationFields, &$savedSchedules, &$notificationScheduleIds, &$deletedScheduleIds, &$resolvedConflicts, &$releasedInstructorRows): void {
+                    $validated['operations'] = $this->revalidateBatchStaffing($request, $validated['operations'], $providedOperationFields);
                     $sectionsById = [];
                     $allViolations = array_merge(
                         $this->checkIntraBatchConflicts($validated['operations']),
@@ -631,6 +632,9 @@ class ScheduleController extends Controller
                             $targetSectionId = isset($op['section_id']) ? $sectionId : (int) $schedule->section_id;
                             if ($schedule->curriculum_id === null || (int) $schedule->section_id !== $targetSectionId) {
                                 $op['curriculum_id'] = ($sectionsById[$targetSectionId] ??= Sections::find($targetSectionId))?->curriculum_id;
+                            }
+                            if ($schedule->faculty_id !== null && array_key_exists('faculty_id', $op) && $op['faculty_id'] === null) {
+                                $op += $this->releasedFacultyValues(null);
                             }
                             $schedule->update($op);
                         } else {
@@ -758,8 +762,71 @@ class ScheduleController extends Controller
     }
 
     /**
-     * @param  list<int>  $semesterIds
+     * @param  list<array<string, mixed>>  $operations
+     * @param  array<int, list<string>>  $providedFields
+     * @return list<array<string, mixed>>
      */
+    private function revalidateBatchStaffing(Request $request, array $operations, array $providedFields): array
+    {
+        if ($providedFields === []) {
+            return $operations;
+        }
+
+        $hasExplicitFaculty = collect($providedFields)->contains(fn (array $fields): bool => in_array('faculty_id', $fields, true));
+        $activeSemesterId = $hasExplicitFaculty ? (int) AssignmentSemester::lock($request)->id : null;
+        $schedules = Schedule::query()->whereKey(array_keys($providedFields))->orderBy('id')->lockForUpdate()->get()->keyBy('id');
+        $requestedFaculty = collect($operations)
+            ->filter(fn (array $operation): bool => isset($operation['id']) && in_array('faculty_id', $providedFields[$operation['id']] ?? [], true))
+            ->mapWithKeys(fn (array $operation): array => [(int) $operation['id'] => isset($operation['faculty_id']) ? (int) $operation['faculty_id'] : null]);
+
+        foreach ($operations as &$operation) {
+            $schedule = isset($operation['id']) ? $schedules->get((int) $operation['id']) : null;
+            if ($schedule === null) {
+                continue;
+            }
+
+            if (! in_array('faculty_id', $providedFields[$schedule->id], true)) {
+                // Hydration before the lock can carry an instructor that has since changed.
+                $operation['faculty_id'] = $schedule->faculty_id;
+
+                continue;
+            }
+
+            $facultyId = isset($operation['faculty_id']) ? (int) $operation['faculty_id'] : null;
+            if ($facultyId === ($schedule->faculty_id === null ? null : (int) $schedule->faculty_id)) {
+                continue;
+            }
+
+            AssignmentSemester::ensureTarget((int) $schedule->semester_id, $activeSemesterId);
+            AssignmentSemester::ensureTarget((int) $operation['semester_id'], $activeSemesterId);
+            abort_if(app(ProgramCourseVisibility::class)->hiddenInstructorScheduleIds($request, [$schedule]) !== [],
+                403, ProgramCourseVisibility::ASSIGNED_ELSEWHERE);
+            abort_if($this->authorization->majorInstructorAssignmentBlocked($request, [$schedule]),
+                403, ScheduleAuthorizationService::MAJOR_INSTRUCTOR_FORBIDDEN_MESSAGE);
+            abort_if($facultyId !== null && ! Faculty::query()->whereKey($facultyId)->exists(), 422, 'Select an instructor who is available for staffing.');
+            $meetings = $this->assignmentMeetings->linked($schedule);
+            abort_unless($this->authorization->scheduleIdsAssignableByDepartment($request, $meetings->modelKeys()),
+                403, ProgramCourseVisibility::ASSIGNED_ELSEWHERE);
+            abort_unless($this->authorization->instructorIdsBelongToProgram($request, [$facultyId]),
+                422, ScheduleAuthorizationService::INSTRUCTOR_PROGRAM_FORBIDDEN_MESSAGE);
+            $this->assignmentMeetings->reopenArchivedAssignments($meetings);
+            foreach ($meetings as $meeting) {
+                if ($error = SchedulingPolicy::instructorAssignmentEditError($meeting, $facultyId, allowRetainedRemoval: true)) {
+                    abort(422, $error);
+                }
+            }
+            if ($waiting = $this->approvalGate->incomingRefusal($meetings, (int) $request->user()?->department_id, $activeSemesterId)) {
+                throw new HttpResponseException($waiting);
+            }
+            abort_unless($meetings->every(fn (Schedule $meeting): bool => $requestedFaculty->has($meeting->id)
+                && $requestedFaculty->get($meeting->id) === $facultyId), 422, 'Set the same instructor on every linked meeting.');
+        }
+        unset($operation);
+
+        return $operations;
+    }
+
+    /** @param list<int> $semesterIds */
     private function withScheduleWriteLock(array $semesterIds, callable $callback): mixed
     {
         return $this->scheduleWriteLock->execute($semesterIds, $callback);
@@ -1232,30 +1299,6 @@ class ScheduleController extends Controller
         return app(BatchConflictMessages::class)->describe($this->batchConflicts->validate($operations), $operations);
     }
 
-    /**
-     * @return string|null Error message when the write is not allowed at this stage.
-     */
-    private function instructorAssignmentStageError(Schedule $schedule, ?int $requestedFacultyId): ?string
-    {
-        $currentFacultyId = $schedule->faculty_id === null ? null : (int) $schedule->faculty_id;
-
-        if ($requestedFacultyId === null || $requestedFacultyId === $currentFacultyId) {
-            return null;
-        }
-
-        if ((bool) $schedule->faculty_assignment_done) {
-            return 'Instructor assignments are marked done. Choose Edit Assignments before changing them.';
-        }
-
-        if (in_array($schedule->status, SchedulingPolicy::INSTRUCTOR_ASSIGNABLE_STATUSES, true)) {
-            return null;
-        }
-
-        return $schedule->status === 'finalized'
-            ? 'A finalized schedule cannot be reassigned.'
-            : 'Instructor assignment is available only after VPAA approval.';
-    }
-
     private function hydrateExistingScheduleOperation(array $operation): array
     {
         if (! isset($operation['id'])) {
@@ -1346,7 +1389,7 @@ class ScheduleController extends Controller
             'semester_id' => 'sometimes|required|exists:semesters,id',
             'section_id' => 'sometimes|required|exists:sections,id',
             'course_id' => 'sometimes|required|exists:courses,id',
-            'faculty_id' => 'nullable|exists:faculties,id',
+            'faculty_id' => 'nullable|exists:faculties,id,deleted_at,NULL',
             'room_id' => 'sometimes|nullable|exists:rooms,id',
             'department_id' => 'sometimes|required|exists:departments,id',
             'day' => SchedulingPolicy::allowedDaysRule('sometimes'),
@@ -1399,56 +1442,6 @@ class ScheduleController extends Controller
             return response()->json(['message' => ScheduleAuthorizationService::MAJOR_INSTRUCTOR_FORBIDDEN_MESSAGE], 403);
         }
 
-        if (array_key_exists('faculty_id', $validated)) {
-            $stageError = $this->instructorAssignmentStageError(
-                $schedule,
-                $validated['faculty_id'] === null ? null : (int) $validated['faculty_id'],
-            );
-
-            if ($stageError !== null) {
-                return response()->json(['message' => $stageError], 422);
-            }
-        }
-
-        $assignedFacultyId = ($validated['faculty_id'] ?? null) !== null
-            ? (int) $validated['faculty_id']
-            : null;
-
-        if ($assignedFacultyId !== null) {
-            $faculty = Faculty::query()->find($assignedFacultyId);
-            $pair = $faculty !== null ? $this->loadPairForSchedule($schedule) : null;
-
-            if ($pair !== null) {
-                $projection = $this->withAssignmentLabel(
-                    $this->facultyLoad->projectLoad($faculty, $this->activeSemesterId(), [$pair]),
-                    $this->assignmentLabelForSchedule($schedule),
-                );
-                $refusal = $this->unitCeilingRefusal([$projection]);
-                if ($refusal !== null) {
-                    return $refusal;
-                }
-            }
-        }
-
-        $manualFacultySchedules = array_key_exists('faculty_id', $validated)
-            ? $this->manualHybridAssignments->resolve($schedule)
-            : collect([$schedule]);
-
-        if (array_key_exists('faculty_id', $validated)) {
-            foreach ($manualFacultySchedules as $relatedSchedule) {
-                if ((int) $relatedSchedule->id === (int) $schedule->id) {
-                    continue;
-                }
-                $stageError = $this->instructorAssignmentStageError(
-                    $relatedSchedule,
-                    $validated['faculty_id'] === null ? null : (int) $validated['faculty_id'],
-                );
-                if ($stageError !== null) {
-                    return response()->json(['message' => $stageError], 422);
-                }
-            }
-        }
-
         $plottingFields = [
             'semester_id', 'section_id', 'course_id', 'subject_id', 'room_id', 'department_id',
             'day', 'start_time', 'end_time', 'mode', 'is_hybrid', 'preferred_pattern',
@@ -1457,6 +1450,31 @@ class ScheduleController extends Controller
         $changesPlotting = collect($plottingFields)->contains(
             static fn (string $field): bool => array_key_exists($field, $validated)
         );
+        $writesFaculty = array_key_exists('faculty_id', $validated);
+        $instructorOnly = $writesFaculty && ! $changesPlotting;
+        $facultySchedules = collect([$schedule]);
+        if ($writesFaculty && ($instructorOnly || (int) ($validated['faculty_id'] ?? 0) !== (int) ($schedule->faculty_id ?? 0))) {
+            $activeSemesterId = (int) $request->attributes->get(AssignmentSemester::ATTRIBUTE)->id;
+            AssignmentSemester::ensureTarget((int) $schedule->semester_id, $activeSemesterId);
+            $requestedFacultyId = isset($validated['faculty_id']) ? (int) $validated['faculty_id'] : null;
+            $facultySchedules = $this->assignmentMeetings->linked($schedule);
+            if (! $this->authorization->scheduleIdsAssignableByDepartment($request, $facultySchedules->modelKeys())
+                || $this->authorization->majorInstructorAssignmentBlocked($request, $facultySchedules)) {
+                return response()->json(['message' => 'You can only assign instructors for linked meetings your department teaches.'], 403);
+            }
+            if (! $this->authorization->instructorIdsBelongToProgram($request, [$requestedFacultyId])) {
+                return response()->json(['message' => ScheduleAuthorizationService::INSTRUCTOR_PROGRAM_FORBIDDEN_MESSAGE], 422);
+            }
+            $this->assignmentMeetings->reopenArchivedAssignments($facultySchedules);
+            foreach ($facultySchedules as $meeting) {
+                if ($error = SchedulingPolicy::instructorAssignmentEditError($meeting, $requestedFacultyId, allowRetainedRemoval: true)) {
+                    return response()->json(['message' => $error], 422);
+                }
+            }
+            if ($waiting = $this->approvalGate->incomingRefusal($facultySchedules, (int) $request->user()?->department_id, $activeSemesterId)) {
+                return $waiting;
+            }
+        }
         if ($changesPlotting && ! in_array($schedule->status, self::PLOTTING_EDITABLE_STATUSES, true)) {
             return response()->json([
                 'message' => 'This schedule is locked at its current approval stage. Recall it or return it to revision before editing the timetable.',
@@ -1473,14 +1491,14 @@ class ScheduleController extends Controller
             $validated['curriculum_id'] = Sections::whereKey($validated['section_id'])->value('curriculum_id');
         }
 
-        $manualFacultyScheduleIds = $manualFacultySchedules
+        $facultyScheduleIds = $facultySchedules
             ->pluck('id')
             ->map(static fn ($id): int => (int) $id)
             ->values()
             ->all();
         $attemptData = array_merge($schedule->toArray(), $validated, [
             'ignore_schedule_id' => array_key_exists('faculty_id', $validated)
-                ? $manualFacultyScheduleIds
+                ? $facultyScheduleIds
                 : $schedule->id,
         ]);
 
@@ -1488,20 +1506,35 @@ class ScheduleController extends Controller
 
         $groupPartners = $this->sameTimePartners->partnersFor($schedule, $validated);
 
-        $instructorOnly = ! $changesPlotting && array_key_exists('faculty_id', $validated);
-
         /** @var list<int> $movedPartnerIds */
         $movedPartnerIds = [];
         $resolvedConflicts = [];
 
         try {
             $actorId = $request->user()?->id;
-            $this->withScheduleWriteLock($semesterId > 0 ? [$semesterId] : [], function () use ($schedule, $validated, $attemptData, $manualFacultySchedules, $manualFacultyScheduleIds, $groupPartners, $instructorOnly, $semesterId, $actorId, &$movedPartnerIds, &$resolvedConflicts): void {
-                DB::transaction(function () use ($schedule, $validated, $attemptData, $manualFacultySchedules, $manualFacultyScheduleIds, $groupPartners, $instructorOnly, $semesterId, $actorId, &$movedPartnerIds, &$resolvedConflicts): void {
+            $save = function () use ($request, $schedule, $validated, $attemptData, $facultySchedules, $facultyScheduleIds, $groupPartners, $instructorOnly, $semesterId, $actorId, &$movedPartnerIds, &$resolvedConflicts): void {
+                DB::transaction(function () use ($request, $schedule, $validated, $attemptData, $facultySchedules, $facultyScheduleIds, $groupPartners, $instructorOnly, $semesterId, $actorId, &$movedPartnerIds, &$resolvedConflicts): void {
+                    if (array_key_exists('faculty_id', $validated)) {
+                        $activeSemesterId = (int) $request->attributes->get(AssignmentSemester::ATTRIBUTE)->id;
+                        AssignmentSemester::ensureTarget((int) $schedule->semester_id, $activeSemesterId);
+                        AssignmentSemester::ensureTarget($semesterId, $activeSemesterId);
+
+                        $faculty = $validated['faculty_id'] === null ? null : Faculty::query()->find($validated['faculty_id']);
+                        if ($faculty !== null && ($pair = $this->loadPairForSchedule($schedule)) !== null) {
+                            $projection = $this->withAssignmentLabel(
+                                $this->facultyLoad->projectLoad($faculty, $activeSemesterId, [$pair]),
+                                $this->assignmentLabelForSchedule($schedule),
+                            );
+                            if ($refusal = $this->unitCeilingRefusal([$projection])) {
+                                throw new HttpResponseException($refusal);
+                            }
+                        }
+                    }
+
                     $touchedIds = array_values(array_unique(array_map('intval', [
                         (int) $schedule->id,
                         ...$groupPartners->pluck('id')->all(),
-                        ...$manualFacultyScheduleIds,
+                        ...$facultyScheduleIds,
                     ])));
                     $conflictsBefore = $this->conflictsTouching((int) $semesterId, $touchedIds);
                     $revisionBefore = Schedule::query()->whereIn('id', $touchedIds)->get();
@@ -1524,7 +1557,7 @@ class ScheduleController extends Controller
                         : $validated);
 
                     if (array_key_exists('faculty_id', $validated)) {
-                        foreach ($manualFacultySchedules as $relatedSchedule) {
+                        foreach ($facultySchedules as $relatedSchedule) {
                             if ((int) $relatedSchedule->id === (int) $schedule->id) {
                                 continue;
                             }
@@ -1532,14 +1565,14 @@ class ScheduleController extends Controller
                                 $relatedSchedule->toArray(),
                                 [
                                     'faculty_id' => $validated['faculty_id'],
-                                    'ignore_schedule_id' => $manualFacultyScheduleIds,
+                                    'ignore_schedule_id' => $facultyScheduleIds,
                                 ],
                             );
                             $relatedViolations = $this->ruleEngine->validateInstructorAssignment($relatedAttempt);
                             if (! empty($relatedViolations)) {
                                 throw new ScheduleConflictException(
                                     $relatedViolations,
-                                    'Instructor assignment conflicts with a related hybrid schedule.',
+                                    'Instructor assignment conflicts with a linked meeting.',
                                 );
                             }
                             $relatedSchedule->update(['faculty_id' => $validated['faculty_id']] + $this->releasedFacultyValues($validated['faculty_id']));
@@ -1558,7 +1591,13 @@ class ScheduleController extends Controller
                         'update',
                     );
                 });
-            });
+            };
+
+            if ($request->attributes->has(AssignmentSemester::ATTRIBUTE)) {
+                $save();
+            } else {
+                $this->withScheduleWriteLock($semesterId > 0 ? [$semesterId] : [], $save);
+            }
         } catch (ScheduleConflictException $exception) {
             return response()->json($exception->payload(), 422);
         }
@@ -1586,7 +1625,7 @@ class ScheduleController extends Controller
             ],
             'created_at' => now(),
         ]);
-        ApiCache::forgetGroups(['faculty.index', 'initial.data']);
+        DB::afterCommit(fn () => ApiCache::forgetGroups(['instructor_assignments.index', 'faculty.index', 'initial.data']));
 
         if (array_key_exists('faculty_id', $validated)) {
             return response()->json([
@@ -1594,7 +1633,7 @@ class ScheduleController extends Controller
                 'resolved_conflicts' => $resolvedConflicts,
                 'schedule' => $schedule,
                 'schedules' => Schedule::query()
-                    ->whereIn('id', $manualFacultyScheduleIds)
+                    ->whereIn('id', $facultyScheduleIds)
                     ->with(Schedule::RESPONSE_RELATIONS)
                     ->get(),
             ]);
@@ -1964,21 +2003,19 @@ class ScheduleController extends Controller
             'assignments' => 'required|array|min:1',
             'assignments.*.schedule_ids' => 'required|array|min:1',
             'assignments.*.schedule_ids.*' => 'integer|exists:schedules,id',
-            'assignments.*.faculty_id' => 'nullable|integer|exists:faculties,id',
+            'assignments.*.faculty_id' => 'nullable|integer|exists:faculties,id,deleted_at,NULL',
         ]);
 
+        $seedIds = collect($validated['assignments'])->pluck('schedule_ids')->flatten()->unique()->all();
+        $seeds = Schedule::query()->whereKey($seedIds)->get()->keyBy('id');
+        if ($seeds->count() !== count($seedIds)) {
+            return response()->json(['message' => 'A selected schedule no longer exists.'], 422);
+        }
         $expandedAssignments = [];
         foreach ($validated['assignments'] as $assignment) {
-            $assignmentScheduleIds = array_map('intval', $assignment['schedule_ids']);
-            foreach (Schedule::query()->whereIn('id', $assignmentScheduleIds)->get() as $schedule) {
-                $assignmentScheduleIds = array_merge(
-                    $assignmentScheduleIds,
-                    $this->manualHybridAssignments->resolve($schedule)->modelKeys(),
-                );
-            }
             $expandedAssignments[] = [
                 ...$assignment,
-                'schedule_ids' => array_values(array_unique($assignmentScheduleIds)),
+                'schedule_ids' => $this->assignmentMeetings->expandLinked($seeds->only($assignment['schedule_ids']))->modelKeys(),
             ];
         }
         $validated['assignments'] = $expandedAssignments;
@@ -2002,64 +2039,35 @@ class ScheduleController extends Controller
             ], 403);
         }
 
-        $programId = $request->user()?->role === 'program_head'
-            ? (int) ($request->user()?->program_id ?? 0)
-            : null;
-        if ($programId !== null) {
-            $facultyIds = collect($validated['assignments'])
-                ->pluck('faculty_id')
-                ->filter(fn ($facultyId) => $facultyId !== null)
-                ->map('intval')
-                ->unique()
-                ->values();
-            $matchingFacultyCount = Faculty::query()
-                ->whereIn('id', $facultyIds)
-                ->where('program_id', $programId)
-                ->count();
-
-            if ($matchingFacultyCount !== $facultyIds->count()) {
-                return response()->json([
-                    'message' => 'Program Heads can only assign instructors from their assigned program.',
-                ], 422);
-            }
+        if (! $this->authorization->instructorIdsBelongToProgram($request, collect($validated['assignments'])->pluck('faculty_id'))) {
+            return response()->json(['message' => ScheduleAuthorizationService::INSTRUCTOR_PROGRAM_FORBIDDEN_MESSAGE], 422);
         }
 
         $schedules = Schedule::query()
             ->whereIn('id', $scheduleIds)
+            ->orderBy('id')
+            ->lockForUpdate()
             ->get()
             ->keyBy(static fn (Schedule $schedule): int => (int) $schedule->id);
+
+        $activeSemesterId = (int) $request->attributes->get(AssignmentSemester::ATTRIBUTE)->id;
+        foreach ($schedules as $schedule) {
+            AssignmentSemester::ensureTarget((int) $schedule->semester_id, $activeSemesterId);
+        }
 
         if ($this->authorization->majorInstructorAssignmentBlocked($request, $schedules)) {
             return response()->json(['message' => ScheduleAuthorizationService::MAJOR_INSTRUCTOR_FORBIDDEN_MESSAGE], 403);
         }
 
-        if ($programId !== null) {
-            // Per class: a returned class is no longer handed to the teaching program.
-            $schedules->each->loadMissing('course');
-            $programScheduleCount = $schedules->filter(function (Schedule $schedule) use ($programId): bool {
-                $course = SchedulingPolicy::courseForSchedule($schedule);
-
-                return $course !== null
-                    && ((int) ($course->program_id ?? 0) === $programId || (int) ($course->teaching_program_id ?? 0) === $programId);
-            })->count();
-
-            if ($programScheduleCount !== count($scheduleIds)) {
-                return response()->json([
-                    'message' => 'Program Heads can only assign courses assigned to their program.',
-                ], 403);
-            }
-        }
-
+        $this->assignmentMeetings->reopenArchivedAssignments($schedules);
         foreach ($validated['assignments'] as $assignment) {
             $facultyId = isset($assignment['faculty_id']) ? (int) $assignment['faculty_id'] : null;
-
-            foreach ($assignment['schedule_ids'] as $scheduleId) {
-                $schedule = $schedules->get((int) $scheduleId);
-                if ($schedule === null) {
-                    continue;
-                }
-
-                $stageError = $this->instructorAssignmentStageError($schedule, $facultyId);
+            foreach ($schedules->only($assignment['schedule_ids']) as $schedule) {
+                $stageError = SchedulingPolicy::instructorAssignmentEditError(
+                    $schedule,
+                    $facultyId,
+                    allowRetainedRemoval: (int) $schedule->department_id === (int) $request->user()?->department_id,
+                );
                 if ($stageError !== null) {
                     return response()->json([
                         'message' => $stageError,
@@ -2071,6 +2079,10 @@ class ScheduleController extends Controller
                     ], 422);
                 }
             }
+        }
+
+        if ($waiting = $this->approvalGate->incomingRefusal($schedules, (int) $request->user()?->department_id, $activeSemesterId)) {
+            return $waiting;
         }
 
         $rowsByFaculty = [];
@@ -2092,86 +2104,55 @@ class ScheduleController extends Controller
         }
 
         $projections = [];
-
-        if ($rowsByFaculty !== []) {
-            $activeSemesterId = $this->activeSemesterId();
-            $faculties = Faculty::query()->whereIn('id', array_keys($rowsByFaculty))->get();
-
-            foreach ($faculties as $faculty) {
-                $rows = $rowsByFaculty[(int) $faculty->id] ?? [];
-                $pairs = $this->loadPairsForSchedules($rows);
-
-                $projections[] = $this->withAssignmentLabel(
-                    $this->facultyLoad->projectLoad($faculty, $activeSemesterId, $pairs),
-                    $this->assignmentLabelForClasses($rows, count($pairs)),
-                );
-            }
+        foreach (Faculty::query()->whereIn('id', array_keys($rowsByFaculty))->get() as $faculty) {
+            $rows = $rowsByFaculty[(int) $faculty->id];
+            $pairs = $this->loadPairsForSchedules($rows);
+            $projections[] = $this->withAssignmentLabel(
+                $this->facultyLoad->projectLoad($faculty, $activeSemesterId, $pairs),
+                $this->assignmentLabelForClasses($rows, count($pairs)),
+            );
         }
-
-        $refusal = $this->unitCeilingRefusal($projections);
-        if ($refusal !== null) {
+        if ($refusal = $this->unitCeilingRefusal($projections)) {
             return $refusal;
         }
 
-        $semesterIds = $schedules
-            ->pluck('semester_id')
-            ->filter()
-            ->map('intval')
-            ->unique()
-            ->sort()
-            ->values()
-            ->all();
-
         try {
-            $this->withScheduleWriteLock($semesterIds, function () use ($validated, $schedules): void {
-                DB::transaction(function () use ($validated, $schedules): void {
-                    foreach ($validated['assignments'] as $assignment) {
-                        $facultyId = $assignment['faculty_id'] ?? null;
-                        $facultyId = $facultyId === null ? null : (int) $facultyId;
-
-                        foreach ($assignment['schedule_ids'] as $scheduleId) {
-                            $schedule = $schedules->get((int) $scheduleId);
-                            if ($schedule === null) {
-                                throw new ScheduleConflictException(
-                                    [[
-                                        'rule' => 'missing_schedule',
-                                        'schedule_id' => (int) $scheduleId,
-                                        'message' => 'A selected schedule no longer exists.',
-                                    ]],
-                                    'A selected schedule no longer exists.',
-                                );
-                            }
-
-                            $violations = $this->ruleEngine->validateInstructorAssignment(array_merge(
-                                $schedule->toArray(),
-                                [
-                                    'faculty_id' => $facultyId,
-                                    'ignore_schedule_id' => (int) $schedule->id,
-                                ],
-                            ));
-
-                            if (! empty($violations)) {
-                                throw new ScheduleConflictException(
-                                    array_map(
-                                        static fn (array $violation): array => array_merge($violation, [
-                                            'schedule_id' => (int) $schedule->id,
-                                        ]),
-                                        $violations,
-                                    ),
-                                    'Instructor assignment conflicts with existing entries.',
-                                );
-                            }
-
-                            $schedule->update(['faculty_id' => $facultyId] + $this->releasedFacultyValues($facultyId));
-                        }
+            // AssignmentSemester owns the transaction and rolls back the batch on any refusal.
+            foreach ($validated['assignments'] as $assignment) {
+                $facultyId = isset($assignment['faculty_id']) ? (int) $assignment['faculty_id'] : null;
+                foreach ($assignment['schedule_ids'] as $scheduleId) {
+                    $schedule = $schedules->get((int) $scheduleId);
+                    if ($schedule === null) {
+                        throw new ScheduleConflictException(
+                            [[
+                                'rule' => 'missing_schedule',
+                                'schedule_id' => (int) $scheduleId,
+                                'message' => 'A selected schedule no longer exists.',
+                            ]],
+                            'A selected schedule no longer exists.',
+                        );
                     }
-                });
-            });
+
+                    $violations = $this->ruleEngine->validateInstructorAssignment([
+                        ...$schedule->toArray(),
+                        'faculty_id' => $facultyId,
+                        'ignore_schedule_id' => (int) $schedule->id,
+                    ]);
+                    if ($violations !== []) {
+                        throw new ScheduleConflictException(
+                            array_map(static fn (array $violation): array => [...$violation, 'schedule_id' => (int) $schedule->id], $violations),
+                            'Instructor assignment conflicts with existing entries.',
+                        );
+                    }
+
+                    $schedule->update(['faculty_id' => $facultyId] + $this->releasedFacultyValues($facultyId));
+                }
+            }
         } catch (ScheduleConflictException $exception) {
             return response()->json($exception->payload(), 422);
         }
 
-        ApiCache::forgetGroups(['instructor_assignments.index', 'faculty.index', 'initial.data']);
+        DB::afterCommit(fn () => ApiCache::forgetGroups(['instructor_assignments.index', 'faculty.index', 'initial.data']));
 
         foreach ($schedules->filter(fn (Schedule $row): bool => $row->wasChanged('faculty_id'))->groupBy(fn (Schedule $row): string => $row->department_id.':'.$row->semester_id.':'.($row->program_id ?? $row->section?->program_id).':'.($row->faculty_id === null ? 'released' : 'assigned')) as $group) {
             $this->notifications->notifyInstructorAssignmentProgress($group->first(), $request->user(), $group->pluck('id')->all());
@@ -2190,27 +2171,41 @@ class ScheduleController extends Controller
     public function batchFacultyDone(Request $request): JsonResponse
     {
         $validated = $request->validate(['ids' => ['required', 'array', 'min:1'], 'ids.*' => ['integer', 'exists:schedules,id'], 'done' => ['required', 'boolean']]);
-        if (! $this->authorization->scheduleIdsAssignableByDepartment($request, $validated['ids'])) {
+        $schedules = $this->assignmentMeetings->expandLinked(Schedule::query()->whereIn('id', $validated['ids'])->get());
+        $scheduleIds = $schedules->modelKeys();
+        if (! $this->authorization->scheduleIdsAssignableByDepartment($request, $scheduleIds)) {
             return response()->json(['message' => 'You can only update instructor assignments for your department.'], 403);
         }
-        $schedules = Schedule::query()->whereIn('id', $validated['ids'])->get();
-        if ($validated['done'] && $schedules->contains(fn (Schedule $schedule) => $schedule->faculty_id === null)) {
-            return response()->json(['message' => 'Assign instructors to every schedule before marking done.'], 422);
+        if ($this->authorization->majorInstructorAssignmentBlocked($request, $schedules)) {
+            return response()->json(['message' => ScheduleAuthorizationService::MAJOR_INSTRUCTOR_FORBIDDEN_MESSAGE], 403);
         }
-        $schedules->each(fn (Schedule $schedule) => $schedule->update(['faculty_assignment_done' => (bool) $validated['done']]));
-        ApiCache::forgetGroups(['instructor_assignments.index', 'faculty.index', 'initial.data']);
-        if ($validated['done'] && $schedules->isNotEmpty()) {
-            $schedules->loadMissing('course');
-            foreach ($schedules->groupBy(fn (Schedule $row): string => $row->course?->department_id.':'.$row->course?->teaching_department_id.':'.$row->course?->teaching_source_program_id) as $group) {
-                if (! $group->contains(fn (Schedule $row): bool => $row->wasChanged('faculty_assignment_done'))) {
-                    continue;
-                }
-                $first = $group->first()->fresh(['course.department', 'course.teachingDepartment']);
-                $this->notifications->notifyCrossDepartmentCompletion($first, $request->user(), $group->pluck('id')->all());
+        $activeSemesterId = (int) $request->attributes->get(AssignmentSemester::ATTRIBUTE)->id;
+        foreach ($schedules as $schedule) {
+            AssignmentSemester::ensureTarget((int) $schedule->semester_id, $activeSemesterId);
+            if ($error = SchedulingPolicy::instructorAssignmentCompletionError($schedule)) {
+                return response()->json(['message' => $error], 422);
             }
         }
+        if ($waiting = $this->approvalGate->incomingRefusal($schedules, (int) $request->user()?->department_id, $activeSemesterId)) {
+            return $waiting;
+        }
+        if ($validated['done'] && $schedules->loadMissing('faculty')->contains(fn (Schedule $schedule) => ! $schedule->hasAssignedInstructor())) {
+            return response()->json(['message' => 'Assign instructors to every schedule before marking done.'], 422);
+        }
+        $done = (bool) $validated['done'];
+        $changed = $schedules->filter(fn (Schedule $row): bool => (bool) $row->faculty_assignment_done !== $done);
+        $changed->each(fn (Schedule $row) => $row->update(['faculty_assignment_done' => $done]));
+        if ($changed->isNotEmpty()) {
+            DB::afterCommit(fn () => ApiCache::forgetGroups(['instructor_assignments.index', 'faculty.index', 'initial.data']));
+        }
+        if ($done && $changed->isNotEmpty()) {
+            // This route holds the assignment lock and commits the flags and their notices together.
+            $this->notifications->notifyCrossDepartmentCompletion($changed, $request->user());
+        }
 
-        return response()->json(['schedules' => Schedule::query()->whereIn('id', $validated['ids'])->with(Schedule::RESPONSE_RELATIONS)->get()]);
+        return response()->json(['schedules' => $this->assignmentMeetings->forWorkspace(
+            Schedule::query()->whereIn('id', $scheduleIds)->with(Schedule::RESPONSE_RELATIONS)->get(),
+        )]);
     }
 
     public function batchStatus(Request $request): JsonResponse
@@ -2276,7 +2271,7 @@ class ScheduleController extends Controller
                         });
                     }
                 })
-                ->with(['course', 'section'])
+                ->with(['course', 'section', 'faculty'])
                 ->get();
 
             $unselectedScheduleIds = $scopeSchedules->pluck('id')->diff($targetSchedules->pluck('id'));
@@ -2288,7 +2283,7 @@ class ScheduleController extends Controller
             }
 
             $missingInstructors = $scopeSchedules
-                ->filter(fn (Schedule $schedule): bool => $schedule->faculty_id === null)
+                ->filter(fn (Schedule $schedule): bool => ! $schedule->hasAssignedInstructor())
                 ->map(function (Schedule $schedule): array {
                     $component = $schedule->meeting_type === null
                         ? null
@@ -2333,7 +2328,13 @@ class ScheduleController extends Controller
         }
 
         $result = DB::transaction(function () use ($validated, $request): array {
+            $activeSemester = $request->attributes->get(AssignmentSemester::ATTRIBUTE);
             $before = Schedule::whereIn('id', $validated['ids'])->get();
+            if ($activeSemester !== null) {
+                foreach ($before as $schedule) {
+                    AssignmentSemester::ensureTarget((int) $schedule->semester_id, (int) $activeSemester->id);
+                }
+            }
             $updateValues = ['status' => $validated['status'], 'updated_at' => now()];
             if ($validated['status'] === 'finalized') {
                 $updateValues['faculty_assignment_done'] = true;
@@ -2363,7 +2364,7 @@ class ScheduleController extends Controller
         });
         $updated = $result['updated'];
         $schedules = $result['schedules'];
-        ApiCache::forgetGroups(['instructor_assignments.index', 'faculty.index', 'initial.data']);
+        DB::afterCommit(fn () => ApiCache::forgetGroups(['instructor_assignments.index', 'faculty.index', 'initial.data']));
 
         return response()->json([
             'message' => 'Batch status update completed successfully.',

@@ -32,7 +32,7 @@ class ScheduleBatchFacultyAssignmentTest extends TestCase
 
         $response = $this->actingAs($fixture['user'])->patchJson('/api/schedules/batch-faculty', [
             'assignments' => [[
-                'schedule_ids' => [$monday->id, $tuesday->id],
+                'schedule_ids' => [$monday->id],
                 'faculty_id' => $fixture['faculty']->id,
             ]],
         ]);
@@ -43,6 +43,38 @@ class ScheduleBatchFacultyAssignmentTest extends TestCase
 
         $this->assertDatabaseHas('schedules', ['id' => $monday->id, 'faculty_id' => $fixture['faculty']->id]);
         $this->assertDatabaseHas('schedules', ['id' => $tuesday->id, 'faculty_id' => $fixture['faculty']->id]);
+
+        $this->patchJson('/api/schedules/batch-faculty', ['assignments' => [['schedule_ids' => [$tuesday->id], 'faculty_id' => null]]])
+            ->assertOk()->assertJsonPath('schedules_updated', 2);
+        $this->assertNull($monday->refresh()->faculty_id);
+        $this->assertNull($tuesday->refresh()->faculty_id);
+    }
+
+    public function test_linked_lecture_and_lab_are_staffed_completed_and_cleared_apart_from_other_split_groups(): void
+    {
+        $fixture = $this->fixture();
+        $group = ['split_group_id' => 'class-components', 'is_hybrid' => true];
+        $lecture = $this->schedule($fixture, $group + ['meeting_type' => 'lecture']);
+        $lab = $this->schedule($fixture, $group + ['meeting_type' => 'laboratory', 'day' => 'Tuesday']);
+        $separate = $this->schedule($fixture, ['split_group_id' => 'independent-component', 'meeting_type' => 'laboratory', 'day' => 'Wednesday']);
+
+        $this->actingAs($fixture['user'])->patchJson('/api/schedules/batch-faculty', ['assignments' => [[
+            'schedule_ids' => [$lecture->id], 'faculty_id' => $fixture['faculty']->id,
+        ]]])->assertOk()->assertJsonPath('schedules_updated', 2);
+        $this->assertSame($fixture['faculty']->id, $lab->refresh()->faculty_id);
+        $this->assertNull($separate->refresh()->faculty_id);
+
+        $this->postJson('/api/schedules/batch', ['operations' => [['id' => $lab->id, 'faculty_id' => null]]])
+            ->assertUnprocessable()->assertJsonPath('message', 'Set the same instructor on every linked meeting.');
+        $this->patchJson('/api/schedules/batch-faculty-done', ['ids' => [$lab->id], 'done' => true])->assertOk()->assertJsonCount(2, 'schedules');
+        $this->assertTrue($lecture->refresh()->faculty_assignment_done);
+        $this->assertTrue($lab->refresh()->faculty_assignment_done);
+        $this->assertFalse($separate->refresh()->faculty_assignment_done);
+
+        $this->putJson('/api/schedules/'.$lab->id, ['faculty_id' => null])->assertOk()->assertJsonCount(2, 'schedules');
+        $this->assertNull($lecture->refresh()->faculty_id);
+        $this->assertFalse($lecture->faculty_assignment_done);
+        $this->assertNull($lab->refresh()->faculty_id);
     }
 
     public function test_a_conflicting_assignment_rolls_back_the_whole_set(): void

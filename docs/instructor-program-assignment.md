@@ -18,7 +18,7 @@ Reviewed 2026-11-15.
 - A NULL-program instructor **can** teach courses that require no specific program, in sections of **any program of their own department**: department majors with no program, GE/minor courses, and service courses delegated to the department.
 - The department checks (`major_faculty_department_alignment`, `service_subject_faculty_department_alignment`) run before and independently of the program check, so NULL never lets an instructor teach outside their department.
 - A NULL-program instructor **cannot** teach courses tied to a program (`teaching_program_id`, or a major's `program_id`). `(int) null` is `0`, which never matches.
-- Program Heads only see and assign instructors of their own program. They only assign program-tied courses, so a NULL-program instructor would be ineligible for those courses anyway.
+- Program Heads only see and assign instructors of their own program. They can staff local minors owned by their program and shared local minors offered by their program even when the course has no instructor program requirement. An incoming class explicitly delegated to a department without a receiving program is staffed by the receiving office.
 
 ## Course Assignment visibility (2026-11-25)
 
@@ -67,6 +67,13 @@ recommendations and returns use this same access check. Initial data retains con
 facts with `instructor_assignment_visible = false`; the UI excludes them from delegated choices
 and bulk actions. Actor-scoped caches and user/assignment refresh events prevent reuse of another
 program's pending count or stale selections. Course Assignment itself and conflict checks are unchanged.
+
+Incoming notices for a single course, a batch or a returned section follow the
+same receiving responsibility. A department-only handoff goes to the
+Secretary or Director. A named program's active Program Head receives its
+notice, with the office as the fallback when the program has no active head.
+Recipients need the instructor-assignment capability. The notification feed
+and unread count use the current staffing permissions for the recorded target.
 
 Verified locally on 2026-11-26: 203 backend tests (1,314 assertions), including the receiving
 visibility cases; 53 frontend tests, run with one worker and a 15-second timeout after host-load

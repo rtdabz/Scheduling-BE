@@ -646,7 +646,7 @@ class RoomRequestTest extends TestCase
     #[DataProvider('unapprovedOwnerStatuses')]
     public function test_a_room_cannot_be_requested_until_its_owner_is_vpaa_approved(string $status, string $message): void
     {
-        $f = $this->fixture();
+        $f = $this->fixture(ownerApproved: false);
         $this->bookRoom($f, $f['owner'], 'Saturday', '07:00:00', '08:30:00')->update(['status' => $status]);
 
         $this->actingAs($f['secretary'])->postJson('/api/room-requests', $this->payload($f))
@@ -661,10 +661,39 @@ class RoomRequestTest extends TestCase
             ->assertJsonPath('borrowing.message', $message);
     }
 
+    public function test_a_new_term_keeps_borrowing_closed_until_the_owner_has_an_approved_timetable(): void
+    {
+        $f = $this->fixture();
+        $next = Semester::create(['academic_year' => '2027-2028', 'semester' => '1st', 'is_active' => false, 'is_enabled' => true]);
+        $occupancyUrl = "/api/room-requests/rooms/{$f['room']->id}/occupancy";
+
+        $this->actingAs($f['secretary'])->getJson($occupancyUrl)
+            ->assertOk()->assertJsonPath('borrowing.open', true);
+        $this->actingAs($f['vpaa'])->patchJson("/api/semesters/{$next->id}/activate")->assertOk();
+
+        $payload = ['semester_id' => $next->id] + $this->payload($f);
+        $this->actingAs($f['secretary'])->getJson($occupancyUrl)
+            ->assertOk()->assertJsonPath('semester.id', $next->id)
+            ->assertJsonPath('borrowing.open', false)
+            ->assertJsonPath('borrowing.message', RoomRequestController::BORROWING_CLOSED_MESSAGE);
+        $this->postJson('/api/room-requests', $payload)
+            ->assertUnprocessable()->assertJsonPath('errors.room_id.0', RoomRequestController::BORROWING_CLOSED_MESSAGE);
+        $this->assertDatabaseMissing('room_requests', ['semester_id' => $next->id]);
+
+        $this->createApprovedTimetable($next, $f['ownerProgram']);
+        $this->getJson($occupancyUrl)->assertOk()->assertJsonPath('borrowing.open', true);
+        $id = $this->postJson('/api/room-requests', $payload)->assertCreated()->json('data.id');
+
+        Schedule::query()->where('semester_id', $next->id)->delete();
+        $this->actingAs($f['ownerSecretary'])->postJson("/api/room-requests/{$id}/approve")
+            ->assertUnprocessable()->assertJsonPath('errors.room_id.0', RoomRequestController::BORROWING_CLOSED_MESSAGE);
+        $this->postJson("/api/room-requests/{$id}/reject", ['remarks' => 'The timetable is being prepared.'])->assertOk();
+    }
+
     /** A resubmitted revision awaiting VPAA again is still "updating", not a first-time approval. */
     public function test_a_resubmitted_revision_keeps_the_updating_message(): void
     {
-        $f = $this->fixture();
+        $f = $this->fixture(ownerApproved: false);
         [$first] = $this->approvedOwnerTimetable($f);
         $first->update(['status' => 'approved_by_dean']);
 
@@ -677,7 +706,7 @@ class RoomRequestTest extends TestCase
     /** Every section counts: one approved section does not open the room while another is pending. */
     public function test_one_approved_section_does_not_open_the_room(): void
     {
-        $f = $this->fixture();
+        $f = $this->fixture(ownerApproved: false);
         $approved = $this->bookRoom($f, $f['owner'], 'Saturday', '07:00:00', '08:30:00'); // finalized
         $pending = Sections::create([
             'section_name' => 'CAS 1Y', 'year_level' => '1', 'semester' => '1st',
@@ -692,7 +721,7 @@ class RoomRequestTest extends TestCase
 
     public function test_the_room_opens_once_the_owner_is_vpaa_approved(): void
     {
-        $f = $this->fixture();
+        $f = $this->fixture(ownerApproved: false);
         $schedule = $this->bookRoom($f, $f['owner'], 'Saturday', '07:00:00', '08:30:00');
         $schedule->update(['status' => 'approved_by_dean']);
         $this->actingAs($f['secretary'])->postJson('/api/room-requests', $this->payload($f))->assertStatus(422);
@@ -750,7 +779,7 @@ class RoomRequestTest extends TestCase
     #[DataProvider('recallScopes')]
     public function test_a_refused_recall_of_an_approved_owner_keeps_borrowing_open(bool $recallAll): void
     {
-        $f = $this->fixture();
+        $f = $this->fixture(ownerApproved: false);
         [$first, $second] = $this->approvedOwnerTimetable($f);
         $grantId = $this->approvedGrant($f);
 
@@ -775,7 +804,7 @@ class RoomRequestTest extends TestCase
     /** A pending request can still be approved after the owner's recall attempt is refused. */
     public function test_a_pending_request_can_still_be_approved_after_a_refused_recall(): void
     {
-        $f = $this->fixture();
+        $f = $this->fixture(ownerApproved: false);
         [$first] = $this->approvedOwnerTimetable($f);
         $id = $this->actingAs($f['secretary'])->postJson('/api/room-requests', $this->payload($f))->assertCreated()->json('data.id');
 
@@ -792,7 +821,6 @@ class RoomRequestTest extends TestCase
     /** Two VPAA-approved owner sections, each with a class in the room. */
     private function approvedOwnerTimetable(array $f): array
     {
-        Program::create(['department_id' => $f['owner']->id, 'code' => 'BSPSY', 'name' => 'Psychology']); // recall needs a program
         $first = $this->bookRoom($f, $f['owner'], 'Saturday', '07:00:00', '08:30:00');
         $second = Sections::create([
             'section_name' => 'CAS 1Y', 'year_level' => '1', 'semester' => '1st',
@@ -820,6 +848,8 @@ class RoomRequestTest extends TestCase
     {
         $f = $this->fixture();
         $third = Departments::create(['department_name' => 'College of Engineering', 'department_code' => 'COE']);
+        $thirdProgram = Program::create(['department_id' => $third->id, 'code' => 'BSCE', 'name' => 'Civil Engineering']);
+        $this->createApprovedTimetable($f['semester'], $thirdProgram);
         $id = $this->actingAs($f['secretary'])->postJson('/api/room-requests', $this->payload($f))->assertCreated()->json('data.id');
         // Simulates data saved before the reassignment guard existed.
         Rooms::whereKey($f['room']->id)->update(['department_id' => $third->id]);
@@ -846,6 +876,7 @@ class RoomRequestTest extends TestCase
     {
         $f = $this->fixture();
         $future = Semester::create(['academic_year' => '2026-2027', 'semester' => '2nd', 'is_active' => false, 'is_enabled' => true]);
+        $this->createApprovedTimetable($future, $f['ownerProgram']);
         $third = Departments::create(['department_name' => 'College of Engineering', 'department_code' => 'COE']);
         $this->actingAs($f['secretary'])
             ->postJson('/api/room-requests', ['semester_id' => $future->id] + $this->payload($f))
@@ -1019,6 +1050,7 @@ class RoomRequestTest extends TestCase
     {
         $f = $this->fixture();
         $future = Semester::create(['academic_year' => '2026-2027', 'semester' => '2nd', 'is_active' => false, 'is_enabled' => true]);
+        $this->createApprovedTimetable($future, $f['ownerProgram']);
         $this->actingAs($f['secretary'])->postJson('/api/room-requests', $this->payload($f))->assertCreated();
         $this->actingAs($f['secretary'])->postJson('/api/room-requests', ['semester_id' => $future->id] + $this->payload($f))->assertCreated();
 
@@ -1223,7 +1255,7 @@ class RoomRequestTest extends TestCase
         }
     }
 
-    private function fixture(): array
+    private function fixture(bool $ownerApproved = true): array
     {
         $semester = Semester::create([
             'academic_year' => '2026-2027',
@@ -1241,6 +1273,10 @@ class RoomRequestTest extends TestCase
             'department_code' => 'CAS',
         ]);
         Program::create(['department_id' => $requester->id, 'code' => 'BSIT', 'name' => 'Information Technology']);
+        $ownerProgram = Program::create(['department_id' => $owner->id, 'code' => 'BSPSY', 'name' => 'Psychology']);
+        if ($ownerApproved) {
+            $this->createApprovedTimetable($semester, $ownerProgram);
+        }
 
         $section = Sections::create([
             'section_name' => 'IT 1A',
@@ -1278,6 +1314,7 @@ class RoomRequestTest extends TestCase
             'semester' => $semester,
             'requester' => $requester,
             'owner' => $owner,
+            'ownerProgram' => $ownerProgram,
             'section' => $section,
             'course' => $course,
             'room' => $this->room('RM-1', 'lecture', $owner->id),

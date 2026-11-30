@@ -27,8 +27,8 @@ final class CourseTeachingAssignments
         }
 
         return DB::transaction(function () use ($courseIds, $semesterId, $returningDepartmentId): array {
-            $active = Semester::query()->orderBy('id')->lockForUpdate()->get()->firstWhere('is_active', true);
-            if ((int) $active?->id !== $semesterId) {
+            $active = Semester::lockPeriods()->where('is_active', true);
+            if ($active->count() !== 1 || (int) $active->first()->id !== $semesterId) {
                 return [];
             }
             $courses = Course::query()->whereIn('id', $courseIds)
@@ -48,8 +48,11 @@ final class CourseTeachingAssignments
                 }
                 $returnedAt = $rows->where('delegation_returned_from_department_id', $returningDepartmentId)
                     ->pluck('delegation_returned_at')->filter()->sort()->last();
-                // An intentional assignment saved after the return must remain assigned.
-                if ($returnedAt === null || $assignments->get($course->id)?->updated_at?->gt($returnedAt)) {
+                $assignment = $assignments->get($course->id);
+                // A return older than a legacy snapshot requires historical evidence. A later
+                // touch to that snapshot is not an assignment decision. Real saves clear its flag.
+                $assignmentOrBackfillAt = $assignment?->is_legacy_snapshot ? $assignment->created_at : $assignment?->updated_at;
+                if ($returnedAt === null || $assignmentOrBackfillAt?->gt($returnedAt)) {
                     continue;
                 }
                 $course->update(array_fill_keys(self::FIELDS, null));

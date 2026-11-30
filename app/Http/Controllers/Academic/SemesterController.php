@@ -5,17 +5,18 @@ namespace App\Http\Controllers\Academic;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\Semester\StoreSemesterRequest;
 use App\Http\Requests\Semester\UpdateSemesterRequest;
+use App\Models\Course;
+use App\Models\CourseTeachingAssignment;
 use App\Models\Schedule;
 use App\Models\ScheduleHistoryVersion;
 use App\Models\ScheduleSubmission;
 use App\Models\SchedulingAuditLog;
 use App\Models\Sections;
 use App\Models\Semester;
-use App\Services\ScheduleSemesterArchiver;
 use App\Services\CourseTeachingAssignments;
+use App\Services\ScheduleSemesterArchiver;
 use App\Support\ApiCache;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 
@@ -23,11 +24,12 @@ class SemesterController extends Controller
 {
     public function index()
     {
-        $semesters = Cache::remember(ApiCache::key('semesters.index'), ApiCache::LOOKUP_TTL_SECONDS, fn () => Semester::orderBy('academic_year', 'desc')
+        $semesters = Semester::orderBy('academic_year', 'desc')
             ->orderBy('semester', 'desc')
-            ->get());
+            ->get();
 
-        return response()->json($semesters->map(fn (Semester $semester) => $this->withYearEligibility($semester)));
+        return response()->json($semesters->map(fn (Semester $semester) => $this->withYearEligibility($semester)))
+            ->header('Cache-Control', 'no-store, private');
     }
 
     public function store(StoreSemesterRequest $request)
@@ -41,7 +43,7 @@ class SemesterController extends Controller
         }
 
         $semester = DB::transaction(function () use ($academicYear, $validated) {
-            $semesters = Semester::query()->orderBy('id')->lockForUpdate()->get();
+            $semesters = Semester::lockPeriods();
             abort_if($semesters->contains(fn (Semester $semester) => $semester->academic_year === $academicYear
                 && $semester->semester === $validated['semester']), 422, 'This academic semester already exists.');
 
@@ -72,7 +74,7 @@ class SemesterController extends Controller
         $semester = DB::transaction(function () use ($id, $validated) {
             // Lock in the same order as activation so availability and period identity
             // are checked against the active context that is actually being saved.
-            $semesters = Semester::query()->orderBy('id')->lockForUpdate()->get();
+            $semesters = Semester::lockPeriods();
             $semester = $semesters->firstWhere('id', (int) $id);
             abort_unless($semester, 404);
 
@@ -151,6 +153,22 @@ class SemesterController extends Controller
         ]);
     }
 
+    public function activationPreview(int $id)
+    {
+        $semester = Semester::findOrFail($id);
+        $meetings = Schedule::query()->where('semester_id', $semester->id)
+            ->selectRaw('COUNT(*) AS meetings, COUNT(faculty_id) AS staffed_meetings')
+            ->first();
+
+        return response()->json([
+            'sections' => Sections::query()->where('semester_id', $semester->id)->count(),
+            'meetings' => (int) $meetings->meetings,
+            'staffed_meetings' => (int) $meetings->staffed_meetings,
+            'course_delegations' => CourseTeachingAssignment::query()->where('semester_id', $semester->id)
+                ->whereNotNull('teaching_department_id')->whereIn('course_id', Course::query()->select('id'))->count(),
+        ])->header('Cache-Control', 'no-store, private');
+    }
+
     public function activate(Request $request, $id, ScheduleSemesterArchiver $archiver)
     {
         $validated = $request->validate([
@@ -159,7 +177,7 @@ class SemesterController extends Controller
         ]);
         $actor = $request->user();
         [$semester, $versions] = DB::transaction(function () use ($id, $actor, $validated, $archiver) {
-            $semesters = Semester::query()->orderBy('id')->lockForUpdate()->get();
+            $semesters = Semester::lockPeriods();
             $semester = $semesters->firstWhere('id', (int) $id);
             abort_unless($semester, 404);
             $active = $semesters->where('is_active', true);
@@ -214,17 +232,22 @@ class SemesterController extends Controller
 
             return [$semester, $versions];
         }, 3);
-        ApiCache::forgetGroups([
-            'semesters.index',
-            'semesters.active',
-            'sections.index',
-            'sections.by_semester',
-            'sections.by_department',
-            'departments.index',
-            'courses.index',
-            'instructor_assignments.index',
-            'initial.data',
-        ]);
+        try {
+            ApiCache::forgetGroups([
+                'semesters.index',
+                'semesters.active',
+                'sections.index',
+                'sections.by_semester',
+                'sections.by_department',
+                'departments.index',
+                'courses.index',
+                'instructor_assignments.index',
+                'initial.data',
+            ]);
+        } catch (\Throwable $error) {
+            // The active period is already committed and is authoritative even if invalidation fails.
+            report($error);
+        }
 
         return response()->json([
             'message' => 'Semester activated successfully. Existing schedules and Schedule History are retained.',
@@ -236,13 +259,14 @@ class SemesterController extends Controller
 
     public function active()
     {
-        $semester = Cache::remember(ApiCache::key('semesters.active'), ApiCache::LOOKUP_TTL_SECONDS, fn () => Semester::where('is_active', true)->first());
+        $semester = Semester::current();
 
         if (! $semester) {
-            return response()->json(['message' => 'No active academic semester found.'], 404);
+            return response()->json(['message' => 'No unique active academic semester found.'], 404)
+                ->header('Cache-Control', 'no-store, private');
         }
 
-        return response()->json($this->withYearEligibility($semester));
+        return response()->json($this->withYearEligibility($semester))->header('Cache-Control', 'no-store, private');
     }
 
     public function activationHistory()

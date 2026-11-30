@@ -51,13 +51,29 @@ class InitialDataCompletenessTest extends TestCase
         ]);
         $current = $this->section('CMP-1A');
         $this->section('CMP-OLD', ['semester_id' => $previousYear->id]);
-        // Sections without a semester (still matched by the query for older databases) cannot be built
-        // here: the current schema makes `sections.semester_id` a required foreign key.
 
         $names = collect($this->actingAs($this->secretary)->getJson('/api/initial-data?include=sections')
             ->assertOk()->json('sections'))->pluck('section_name')->all();
 
         $this->assertSame([$current->section_name], $names);
+    }
+
+    public function test_no_active_semester_does_not_reuse_cached_or_historical_sections(): void
+    {
+        $section = $this->section('CMP-1A');
+        $url = '/api/initial-data?include=sections,schedules,schedule_submissions';
+        $this->actingAs($this->secretary)->getJson($url)->assertOk()->assertJsonPath('sections.0.id', $section->id);
+
+        // Bypass the normal API invalidation to simulate a cache on another instance.
+        DB::table('semesters')->where('id', $this->semester->id)->update(['is_active' => false]);
+
+        $this->getJson($url)->assertOk()
+            ->assertJsonPath('active_semester', null)
+            ->assertJsonPath('sections', [])
+            ->assertJsonPath('schedules', [])
+            ->assertJsonPath('schedule_submissions', []);
+        $this->getJson('/api/semesters/active')->assertNotFound();
+        $this->getJson('/api/sections/semester/'.$this->semester->id)->assertOk()->assertJsonPath('0.id', $section->id);
     }
 
     public function test_paginated_lists_are_cut_by_the_database_and_report_true_totals(): void

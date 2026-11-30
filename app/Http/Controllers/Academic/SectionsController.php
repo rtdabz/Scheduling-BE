@@ -58,17 +58,21 @@ class SectionsController extends Controller
     }
 
 
-    private function getActiveSystemSemester(): Semester
+    private function lockActiveSemester(?int $expected): Semester
     {
-        return Semester::where('is_active', true)->first()
-            ?? Semester::where('is_enabled', true)->orderBy('id')->first()
-            ?? Semester::firstOrFail();
+        $active = Semester::lockPeriods()->where('is_active', true);
+        abort_unless($active->count() === 1, 422, 'Activate one academic semester before creating sections.');
+
+        $semester = $active->first();
+        abort_if($expected !== null && $expected !== (int) $semester->id, 409,
+            'The active semester changed. Refresh Sections and review the new semester before saving.');
+
+        return $semester;
     }
 
     public function store(StoreSectionRequest $request)
     {
         $validated = $request->validated();
-        $activeSemester = $this->getActiveSystemSemester();
 
         if (! $this->authorization->payloadBelongsToDepartment($request, (int) $validated['department_id'])) {
             return response()->json(['message' => 'You can only manage sections for your department.'], 403);
@@ -86,16 +90,20 @@ class SectionsController extends Controller
             return response()->json(['message' => 'The selected curriculum is not available to this department and program.'], 422);
         }
 
-        $validated['curriculum_id'] = $curriculumId;
-        $validated['semester_id'] = $activeSemester->id;
-        $validated['semester'] = $activeSemester->semester;
-        $validated['status'] = 'active';
+        $section = DB::transaction(function () use ($validated, $curriculumId) {
+            $activeSemester = $this->lockActiveSemester(isset($validated['expected_active_semester_id']) ? (int) $validated['expected_active_semester_id'] : null);
+            unset($validated['expected_active_semester_id']);
+            $validated['curriculum_id'] = $curriculumId;
+            $validated['semester_id'] = $activeSemester->id;
+            $validated['semester'] = $activeSemester->semester;
+            $validated['status'] = 'active';
 
-        if (Sections::nameTaken((int) $validated['department_id'], (int) $activeSemester->id, $validated['section_name'])) {
-            return $this->duplicateNameResponse(['section_name' => [$this->duplicateNameMessage($validated['section_name'])]]);
-        }
+            if (Sections::nameTaken((int) $validated['department_id'], (int) $activeSemester->id, $validated['section_name'])) {
+                throw new HttpResponseException($this->duplicateNameResponse(['section_name' => [$this->duplicateNameMessage($validated['section_name'])]]));
+            }
 
-        $section = Sections::create($validated);
+            return Sections::create($validated);
+        }, 3);
         ApiCache::forgetGroups([
             'sections.index',
             'sections.by_semester',
@@ -110,7 +118,6 @@ class SectionsController extends Controller
     public function batchStore(BatchStoreSectionsRequest $request)
     {
         $validated = $request->validated();
-        $activeSemester = $this->getActiveSystemSemester();
 
         $departmentIds = collect($validated['sections'])
             ->pluck('department_id')
@@ -139,22 +146,23 @@ class SectionsController extends Controller
             }
         }
 
-        $errors = [];
-        $seen = [];
-        foreach ($validated['sections'] as $index => $data) {
-            $key = $data['department_id'].'|'.Sections::normalizeName($data['section_name']);
-            if (isset($seen[$key])) {
-                $errors["sections.{$index}.section_name"] = ['This name appears more than once in the list.'];
-            } elseif (Sections::nameTaken((int) $data['department_id'], (int) $activeSemester->id, $data['section_name'])) {
-                $errors["sections.{$index}.section_name"] = [$this->duplicateNameMessage($data['section_name'])];
+        $created = DB::transaction(function () use ($validated) {
+            $activeSemester = $this->lockActiveSemester(isset($validated['expected_active_semester_id']) ? (int) $validated['expected_active_semester_id'] : null);
+            $errors = [];
+            $seen = [];
+            foreach ($validated['sections'] as $index => $data) {
+                $key = $data['department_id'].'|'.Sections::normalizeName($data['section_name']);
+                if (isset($seen[$key])) {
+                    $errors["sections.{$index}.section_name"] = ['This name appears more than once in the list.'];
+                } elseif (Sections::nameTaken((int) $data['department_id'], (int) $activeSemester->id, $data['section_name'])) {
+                    $errors["sections.{$index}.section_name"] = [$this->duplicateNameMessage($data['section_name'])];
+                }
+                $seen[$key] = true;
             }
-            $seen[$key] = true;
-        }
-        if ($errors !== []) {
-            return $this->duplicateNameResponse($errors);
-        }
+            if ($errors !== []) {
+                throw new HttpResponseException($this->duplicateNameResponse($errors));
+            }
 
-        $created = DB::transaction(function () use ($validated, $activeSemester) {
             $list = [];
             foreach ($validated['sections'] as $data) {
                 $data['semester_id'] = $activeSemester->id;
@@ -165,7 +173,7 @@ class SectionsController extends Controller
             }
 
             return $list;
-        });
+        }, 3);
 
         ApiCache::forgetGroups([
             'sections.index',

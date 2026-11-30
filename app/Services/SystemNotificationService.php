@@ -4,11 +4,14 @@ namespace App\Services;
 
 use App\Models\Course;
 use App\Models\Departments;
+use App\Models\Program;
 use App\Models\Schedule;
 use App\Models\Semester;
 use App\Models\SystemNotification;
 use App\Models\User;
+use App\Services\Scheduling\Schedule\InstructorAssignmentMeetings;
 use App\Services\Scheduling\Support\SchedulingPolicy;
+use Illuminate\Database\Eloquent\Collection as ScheduleCollection;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Str;
@@ -162,12 +165,7 @@ class SystemNotificationService
 
     public function notifyInstructorAssignmentProgress(Schedule $schedule, User $actor, ?array $scheduleIds = null): void
     {
-        $schedule->loadMissing(['course.department', 'course.teachingDepartment', 'academicSemester']);
-
-        // Course-level completion only concerns classes that follow the course-level delegation.
-        if ($schedule->faculty_id !== null && ! SchedulingPolicy::isDetachedClass($schedule)) {
-            $this->notifyDelegatedCourseCompletion($schedule, $actor);
-        }
+        $schedule->loadMissing(['course', 'section', 'academicSemester']);
 
         $courseDepartmentId = (int) ($schedule->department_id ?? $schedule->course?->department_id ?? 0);
         if ($courseDepartmentId === 0) {
@@ -175,7 +173,7 @@ class SystemNotificationService
         }
 
         $semesterId = (int) $schedule->semester_id;
-        $programId = $schedule->program_id ?? $schedule->section?->program_id;
+        $programId = $this->offeringProgramId($schedule);
 
         $query = Schedule::query()
             ->where('semester_id', $semesterId)
@@ -184,7 +182,7 @@ class SystemNotificationService
             ->when($programId !== null, fn ($query) => $query->whereHas('section', fn ($section) => $section->where('program_id', $programId)));
 
         $total = (clone $query)->count();
-        $unassigned = (clone $query)->whereNull('faculty_id')->count();
+        $unassigned = (clone $query)->doesntHave('faculty')->count();
 
         $department = Departments::find($courseDepartmentId);
         if (! $department) {
@@ -235,7 +233,7 @@ class SystemNotificationService
             );
         }
 
-        if ($total > 0 && $unassigned === 0) {
+        if ($total > 0 && $unassigned === 0 && ! $this->isTeachingHandoff($schedule, $effective)) {
             $this->notifyRoles(
                 ['secretary', 'program_head'],
                 'instructor_assignment_completed',
@@ -260,58 +258,93 @@ class SystemNotificationService
         }
     }
 
-    private function notifyDelegatedCourseCompletion(Schedule $schedule, User $actor, ?array $completedScheduleIds = null): void
+    private function offeringProgramId(Schedule $row): ?int
     {
-        $course = $schedule->course;
-        $semesterId = (int) ($schedule->semester_id ?? 0);
-        $sourceDepartmentId = (int) ($course?->department_id ?? 0);
-        $receivingDepartmentId = (int) ($course?->teaching_department_id ?? 0);
-        if ($sourceDepartmentId === 0 || $receivingDepartmentId === 0 || $sourceDepartmentId === $receivingDepartmentId) {
-            return;
-        }
+        $programId = $row->section?->program_id ?? $row->program_id;
 
-        $courseIds = Course::query()
-            ->where('department_id', $sourceDepartmentId)
-            ->whereHas('teachingAssignments', fn ($query) => $query->where('semester_id', $semesterId)
-                ->where('teaching_department_id', $receivingDepartmentId)
-                ->when($course->teaching_source_program_id !== null, fn ($source) => $source->where('teaching_source_program_id', $course->teaching_source_program_id)))
-            ->where('status', 'active')
-            ->pluck('id');
-        if ($courseIds->isEmpty()) {
-            return;
-        }
-
-        if ($completedScheduleIds !== null) {
-            // A returned class is the source's own again; its completion is not the receiver's.
-            $completed = Schedule::query()
-                ->whereIn('id', $completedScheduleIds)
-                ->whereIn('course_id', $courseIds)
-                ->followsCourseDelegation()
-                ->get(['id', 'course_id', 'faculty_id', 'faculty_assignment_done']);
-            if ($completed->isEmpty() || $completed->contains(fn (Schedule $item) => $item->faculty_id === null || ! (bool) $item->faculty_assignment_done)) {
-                return;
-            }
-            $courseIds = $completed->pluck('course_id')->unique()->values();
-        }
-
-        if ($completedScheduleIds === null) {
-            $pending = Schedule::query()->where('semester_id', $semesterId)->whereIn('course_id', $courseIds)
-                ->followsCourseDelegation()
-                ->whereIn('status', SchedulingPolicy::INSTRUCTOR_ASSIGNED_STATUSES)->whereNull('faculty_id')->exists();
-            if ($pending) {
-                return;
-            }
-        }
-
-        $source = $course->department?->department_name ?? 'The source department';
-        $receiving = $course->teachingDepartment?->department_name ?? 'The receiving department';
-        $message = "{$receiving} completed instructor assignments for the {$courseIds->count()} course".($courseIds->count() === 1 ? '' : 's').'.';
-        $this->notifyRoles(['secretary', 'program_head'], 'cross_department_instructor_assignments_completed', 'Cross-department assignments completed', $message, $actor, $sourceDepartmentId, $semesterId, null, ['course_ids' => $courseIds->values()->all(), 'receiving_department_id' => $receivingDepartmentId], $course->teaching_source_program_id === null ? null : [(int) $course->teaching_source_program_id]);
+        return $programId === null ? null : (int) $programId;
     }
 
-    public function notifyCrossDepartmentCompletion(Schedule $schedule, User $actor, ?array $completedScheduleIds = null): void
+    private function isTeachingHandoff(Schedule $row, ?Course $effective): bool
     {
-        $this->notifyDelegatedCourseCompletion($schedule, $actor, $completedScheduleIds);
+        return $effective?->teaching_department_id !== null
+            && ((int) $effective->teaching_department_id !== (int) $row->department_id
+                || ($effective->teaching_program_id !== null
+                    && (int) $effective->teaching_program_id !== $this->offeringProgramId($row)));
+    }
+
+    /**
+     * Group newly completed handoffs by the offering and receiving scopes that the class uses.
+     *
+     * @param  ScheduleCollection<int, Schedule>  $completed
+     */
+    public function notifyCrossDepartmentCompletion(ScheduleCollection $completed, User $actor): void
+    {
+        $completed->loadMissing(['course.teachingAssignments', 'section']);
+        $handoffs = $completed->toBase()->map(function (Schedule $row): ?array {
+            $effective = SchedulingPolicy::courseForSchedule($row);
+            if (! $this->isTeachingHandoff($row, $effective)) {
+                return null;
+            }
+
+            return [
+                'row' => $row,
+                'source_program_id' => $this->offeringProgramId($row),
+                'receiving_department_id' => (int) $effective->teaching_department_id,
+                'receiving_program_id' => $effective->teaching_program_id === null ? null : (int) $effective->teaching_program_id,
+            ];
+        })->filter();
+        if ($handoffs->isEmpty()) {
+            return;
+        }
+
+        // A class may contain independent groups. Wait until every editable meeting is done.
+        $rows = $handoffs->pluck('row');
+        $unfinished = Schedule::query()
+            ->whereIn('semester_id', $rows->pluck('semester_id')->unique())
+            ->whereIn('section_id', $rows->pluck('section_id')->unique())
+            ->whereIn('course_id', $rows->pluck('course_id')->unique())
+            ->whereIn('status', SchedulingPolicy::INSTRUCTOR_ASSIGNABLE_STATUSES)
+            ->where(fn ($pending) => $pending->where('faculty_assignment_done', false)
+                ->orWhereNull('faculty_assignment_done')->orWhereDoesntHave('faculty'))
+            ->distinct()->get(['semester_id', 'department_id', 'section_id', 'course_id'])
+            ->map(InstructorAssignmentMeetings::classKey(...))->flip();
+        $groups = $handoffs->reject(fn (array $handoff): bool => $unfinished->has(InstructorAssignmentMeetings::classKey($handoff['row'])))
+            ->groupBy(fn (array $handoff): string => implode(':', [
+                $handoff['row']->semester_id, $handoff['row']->department_id, $handoff['source_program_id'],
+                $handoff['receiving_department_id'], $handoff['receiving_program_id'],
+            ]));
+
+        foreach ($groups as $group) {
+            $scope = $group->first();
+            $rows = $group->pluck('row');
+            $classCount = $rows->unique(InstructorAssignmentMeetings::classKey(...))->count();
+            $sourceDepartmentId = (int) $scope['row']->department_id;
+            $receivingDepartmentId = $scope['receiving_department_id'];
+            $receivingProgramId = $scope['receiving_program_id'];
+            $receiving = ($receivingProgramId === null ? null : Program::find($receivingProgramId)?->shortLabel())
+                ?? Departments::find($receivingDepartmentId)?->department_name ?? 'The receiving department';
+            $classLabel = $classCount === 1 ? '1 class' : "{$classCount} classes";
+            $this->notifyRoles(
+                ['secretary', 'program_head'],
+                'cross_department_instructor_assignments_completed',
+                'Cross-department assignments completed',
+                "{$receiving} completed instructor assignments for {$classLabel}.",
+                actor: $actor,
+                departmentId: $sourceDepartmentId,
+                semesterId: (int) $scope['row']->semester_id,
+                metadata: [
+                    'schedule_ids' => $rows->pluck('id')->map('intval')->values()->all(),
+                    'course_ids' => $rows->pluck('course_id')->map('intval')->unique()->values()->all(),
+                    'class_count' => $classCount,
+                    'source_department_id' => $sourceDepartmentId,
+                    'source_program_id' => $scope['source_program_id'],
+                    'receiving_department_id' => $receivingDepartmentId,
+                    'receiving_program_id' => $receivingProgramId,
+                ],
+                programIds: $scope['source_program_id'] === null ? [] : [$scope['source_program_id']],
+            );
+        }
     }
 
     /**

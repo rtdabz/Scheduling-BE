@@ -17,6 +17,7 @@ class StoreSectionRequest extends FormRequest
     public function rules(): array
     {
         return [
+            'expected_active_semester_id' => ['sometimes', 'required', 'integer', 'min:1'],
             'section_name' => 'required|string|max:255',
             'year_level' => SchedulingPolicy::allowedYearLevelsRule('required'),
             'department_id' => 'required|exists:departments,id,deleted_at,NULL',

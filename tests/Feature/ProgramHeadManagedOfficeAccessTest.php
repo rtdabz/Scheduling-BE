@@ -132,6 +132,8 @@ class ProgramHeadManagedOfficeAccessTest extends TestCase
     public function test_course_assignment_is_locked_for_program_head_programs(string $role): void
     {
         $f = $this->fixture($role);
+        $this->createApprovedTimetable($f['semester'], $f['soc']);
+        $this->createApprovedTimetable($f['semester'], $f['cd']);
 
         $courses = collect($this->actingAs($f['office'])->getJson('/api/course-teaching-assignments')->assertOk()->json('courses'))
             ->keyBy('course_code');
@@ -155,6 +157,8 @@ class ProgramHeadManagedOfficeAccessTest extends TestCase
     public function test_course_assignment_closes_when_every_program_has_a_program_head(string $role): void
     {
         $f = $this->fixture($role);
+        $this->createApprovedTimetable($f['semester'], $f['soc']);
+        $this->createApprovedTimetable($f['semester'], $f['cd']);
         $this->user('program_head', $f['cas'], $f['soc']);
 
         $this->actingAs($f['office'])->getJson('/api/course-teaching-assignments')

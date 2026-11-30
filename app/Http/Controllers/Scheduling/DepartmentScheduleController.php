@@ -18,7 +18,7 @@ use App\Services\ScheduleSemesterArchiver;
 use App\Services\Scheduling\Department\CrossDepartmentApprovalGate;
 use App\Services\Scheduling\Department\DepartmentScheduleStatusDeriver;
 use App\Services\Scheduling\Department\ScheduleOverviewService;
-use App\Services\Scheduling\Schedule\ProgramCourseVisibility;
+use App\Services\Scheduling\Schedule\InstructorAssignmentWorkspace;
 use App\Services\Scheduling\Schedule\ScheduleAuthorizationService;
 use App\Services\Scheduling\Schedule\ScheduleConflictCase;
 use App\Services\Scheduling\Schedule\ScheduleConflictScanner;
@@ -53,6 +53,7 @@ class DepartmentScheduleController extends Controller
         private readonly ScheduleConflictScanner $conflictScanner,
         private readonly ScheduleAuthorizationService $authorization,
         private readonly CrossDepartmentApprovalGate $crossDepartmentGate,
+        private readonly InstructorAssignmentWorkspace $instructorWorkspace,
         private readonly ScheduleSignatories $signatories,
     ) {}
 
@@ -647,10 +648,10 @@ class DepartmentScheduleController extends Controller
             'department_status' => $this->deriveStatus($result->pluck('status')->toArray()),
             'has_dean' => $this->departmentHasDean((int) $department->id),
             // A Program Head's Course Assignment opens with their own program's VPAA approval.
-            'cross_department_unlocked' => $request->user()?->role === 'program_head'
+            'cross_department_unlocked' => $activeSemesterId !== null && ($request->user()?->role === 'program_head'
                 && (int) $request->user()->department_id === (int) $department->id
                     ? $this->crossDepartmentGate->isOpenFor($request->user(), $activeSemesterId)
-                    : $this->crossDepartmentGate->allowsSectionStatuses($result->pluck('status')->all()),
+                    : $this->crossDepartmentGate->hasApprovedTimetable($sections)),
             'cross_department_pending' => $this->crossDepartmentPendingCount(
                 $request,
                 (int) $department->id,
@@ -662,44 +663,18 @@ class DepartmentScheduleController extends Controller
 
     private function crossDepartmentPendingCount(Request $request, int $departmentId, ?int $activeSemesterId, ?int $programId = null): int
     {
-        if ($activeSemesterId === null) {
+        if ($activeSemesterId === null || (int) $request->user()?->department_id !== $departmentId) {
             return 0;
         }
 
-        $rows = Schedule::query()
-            ->where('semester_id', $activeSemesterId)
+        $rows = $this->instructorWorkspace->query($activeSemesterId, $departmentId, $programId)
             ->whereIn('status', SchedulingPolicy::INSTRUCTOR_ASSIGNABLE_STATUSES)
-            ->whereNull('faculty_id')
-            ->where(fn ($owner) => $owner
-                ->where('department_id', '!=', $departmentId)
-                ->orWhereHas('course', fn ($course) => $course->where('department_id', $departmentId)))
-            ->whereHas('course', fn ($course) => $course->where('status', 'active'))
-            // Per class: the course-level delegation, or for a returned class its own
-            // section-level one (a class this department returned is no longer waiting on it).
-            ->where(fn ($handed) => $handed
-                ->where(fn ($course) => $course->followsCourseDelegation()
-                    ->whereHas('course', fn ($c) => $c->delegatedTo($departmentId, $programId)))
-                ->orWhere(fn ($section) => $section->whereNotNull('delegation_returned_from_department_id')
-                    ->where('section_teaching_department_id', $departmentId)
-                    ->where(fn ($kind) => $kind->where('department_id', '!=', $departmentId)->orWhereNotNull('section_teaching_program_id'))
-                    ->when($programId !== null, fn ($scope) => $scope->where('section_teaching_program_id', $programId))))
-            ->with(['course:id,program_id', 'section:id,program_id'])
-            ->get(['id', 'semester_id', 'section_id', 'course_id', 'department_id', 'program_id',
-                'delegation_returned_from_department_id', 'section_teaching_department_id', 'section_teaching_program_id']);
+            ->doesntHave('faculty')
+            ->with(['section', 'course', 'faculty:id'])
+            ->get();
+        $visible = $this->instructorWorkspace->visible($request, $rows, $departmentId, $activeSemesterId);
 
-        $hidden = app(ProgramCourseVisibility::class)->hiddenInstructorScheduleIds($request, $rows);
-
-        // Colleges not yet fully VPAA-approved are out of Cross-Department (matches its index).
-        $recalled = $this->crossDepartmentGate->awaitingApproval(
-            $rows->pluck('department_id')->reject(fn ($id): bool => (int) $id === $departmentId),
-            $activeSemesterId,
-        );
-
-        return $rows
-            ->reject(fn (Schedule $row): bool => in_array((int) $row->id, $hidden, true))
-            ->reject(fn (Schedule $row): bool => in_array((int) $row->department_id, $recalled, true))
-            ->unique(fn (Schedule $row): string => $row->section_id.':'.$row->course_id)
-            ->count();
+        return $this->instructorWorkspace->pendingClassCount($this->instructorWorkspace->incoming($visible, $departmentId));
     }
 
     public function scheduleOverview(Request $request): JsonResponse

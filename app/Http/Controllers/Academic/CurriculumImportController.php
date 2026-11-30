@@ -44,7 +44,8 @@ class CurriculumImportController extends Controller
             'lecture_minutes_per_unit' => $rate,
             'laboratory_minutes_per_unit' => $rate,
             'rules' => 'present|array|max:'.CurriculumImportSettings::MAX_RULES,
-            'rules.*.match_value' => 'required|string|max:'.CurriculumImportSettings::MAX_MATCH_LENGTH,
+            'rules.*.match_kind' => 'sometimes|required|string|in:prefix,exact',
+            'rules.*.match_value' => 'required|string|max:'.CurriculumImportSettings::MAX_EXACT_LENGTH,
             'rules.*.category' => 'required|string|in:major,minor',
             'acknowledge_overlaps' => 'sometimes|boolean',
         ]);

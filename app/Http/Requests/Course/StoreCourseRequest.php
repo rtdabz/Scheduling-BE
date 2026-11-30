@@ -37,6 +37,7 @@ class StoreCourseRequest extends CourseRequest
                     fn ($query) => $query->where('department_id', $this->input('department_id')),
                 ),
             ],
+            'course_category' => ['sometimes', ...$rules['course_category']],
             'room_type_required' => 'required|in:lecture,laboratory,field,online',
             'year_level' => 'required|in:1,2,3,4',
             'semester' => 'required|in:1st,2nd,summer',

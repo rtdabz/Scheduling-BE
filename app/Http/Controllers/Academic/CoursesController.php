@@ -9,6 +9,7 @@ use App\Models\Course;
 use App\Models\Curriculum;
 use App\Models\Schedule;
 use App\Services\Curriculum\CurriculumCourseHours;
+use App\Services\Curriculum\CurriculumImportSettings;
 use App\Services\Scheduling\Schedule\ProgramCourseVisibility;
 use App\Services\Scheduling\Schedule\ScheduleAuthorizationService;
 use App\Services\Scheduling\Submission\RevisionChangeRecorder;
@@ -17,6 +18,7 @@ use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
 
 class CoursesController extends Controller
 {
@@ -205,7 +207,7 @@ class CoursesController extends Controller
         return response()->json($courses);
     }
 
-    public function store(StoreCourseRequest $request)
+    public function store(StoreCourseRequest $request, CurriculumImportSettings $settings)
     {
         $validated = $request->validated();
 
@@ -213,7 +215,17 @@ class CoursesController extends Controller
             return response()->json(['message' => 'You can only manage courses for your department.'], 403);
         }
 
-        $validated = $this->clearProgramForNonMajor($validated, $validated['course_category'] ?? null);
+        if (! isset($validated['course_category'])) {
+            $match = CurriculumImportSettings::classify(
+                CurriculumImportSettings::normalizeCode($validated['course_code']),
+                $settings->rules((int) $validated['department_id']),
+            );
+            $validated['course_category'] = $match['category'] ?? throw ValidationException::withMessages([
+                'course_category' => 'This course code matches no classification rule. Choose Major or Minor.',
+            ]);
+        }
+
+        $validated = $this->clearProgramForNonMajor($validated, $validated['course_category']);
         if (! $this->authorization->officeMayManageProgram($request, $validated['program_id'] ?? null)) {
             return response()->json(['message' => ScheduleAuthorizationService::PROGRAM_HEAD_MANAGED_MESSAGE], 403);
         }

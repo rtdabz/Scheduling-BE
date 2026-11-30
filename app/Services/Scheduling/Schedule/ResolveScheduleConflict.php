@@ -11,6 +11,7 @@ use App\Models\SchedulingAuditLog;
 use App\Services\ScheduleHistoryRecorder;
 use App\Services\Scheduling\Engine\RuleEngine;
 use App\Services\Scheduling\Lock\SchedulingScopeLock;
+use App\Services\Scheduling\Support\SchedulingPolicy;
 use App\Support\ApiCache;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
@@ -39,16 +40,17 @@ final class ResolveScheduleConflict
         private readonly ScheduleConflictScanner $scanner,
         private readonly RuleEngine $ruleEngine,
         private readonly SameTimePartnerMover $sameTimePartners,
-        private readonly ManualHybridFacultyAssignmentResolver $hybridAssignments,
+        private readonly InstructorAssignmentMeetings $assignmentMeetings,
         private readonly ScheduleHistoryRecorder $historyRecorder,
     ) {}
 
     /**
      * @param  array<string, mixed>  $action  validated payload: action, schedule_id, the action's fields, reason
+     * @param  (callable(int): void)|null  $guardInstructorChange  runs under the schedule lock and transaction
      * @return array<string, mixed>
      * @throws ConflictResolutionException|ScheduleConflictException
      */
-    public function resolve(string $conflictId, array $action, ?int $actorUserId = null): array
+    public function resolve(string $conflictId, array $action, ?int $actorUserId = null, ?callable $guardInstructorChange = null): array
     {
         $name = (string) ($action['action'] ?? '');
         if (! in_array($name, self::ACTIONS, true)) {
@@ -75,9 +77,16 @@ final class ResolveScheduleConflict
                 );
             }
 
-            $assignmentGroup = $instructorOnly
-                ? $this->hybridAssignments->resolve($target)
-                : collect([$target]);
+            $assignmentGroup = $instructorOnly ? $this->assignmentMeetings->linked($target) : collect([$target]);
+            if ($instructorOnly) {
+                $this->assignmentMeetings->reopenArchivedAssignments($assignmentGroup);
+                foreach ($assignmentGroup as $meeting) {
+                    if ($error = SchedulingPolicy::instructorAssignmentEditError($meeting, $changes['faculty_id'])) {
+                        throw new ConflictResolutionException($error);
+                    }
+                }
+            }
+
             $assignmentGroupIds = $assignmentGroup->pluck('id')->map(static fn ($id): int => (int) $id)->all();
 
             $partners = $instructorOnly
@@ -128,14 +137,15 @@ final class ResolveScheduleConflict
                 'changes' => $changes,
                 'source' => ($action['source'] ?? null) === 'recommendation' ? 'recommendation' : 'manual',
             ], $reason, $actorUserId, 'conflict_resolved');
-        });
+        }, $guardInstructorChange);
     }
 
     /**
      * @param  callable(ScheduleConflictCase, list<ScheduleConflictCase>): array<string, mixed>  $apply
+     * @param  (callable(int): void)|null  $guardInstructorChange
      * @return array<string, mixed>
      */
-    private function inScope(string $conflictId, callable $apply): array
+    private function inScope(string $conflictId, callable $apply, ?callable $guardInstructorChange): array
     {
         $parsed = ScheduleConflictCase::parseId($conflictId);
         if ($parsed === null) {
@@ -150,8 +160,11 @@ final class ResolveScheduleConflict
             throw new ConflictResolutionException('This conflict no longer exists.', 404);
         }
 
-        $result = $this->lock->execute([$semesterId], function () use ($conflictId, $semesterId, $apply): array {
-            return DB::transaction(function () use ($conflictId, $semesterId, $apply): array {
+        $result = $this->lock->execute([$semesterId], function () use ($conflictId, $semesterId, $apply, $guardInstructorChange): array {
+            return DB::transaction(function () use ($conflictId, $semesterId, $apply, $guardInstructorChange): array {
+                if ($guardInstructorChange !== null) {
+                    $guardInstructorChange($semesterId);
+                }
                 $before = $this->scanner->scan($semesterId);
                 $case = $this->find($before, $conflictId);
 
@@ -305,7 +318,9 @@ final class ResolveScheduleConflict
                 );
             }
 
-            $related->update(['faculty_id' => $facultyId]);
+            $related->update($facultyId === null
+                ? ['faculty_id' => null, 'faculty_assignment_done' => false]
+                : ['faculty_id' => $facultyId]);
         }
     }
 
@@ -362,6 +377,9 @@ final class ResolveScheduleConflict
 
         if ($name === 'reassign_instructor') {
             $changes['faculty_id'] = ($action['faculty_id'] ?? null) === null ? null : (int) $action['faculty_id'];
+            if ($changes['faculty_id'] === null) {
+                $changes['faculty_assignment_done'] = false;
+            }
 
             return $changes;
         }

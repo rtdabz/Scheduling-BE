@@ -172,7 +172,9 @@ class CourseTeachingAssignmentTest extends TestCase
             ->patchJson("/api/course-teaching-assignments/{$fixture['major']->id}", [
                 'teaching_department_id' => $fixture['cas']->id,
             ])
-            ->assertOk();
+            ->assertOk()
+            ->assertJsonPath('course.delegable', true)
+            ->assertJsonPath('course.is_major', true);
 
         $major = $fixture['major']->refresh();
         $this->assertSame($fixture['cas']->id, (int) $major->teaching_department_id);
@@ -192,6 +194,10 @@ class CourseTeachingAssignmentTest extends TestCase
             ->assertStatus(422)
             ->assertJsonPath('message', self::MAJOR_NEEDS_PROGRAM);
 
+        $this->postJson('/api/course-teaching-assignments/batch', [
+            'course_ids' => [$fixture['major']->id], 'teaching_department_id' => $fixture['it']->id,
+        ])->assertUnprocessable()
+            ->assertJsonPath('message', $fixture['major']->course_code.': '.self::MAJOR_NEEDS_PROGRAM);
         $this->assertNull($fixture['major']->refresh()->teaching_department_id);
     }
 
@@ -289,6 +295,9 @@ class CourseTeachingAssignmentTest extends TestCase
         $notification = DB::table('system_notifications')->where('user_id', $siblingHead->id)->latest('id')->first();
         $this->assertNotNull($notification);
         $this->assertSame('BSIT assigned 1 course to BSCS. View Cross-Department.', $notification->message);
+        $this->assertDatabaseMissing('system_notifications', [
+            'user_id' => $fixture['itSecretary']->id, 'type' => 'incoming_cross_department_courses',
+        ]);
 
         // The handover never leaves the college, yet it is still incoming work for
         // the receiving program — and not for the program that gave it away.
@@ -380,13 +389,13 @@ class CourseTeachingAssignmentTest extends TestCase
 
         $gec = $courses->firstWhere('id', $fixture['gec']->id);
         $this->assertTrue($gec['delegable']);
+        $this->assertFalse($gec['is_major']);
         $this->assertSame($fixture['cas']->id, $gec['teaching_department_id']);
         $this->assertSame('CAS', $gec['teaching_department_code']);
 
-        // Majors are listed rather than hidden, so the page can show why one cannot
-        // be delegated instead of leaving the user hunting for a missing course.
         $major = $courses->firstWhere('id', $fixture['major']->id);
-        $this->assertFalse($major['delegable']);
+        $this->assertTrue($major['delegable']);
+        $this->assertTrue($major['is_major']);
         $this->assertSame('BSIT', $major['program_code']);
 
         $this->assertEqualsCanonicalizing(
@@ -651,25 +660,19 @@ class CourseTeachingAssignmentTest extends TestCase
         $this->assertSame(3, $courses['GEC 201']['year_level']);
     }
 
-    /**
-     * With no semester active there is nothing to narrow to, and the whole curriculum is
-     * offered rather than nothing at all — a blank page would be the worse failure.
-     */
-    public function test_no_active_semester_leaves_the_listing_unnarrowed(): void
+    public function test_no_active_semester_locks_course_assignment_even_with_an_approved_past_timetable(): void
     {
-        $fixture = $this->fixture(false);
-        $secondSemester = $this->course('GEC 201', 'minor', $fixture['it']->id);
-        $this->place($fixture['curriculum'], $secondSemester, '1', 2);
-
-        $response = $this->actingAs($fixture['itSecretary'])
+        $fixture = $this->fixture();
+        Semester::query()->update(['is_active' => false]);
+        $this->actingAs($fixture['itSecretary'])
             ->getJson('/api/course-teaching-assignments')
             ->assertOk()
-            ->assertJsonPath('active_semester', null);
+            ->assertJsonPath('active_semester', null)
+            ->assertJsonPath('cross_department_unlocked', false)
+            ->assertJsonCount(0, 'courses');
 
-        $this->assertEqualsCanonicalizing(
-            ['GEC 101', 'PATH FIT 1', 'IT 101', 'GEC 201'],
-            collect($response->json('courses'))->pluck('course_code')->all(),
-        );
+        $this->getJson("/api/departments/{$fixture['it']->id}/schedule-status")
+            ->assertOk()->assertJsonPath('cross_department_unlocked', false);
     }
 
     /**
@@ -744,7 +747,7 @@ class CourseTeachingAssignmentTest extends TestCase
             ])
             ->assertStatus(422)
             ->assertJsonPath('instructor_assigned_classes', 1)
-            ->assertJsonPath('message', 'GEC 101 already has an instructor assigned in 1 class this semester, so another department cannot be assigned to teach it. Remove those instructor assignments first.');
+            ->assertJsonPath('message', 'GEC 101 already has an instructor assigned in 1 class this semester. Remove those instructor assignments before changing who teaches this course.');
 
         $this->assertNull($fixture['gec']->refresh()->teaching_department_id);
     }
@@ -826,11 +829,9 @@ class CourseTeachingAssignmentTest extends TestCase
     }
 
     /** @return array<string, mixed> */
-    private function fixture(bool $withSemester = true): array
+    private function fixture(): array
     {
-        if ($withSemester) {
-            $this->activateSemester('1st');
-        }
+        $semester = $this->activateSemester('1st');
         $it = Departments::create([
             'department_name' => 'Information Technology',
             'department_code' => 'CIT',
@@ -847,11 +848,14 @@ class CourseTeachingAssignmentTest extends TestCase
         // CapabilityMiddleware withholds every schedule capability except
         // schedule.view from a department that owns no program, so the CAS
         // secretary needs one before it can act on anything.
-        Program::create([
+        $casProgram = Program::create([
             'department_id' => $cas->id,
             'code' => 'BACAS',
             'name' => 'Arts and Sciences',
         ]);
+
+        $this->createApprovedTimetable($semester, $program);
+        $this->createApprovedTimetable($semester, $casProgram);
 
         $gec = $this->course('GEC 101', 'minor', $it->id);
         $minor = $this->course('PATH FIT 1', 'minor', $it->id);

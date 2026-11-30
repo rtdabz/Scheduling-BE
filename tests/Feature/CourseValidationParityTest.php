@@ -84,6 +84,50 @@ class CourseValidationParityTest extends TestCase
         $this->assertDatabaseCount('curriculum_course', 2);
     }
 
+    public function test_course_creation_uses_exact_codes_then_the_longest_department_prefix(): void
+    {
+        Course::create([...$this->payload(), 'department_id' => $this->curriculum->department_id, 'course_code' => 'GEC 99']);
+        $this->putJson('/api/curriculum-import-settings', [
+            'expected_revision' => 1,
+            'lecture_minutes_per_unit' => 60,
+            'laboratory_minutes_per_unit' => 180,
+            'rules' => [
+                ['match_value' => ' gEc ', 'category' => 'minor'],
+                ['match_value' => 'GECX', 'category' => 'major'],
+                ['match_kind' => 'exact', 'match_value' => 'GEC 2', 'category' => 'major'],
+                ['match_kind' => 'exact', 'match_value' => 'GECX 2', 'category' => 'minor'],
+            ],
+            'acknowledge_overlaps' => true,
+        ])->assertOk()->assertJsonPath('overlaps.0.specific', 'GECX');
+        $this->getJson('/api/curriculum/'.$this->curriculum->id.'/full')->assertOk()
+            ->assertJsonFragment(['match_kind' => 'exact', 'match_value' => 'GEC 2', 'category' => 'major']);
+
+        $single = $this->payload();
+        unset($single['course_category']);
+        $this->postJson('/api/courses', [...$single, 'course_code' => 'geclab 1'])
+            ->assertCreated()->assertJsonPath('course_category', 'minor');
+        $this->postJson('/api/courses', [...$single, 'course_code' => 'gec  2'])
+            ->assertCreated()->assertJsonPath('course_category', 'major');
+        $this->postJson('/api/courses', [...$single, 'course_code' => 'gec 20'])
+            ->assertCreated()->assertJsonPath('course_category', 'minor');
+        $this->postJson('/api/courses', $single)->assertUnprocessable()->assertJsonValidationErrors('course_category');
+
+        $row = $this->row();
+        unset($row['course_category']);
+        $this->postJson($this->batchUrl(), ['courses' => [
+            [...$row, 'course_code' => ' gecx  1 '],
+            [...$row, 'row_id' => 'reuse', 'course_code' => 'GEC 99'],
+            [...$row, 'row_id' => 'override', 'course_code' => 'GEC 4', 'course_category' => 'major'],
+            [...$row, 'row_id' => 'fallback', 'course_code' => 'OTHER 1'],
+            [...$row, 'row_id' => 'exact', 'course_code' => 'GECX 2'],
+        ]])->assertOk()
+            ->assertJsonPath('results.0.course.course_category', 'major')
+            ->assertJsonPath('results.1.course.course_category', 'major')
+            ->assertJsonPath('results.2.course.course_category', 'major')
+            ->assertJsonPath('results.3.course.course_category', 'major')
+            ->assertJsonPath('results.4.course.course_category', 'minor');
+    }
+
     public function test_archived_duplicate_returns_restoration_guidance_and_keeps_other_rows(): void
     {
         $archived = Course::create([...$this->payload(), 'department_id' => $this->curriculum->department_id]);

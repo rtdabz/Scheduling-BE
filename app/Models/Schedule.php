@@ -328,6 +328,11 @@ class Schedule extends Model
         return $this->belongsTo(Faculty::class);
     }
 
+    public function hasAssignedInstructor(): bool
+    {
+        return $this->faculty_id !== null && $this->faculty !== null;
+    }
+
     public function room()
     {
         return $this->belongsTo(Rooms::class);

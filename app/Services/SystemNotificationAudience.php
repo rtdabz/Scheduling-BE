@@ -6,6 +6,7 @@ use App\Models\Course;
 use App\Models\Schedule;
 use App\Models\ScheduleSubmission;
 use App\Models\User;
+use App\Services\Scheduling\Schedule\ScheduleAuthorizationService;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Facades\DB;
 
@@ -13,6 +14,7 @@ use Illuminate\Support\Facades\DB;
 class SystemNotificationAudience
 {
     private const DEPARTMENT = ['secretary', 'director', 'program_head'];
+    private const INCOMING_HANDOFFS = ['incoming_cross_department_course', 'incoming_cross_department_courses'];
 
     private const DEPARTMENT_REVIEW = [...self::DEPARTMENT, 'dean'];
 
@@ -85,6 +87,9 @@ class SystemNotificationAudience
         if ($type === 'schedule_attention_required' && ! in_array($metadata['approval_stage'] ?? null, [$user->role, 'approved'], true)) {
             return false;
         }
+        if (in_array($type, self::INCOMING_HANDOFFS, true)) {
+            return self::canStaffHandoff($user, $metadata['program_ids'] ?? null);
+        }
         if ($user->role === 'program_head') {
             return $user->program_id !== null
                 && $user->program()->where('department_id', $user->department_id)->exists()
@@ -128,13 +133,59 @@ class SystemNotificationAudience
                     ->orWhere(fn ($wide) => $wide->whereNull('metadata->program_ids')->where('metadata->department_wide', true)));
         }
 
-        return $query;
+        return in_array($user->role, self::DEPARTMENT, true) ? self::scopeIncomingHandoffs($query, $user) : $query;
+    }
+
+    /** @param list<int>|null $programIds A handoff has one receiving program or belongs to its department office. */
+    private static function canStaffHandoff(User $user, ?array $programIds): bool
+    {
+        if (! self::mayOpenInstructorAssignments($user)) {
+            return false;
+        }
+        if ($programIds === null) {
+            return $user->isSecretaryOrDirector();
+        }
+
+        return count($programIds) === 1 && in_array(
+            $programIds[0], app(ScheduleAuthorizationService::class)->writableProgramIdsFor($user), true,
+        );
+    }
+
+    private static function scopeIncomingHandoffs(Builder $query, User $user): Builder
+    {
+        if (! self::mayOpenInstructorAssignments($user)) {
+            return $query->whereNotIn('type', self::INCOMING_HANDOFFS);
+        }
+
+        $writablePrograms = app(ScheduleAuthorizationService::class)->writableProgramIdsFor($user);
+
+        return $query->where(function (Builder $events) use ($user, $writablePrograms): void {
+            $events->whereNotIn('type', self::INCOMING_HANDOFFS);
+            if ($user->isSecretaryOrDirector()) {
+                $events->orWhereNull('metadata->program_ids');
+            }
+            if ($writablePrograms !== []) {
+                $events->orWhere(fn (Builder $program) => $program->whereJsonLength('metadata->program_ids', 1)
+                    ->where(function (Builder $target) use ($writablePrograms): void {
+                        foreach ($writablePrograms as $programId) {
+                            $target->orWhereJsonContains('metadata->program_ids', $programId);
+                        }
+                    }));
+            }
+        });
+    }
+
+    private static function mayOpenInstructorAssignments(User $user): bool
+    {
+        return $user->hasCapability('schedule.assign_instructor') && ! $user->awaitingRoleReview();
     }
 
     /** Freeze event scope before schedules are replaced, withdrawn, or teaching ownership changes. */
     public static function metadata(string $type, ?int $departmentId, array $metadata, ?array $programIds = null): array
     {
-        if ($programIds === null && array_key_exists('program_ids', $metadata)) {
+        if (in_array($type, self::INCOMING_HANDOFFS, true) && array_key_exists('teaching_program_id', $metadata)) {
+            $programIds = $metadata['teaching_program_id'] === null ? null : [(int) $metadata['teaching_program_id']];
+        } elseif ($programIds === null && array_key_exists('program_ids', $metadata)) {
             $programIds = $metadata['program_ids'];
         } elseif ($programIds === null && isset($metadata['selected_section_ids'])) {
             $programIds = DB::table('sections')->whereIn('id', $metadata['selected_section_ids'])->where('department_id', $departmentId)->pluck('program_id')->all();

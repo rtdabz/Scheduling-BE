@@ -35,7 +35,7 @@ class RoomRequestController extends Controller
 {
     private const LENDABLE_ROOM_TYPES = ['lecture'];
 
-    public const BORROWING_CLOSED_MESSAGE = "This room is not yet available for borrowing. The owning department's schedules are awaiting VPAA approval.";
+    public const BORROWING_CLOSED_MESSAGE = "Borrowing opens after final VPAA approval of the owning department's timetable for this semester.";
 
     public const BORROWING_SUSPENDED_MESSAGE = 'This room is temporarily unavailable for borrowing while the owning department updates its schedules.';
 
@@ -561,10 +561,9 @@ class RoomRequestController extends Controller
     }
 
     /**
-     * The owner's own timetable comes first: its free time can be lent only after every
-     * one of its sections has final VPAA approval for that semester. Shared rooms have no owner.
-     */
-    /**
+     * A room's owner needs a fully approved timetable with classes in that semester
+     * before it can lend free time. Shared rooms have no owner.
+     *
      * A recall, partial or full, leaves the owner short of full approval, so it closes
      * borrowing as well; recalled classes never count as vacant time. The reason only picks
      * the wording: "owner_updating" once the owner has been VPAA-approved this semester or

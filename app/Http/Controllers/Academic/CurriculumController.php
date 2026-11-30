@@ -430,7 +430,7 @@ class CurriculumController extends Controller
         return response()->json(['message' => count($syncData).' course(s) attached successfully']);
     }
 
-    public function batchCreateAndAttachCourses(BatchStoreCoursesRequest $request, Curriculum $curriculum)
+    public function batchCreateAndAttachCourses(BatchStoreCoursesRequest $request, Curriculum $curriculum, CurriculumImportSettings $settings)
     {
         if (! $this->canAuthor($request, $curriculum)) {
             return $this->authorRefusal($request, $curriculum);
@@ -443,12 +443,12 @@ class CurriculumController extends Controller
         $validated = $request->validated();
 
         $results = [];
+        $rules = null;
 
         foreach ($validated['courses'] as $item) {
             $rowId = $item['row_id'];
             $code = $item['course_code'];
             $name = trim(preg_replace('/\s+/', ' ', $item['course_name']));
-            $category = $item['course_category'];
             $lec = $item['lecture_hours'];
             $lab = $item['lab_hours'];
             $units = $item['units'];
@@ -471,6 +471,13 @@ class CurriculumController extends Controller
                     ];
 
                     continue;
+                }
+
+                $category = $item['course_category'] ?? $course?->course_category;
+                if ($category === null) {
+                    $rules ??= $settings->rules((int) $curriculum->department_id);
+                    $match = CurriculumImportSettings::classify(CurriculumImportSettings::normalizeCode($code), $rules);
+                    $category = $match['category'] ?? 'major';
                 }
 
                 $semStr = $semester == 1 ? '1st' : ($semester == 2 ? '2nd' : 'summer');
@@ -621,7 +628,7 @@ class CurriculumController extends Controller
         return response()->json(['message' => 'Course removed successfully']);
     }
 
-    public function showWithCourses(Request $request, Curriculum $curriculum)
+    public function showWithCourses(Request $request, Curriculum $curriculum, CurriculumImportSettings $settings)
     {
         if (! $this->authorization->payloadBelongsToDepartment($request, (int) $curriculum->department_id)
             || ! $this->authorization->curriculumBelongsToProgram($request, $curriculum->program_id)) {
@@ -701,6 +708,9 @@ class CurriculumController extends Controller
                 'description' => $curriculum->description,
                 'notes' => $curriculum->notes,
                 'courses_count' => $curriculum->courses_count,
+                'classification_rules' => $request->user()->hasCapability('curriculum.manage') && $this->canAuthor($request, $curriculum)
+                    ? $settings->rules((int) $curriculum->department_id)->map->only(['match_kind', 'match_value', 'category'])->all()
+                    : [],
                 'hours_defaults' => [
                     'lecture_minutes_per_unit' => (int) ($curriculum->department?->lecture_minutes_per_unit ?? CurriculumCourseHours::LEGACY_MINUTES_PER_UNIT),
                     'laboratory_minutes_per_unit' => (int) ($curriculum->department?->laboratory_minutes_per_unit ?? CurriculumCourseHours::LEGACY_MINUTES_PER_UNIT),

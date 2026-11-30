@@ -4,19 +4,11 @@ namespace App\Http\Controllers\Concerns;
 
 use App\Models\Course;
 use App\Models\Schedule;
-use App\Models\Semester;
 use App\Services\Scheduling\Support\SchedulingPolicy;
 use Illuminate\Http\JsonResponse;
 
 trait EnforcesFacultyUnitCeiling
 {
-    protected function activeSemesterId(): ?int
-    {
-        $id = Semester::query()->where('is_active', true)->value('id');
-
-        return $id !== null ? (int) $id : null;
-    }
-
     /**
      * @param  array<int, array<string, mixed>>  $projections  FacultyLoadService::projectLoad() results
      */

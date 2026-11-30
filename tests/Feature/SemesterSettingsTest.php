@@ -71,6 +71,12 @@ class SemesterSettingsTest extends TestCase
                 'signatories' => ['president' => ['name' => 'Previous President', 'designation' => 'President']]]);
             ScheduleHistoryItem::create(['history_version_id' => $history->id, 'after_snapshot' => ['status' => 'approved']]);
         }
+        $this->getJson('/api/semesters/'.$this->second->id.'/activation-preview')->assertOk()->assertExactJson([
+            'sections' => 1,
+            'meetings' => count(SchedulingPolicy::SCHEDULE_STATUSES),
+            'staffed_meetings' => count(SchedulingPolicy::SCHEDULE_STATUSES),
+            'course_delegations' => 0,
+        ]);
         $tables = ['sections', 'schedules', 'schedule_splits', 'schedule_submissions', 'schedule_submission_sections', 'schedule_history_versions', 'schedule_history_items'];
         $before = collect($tables)->mapWithKeys(fn ($table) => [$table => DB::table($table)->orderBy('id')->get()->toArray()]);
 

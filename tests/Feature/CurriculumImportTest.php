@@ -62,7 +62,7 @@ class CurriculumImportTest extends TestCase
         ])->assertOk();
     }
 
-    private function tccRules(): void
+    private function tccRules(array $exceptions = []): void
     {
         $this->saveRules([
             ['match_value' => 'IT', 'category' => 'major'],
@@ -71,6 +71,7 @@ class CurriculumImportTest extends TestCase
             ['match_value' => 'GEE', 'category' => 'minor'],
             ['match_value' => 'PATH', 'category' => 'minor'],
             ['match_value' => 'ROTC', 'category' => 'minor'],
+            ...$exceptions,
         ]);
     }
 
@@ -556,26 +557,30 @@ class CurriculumImportTest extends TestCase
         $this->assertSame($teaching->id, (int) $existing->fresh()->teaching_department_id);
     }
 
-    public function test_classification_uses_the_longest_prefix_with_word_boundaries(): void
+    public function test_classification_prefers_exact_codes_then_the_longest_literal_prefix(): void
     {
         $rules = collect([
-            (object) ['id' => 1, 'match_value' => 'IT', 'category' => 'major'],
-            (object) ['id' => 2, 'match_value' => 'IT ELEC', 'category' => 'minor'],
-            (object) ['id' => 3, 'match_value' => 'IT ELEC 2', 'category' => 'major'],
-            (object) ['id' => 4, 'match_value' => 'GEC', 'category' => 'minor'],
+            (object) ['id' => 1, 'match_kind' => 'prefix', 'match_value' => 'IT', 'category' => 'major'],
+            (object) ['id' => 2, 'match_kind' => 'prefix', 'match_value' => 'IT ELEC', 'category' => 'minor'],
+            (object) ['id' => 3, 'match_kind' => 'prefix', 'match_value' => 'IT ELEC 2', 'category' => 'major'],
+            (object) ['id' => 4, 'match_kind' => 'prefix', 'match_value' => 'GEC', 'category' => 'minor'],
+            (object) ['id' => 5, 'match_kind' => 'prefix', 'match_value' => 'ITE', 'category' => 'minor'],
+            (object) ['id' => 6, 'match_kind' => 'exact', 'match_value' => 'IT ELEC 2', 'category' => 'minor'],
         ]);
 
         $this->assertSame(1, CurriculumImportSettings::classify('IT 101', $rules)['id']);
         $this->assertSame(1, CurriculumImportSettings::classify('IT101', $rules)['id']);
         $this->assertSame(2, CurriculumImportSettings::classify('IT ELEC 1', $rules)['id']);
-        $this->assertSame(3, CurriculumImportSettings::classify('IT ELEC 2', $rules)['id']);
-        $this->assertSame('prefix', CurriculumImportSettings::classify('IT ELEC 2', $rules)['match_kind']);
+        $this->assertSame(6, CurriculumImportSettings::classify('IT ELEC 2', $rules)['id']);
+        $this->assertSame('exact', CurriculumImportSettings::classify('IT ELEC 2', $rules)['match_kind']);
+        $this->assertSame(3, CurriculumImportSettings::classify('IT ELEC 20', $rules)['id']);
         $this->assertSame(4, CurriculumImportSettings::classify('GEC 1', $rules)['id']);
-        $this->assertNull(CurriculumImportSettings::classify('ITEM 101', $rules));
+        $this->assertSame(5, CurriculumImportSettings::classify(CurriculumImportSettings::normalizeCode('  item  101 '), $rules)['id']);
+        $this->assertSame(1, CurriculumImportSettings::classify('ITLAB 101', $rules)['id']);
         $this->assertNull(CurriculumImportSettings::classify('PATH FIT 1', $rules));
     }
 
-    public function test_saved_rules_are_always_enabled_prefixes_and_can_be_added_edited_and_deleted(): void
+    public function test_rule_match_types_are_saved_and_can_share_a_value(): void
     {
         $base = ['lecture_minutes_per_unit' => 60, 'laboratory_minutes_per_unit' => 180];
         $put = fn (array $rules) => $this->actingAs($this->secretary)->putJson('/api/curriculum-import-settings', $base + [
@@ -583,25 +588,70 @@ class CurriculumImportTest extends TestCase
             'rules' => $rules,
         ]);
 
-        // Legacy clients may still send a match type or status; both are ignored.
+        // Settings can still be written without a match type for prefix rules.
         $put([
-            ['match_kind' => 'exact', 'match_value' => 'it', 'category' => 'major', 'enabled' => false],
+            ['match_kind' => 'exact', 'match_value' => 'it', 'category' => 'minor', 'enabled' => false],
+            ['match_kind' => 'prefix', 'match_value' => 'IT', 'category' => 'major'],
             ['match_value' => 'GEC', 'category' => 'minor'],
         ])->assertOk()
             ->assertJsonPath('rules.0.match_value', 'GEC')
+            ->assertJsonPath('rules.0.match_kind', 'prefix')
             ->assertJsonPath('rules.1.match_value', 'IT')
-            ->assertJsonMissingPath('rules.0.match_kind')
-            ->assertJsonMissingPath('rules.0.enabled');
-        $stored = CurriculumClassificationRule::query()->where('department_id', $this->department->id)->orderBy('match_value')->get();
-        $this->assertSame([['GEC', 'prefix', true], ['IT', 'prefix', true]], $stored->map(fn ($rule) => [$rule->match_value, $rule->match_kind, $rule->enabled])->all());
+            ->assertJsonPath('rules.1.match_kind', 'exact')
+            ->assertJsonPath('rules.2.match_kind', 'prefix')
+            ->assertJsonMissingPath('rules.1.enabled')
+            ->assertJsonCount(0, 'overlaps');
+        $this->assertDatabaseHas('curriculum_classification_rules', [
+            'department_id' => $this->department->id, 'match_kind' => 'exact', 'match_value' => 'IT', 'category' => 'minor', 'enabled' => true,
+        ]);
 
-        $put([['match_value' => 'IT', 'category' => 'minor'], ['match_value' => 'ROTC', 'category' => 'minor']])->assertOk();
+        $put([['match_value' => 'IT', 'category' => 'minor']])->assertConflict();
+        $this->assertDatabaseHas('curriculum_classification_rules', [
+            'department_id' => $this->department->id, 'match_kind' => 'exact', 'match_value' => 'IT',
+        ]);
+
+        $put([
+            ['match_kind' => 'prefix', 'match_value' => 'IT', 'category' => 'minor'],
+            ['match_kind' => 'prefix', 'match_value' => 'ROTC', 'category' => 'minor'],
+        ])->assertOk();
         $this->assertSame(['IT' => 'minor', 'ROTC' => 'minor'], CurriculumClassificationRule::query()->where('department_id', $this->department->id)->orderBy('match_value')->pluck('category', 'match_value')->all());
 
         $put([
-            ['match_value' => 'IT', 'category' => 'major'],
-            ['match_value' => ' it ', 'category' => 'minor'],
+            ['match_kind' => 'exact', 'match_value' => 'IT 101', 'category' => 'major'],
+            ['match_kind' => 'exact', 'match_value' => ' it   101 ', 'category' => 'minor'],
         ])->assertUnprocessable()->assertJsonValidationErrors('rules.1.match_value');
+
+        $put([['match_kind' => 'regex', 'match_value' => 'IT', 'category' => 'major']])
+            ->assertUnprocessable()->assertJsonValidationErrors('rules.0.match_kind');
+
+        $completeCode = 'IT '.str_repeat('X', 252);
+        $put([['match_kind' => 'exact', 'match_value' => $completeCode, 'category' => 'major']])
+            ->assertOk()->assertJsonPath('rules.0.match_value', $completeCode);
+        $put([['match_kind' => 'prefix', 'match_value' => $completeCode, 'category' => 'major']])
+            ->assertUnprocessable()->assertJsonValidationErrors('rules.0.match_value');
+    }
+
+    public function test_import_saves_exact_exceptions_and_uses_the_prefix_for_other_codes(): void
+    {
+        $this->tccRules([
+            ['match_kind' => 'exact', 'match_value' => ' it  101 ', 'category' => 'minor'],
+            ['match_kind' => 'exact', 'match_value' => 'IT 102', 'category' => 'minor'],
+        ]);
+        $draft = $this->reviewedFixture();
+        foreach ($draft['rows'] as &$row) {
+            if ($row['code'] === 'IT 104') {
+                $row['code'] = 'IT 1010';
+            }
+        }
+        unset($row);
+
+        $this->actingAs($this->secretary)->postJson('/api/curriculum-imports', $this->commitPayload($draft))->assertCreated();
+        $codes = ['IT 101' => 'minor', 'IT 1010' => 'major', 'IT 102' => 'minor', 'IT 103' => 'major'];
+        $this->assertSame($codes, Course::query()->whereIn('course_code', array_keys($codes))
+            ->orderBy('course_code')->pluck('course_category', 'course_code')->all());
+
+        $rules = collect($this->getJson('/api/curriculum-import-settings')->assertOk()->json('rules'));
+        $this->assertSame(['IT 101'], $rules->firstWhere('match_value', 'IT 101')['sample_matches']);
     }
 
     public function test_existing_exact_and_disabled_rules_become_enabled_prefixes(): void

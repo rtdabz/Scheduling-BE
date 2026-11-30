@@ -325,16 +325,18 @@ class FacultyController extends Controller
             return $response;
         }
 
-        if ($faculty->user()->exists()) {
-            return response()->json([
-                'message' => 'Archive the linked user account first before archiving this faculty profile.',
-            ], 409);
-        }
+        $released = DB::transaction(function () use ($faculty): array {
+            // Archive and restore share the semester row lock used by staffing writes.
+            Semester::query()->orderBy('id')->lockForUpdate()->get();
+            $current = Faculty::query()->whereKey($faculty->id)->lockForUpdate()->firstOrFail();
+            abort_if($current->user()->exists(), 409, 'Archive the linked user account first before archiving this faculty profile.');
 
-        $released = $this->liveScheduleIds($faculty);
+            $released = $this->liveScheduleIds($current);
+            $current->delete();
 
-        DB::transaction(fn () => $faculty->delete());
-        ApiCache::forgetGroups(['departments.index', 'faculty.index', 'initial.data']);
+            return $released;
+        });
+        ApiCache::forgetGroups(['departments.index', 'faculty.index', 'initial.data', 'instructor_assignments.index']);
 
         return response()->json([
             'message' => 'Instructor archived successfully',

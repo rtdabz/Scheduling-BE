@@ -194,12 +194,13 @@ class ScheduleConflictResolutionTest extends TestCase
     public function test_a_faculty_conflict_is_resolved_by_reassigning_the_instructor(): void
     {
         $fixture = $this->fixture();
-        $left = $this->schedule($fixture, ['faculty_id' => $fixture['faculty']->id]);
+        $left = $this->schedule($fixture, ['faculty_id' => $fixture['faculty']->id, 'status' => 'approved']);
         $right = $this->schedule($fixture, [
             'section_id' => $fixture['otherSection']->id,
             'course_id' => $fixture['otherCourse']->id,
             'room_id' => $fixture['otherRoom']->id,
             'faculty_id' => $fixture['faculty']->id,
+            'status' => 'approved',
         ]);
         $conflictId = "faculty_conflict:{$left->id}:{$right->id}";
 

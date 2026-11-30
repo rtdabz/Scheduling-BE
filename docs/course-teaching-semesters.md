@@ -7,6 +7,11 @@ course and section-level assignments, including any intentional removals. Select
 the currently active semester leaves all assignments unchanged. Activation does not clear
 schedule rows, instructor assignments, section returns, submissions, or history.
 
+Course Assignment requires final VPAA approval of the active term's timetable in
+the sender's scope. A term with no active sections, or with an active section
+that has no meetings or still awaits approval, keeps the module locked. Returning
+to a fully approved term restores access.
+
 ## Persistence and compatibility
 
 `course_teaching_assignments` stores one row per `(course_id, semester_id)` and
@@ -30,6 +35,63 @@ lock as activation. Returned sections continue to use their own `section_teachin
 fields instead of the course-level assignment. Scheduling snapshots also read the
 requested semester's assignment. Never resolve retained schedules against the
 active projection.
+
+Course Assignment blocks a change to the effective teaching college or program
+when a class that follows the course-level assignment has a non-archived
+instructor in the active semester. The same check applies when removing a
+delegation. Saving the same target again is allowed. Returned sections follow
+their own staffing and delegation rules.
+
+Instructor assignment, clearing, returns, conflict reassignment, and completion
+or reopening are scoped to the active semester. The scheduling and assignment
+workspaces send the semester currently displayed. If activation changed it, the
+write returns 409 and the workspace refreshes. Clients that omit the semester
+still have every target checked against the active semester. Workload checks use
+the same semester as the validated target.
+
+New instructor selections require VPAA approval. A completed class must be
+reopened before replacing its instructor. Completing or reopening a class
+checks every linked meeting. Each meeting must have an instructor before the
+class can be marked done. Finalized classes must go through schedule
+Reassignment before staffing can change. Clearing one existing assignment
+releases its completion flag. Local timetable editors may clear a retained
+instructor before approval. Cross-Department staffing requires the assignment
+stage, and section-wide clear skips completed classes.
+
+Single and bulk instructor changes, section clear, completion and conflict
+resolution use the same meeting groups. A saved split group takes precedence.
+Older records group by semester, offering department, section and course, then
+by saved pattern for regular meetings or by the legacy hybrid flag. Bulk changes
+authorize and validate every linked meeting before committing.
+
+Staffing writes share the schedule write lock. They take it before the semester
+lock and keep it through commit. Authorization, completion, teaching load, and
+occupancy checks read the current state while that lock is held. A section
+return locks the affected rows before checking that they are unstaffed.
+
+The instructor worklist exposes `instructor_assignment_returnable` for each
+class. An explicit delegation to the receiving college or to another program in
+the same college can be returned when every meeting is in the assignment stage
+and nobody is assigned. Implicit cross-program teaching stays available for
+staffing. A return rechecks the complete class before applying the change.
+
+When the receiver chooses **Done Assigning**, the offering Program Head and
+department office get a completion notice once every editable meeting in the
+class is marked done. The notice uses the offering section's program and the
+class's effective teaching assignment in that semester. This covers
+same-college handoffs, shared courses and returned sections handed to a new
+receiver. Staffing saves send progress updates. A repeated Done request for
+completed work is quiet. Reopening allows a new notice on the next completion.
+
+Archiving an instructor keeps the stored assignment references. In the active
+workspace, a class with an archived instructor needs staffing. An editable
+completed class reopens for replacement, and a delegated class can be returned
+when none of its meetings has a non-archived instructor. Completion and
+finalization require non-archived instructors for all affected meetings.
+Restoring the profile reconnects only assignments that still reference it.
+Historical schedule rows and saved history snapshots keep their recorded
+instructor references. A replacement or return prevents the restore from
+reattaching the old instructor to the current class.
 
 Returned-section labels include the returning program from the latest recorded
 `cross_department_sections_returned` event: the actor's event-time program, or

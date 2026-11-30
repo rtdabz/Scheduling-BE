@@ -37,6 +37,7 @@ class BatchStoreCoursesRequest extends CourseRequest
         foreach ($this->courseRules() as $field => $rule) {
             $rules['courses.*.'.$field] = $rule;
         }
+        $rules['courses.*.course_category'] = ['sometimes', ...$rules['courses.*.course_category']];
 
         return $rules;
     }

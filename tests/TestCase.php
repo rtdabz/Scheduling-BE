@@ -2,6 +2,11 @@
 
 namespace Tests;
 
+use App\Models\Course;
+use App\Models\Program;
+use App\Models\Schedule;
+use App\Models\Sections;
+use App\Models\Semester;
 use Database\Seeders\RoleSeeder;
 use App\Services\Scheduling\Support\SchedulingPolicy;
 use Illuminate\Foundation\Testing\TestCase as BaseTestCase;
@@ -9,6 +14,24 @@ use Illuminate\Support\Facades\Schema;
 
 abstract class TestCase extends BaseTestCase
 {
+    protected function createApprovedTimetable(Semester $semester, Program $program): void
+    {
+        $section = Sections::create([
+            'section_name' => $program->code.' Approved', 'year_level' => '1', 'semester' => $semester->semester,
+            'semester_id' => $semester->id, 'department_id' => $program->department_id, 'program_id' => $program->id, 'status' => 'active',
+        ]);
+        $course = Course::create([
+            'course_code' => "APPROVED-{$program->id}-{$semester->id}", 'course_name' => 'Approved Course', 'lecture_hours' => 3, 'lab_hours' => 0,
+            'units' => 3, 'course_category' => 'minor', 'room_type_required' => 'lecture', 'year_level' => '1',
+            'semester' => $semester->semester, 'department_id' => $program->department_id, 'status' => 'active',
+        ]);
+        Schedule::create([
+            'semester_id' => $semester->id, 'section_id' => $section->id, 'course_id' => $course->id,
+            'department_id' => $program->department_id, 'program_id' => $program->id, 'day' => 'Friday',
+            'start_time' => '16:00', 'end_time' => '17:00', 'mode' => 'online', 'status' => 'faculty_assignment',
+        ]);
+    }
+
     /**
      * SchedulingPolicy memoizes field course codes and the operating-hours
      * window in static properties. Those survive between tests in the same

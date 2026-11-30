@@ -121,8 +121,9 @@ class InstructorConflictBlockTest extends TestCase
 
     public function test_the_conflict_inbox_offers_no_way_to_let_a_clash_stand(): void
     {
-        [$fixture, , $clashing] = $this->clash();
-        Schedule::query()->whereKey($clashing->id)->update(['faculty_id' => $fixture['faculty']->id]);
+        [$fixture, $taught, $clashing] = $this->clash();
+        $taught->update(['status' => 'approved']);
+        $clashing->update(['faculty_id' => $fixture['faculty']->id, 'status' => 'approved']);
 
         $query = "semester_id={$fixture['semester']->id}&department_id={$fixture['department']->id}";
         $conflict = $this->actingAs($fixture['user'])
@@ -198,6 +199,23 @@ class InstructorConflictBlockTest extends TestCase
         $this->postJson('/api/conflicts/'.rawurlencode($conflictId).'/resolve', [
             'action' => 'reassign_instructor', 'schedule_id' => $ids['schedule_id'], 'faculty_id' => $free->id,
         ])->assertOk();
+    }
+
+    public function test_instructor_conflict_resolution_cannot_write_to_a_previous_semester(): void
+    {
+        [$fixture, , $clashing] = $this->clash();
+        $clashing->update(['faculty_id' => $fixture['faculty']->id]);
+        $semesterId = $fixture['semester']->id;
+        $conflictId = $this->actingAs($fixture['user'])
+            ->getJson("/api/conflicts?semester_id={$semesterId}&department_id={$fixture['department']->id}")
+            ->assertOk()->json('conflicts.0.id');
+
+        Semester::create(['academic_year' => '2026-2027', 'semester' => '2nd', 'is_active' => true]);
+        $url = '/api/conflicts/'.rawurlencode($conflictId).'/resolve';
+        $payload = ['action' => 'reassign_instructor', 'schedule_id' => $clashing->id, 'faculty_id' => null];
+        $this->postJson($url, $payload + ['expected_active_semester_id' => $semesterId])->assertConflict();
+        $this->postJson($url, $payload)->assertUnprocessable();
+        $this->assertSame($fixture['faculty']->id, $clashing->refresh()->faculty_id);
     }
 
     /** @return array{0: array<string, mixed>, 1: Schedule, 2: Schedule} */

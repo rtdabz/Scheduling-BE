@@ -28,7 +28,8 @@ class Course extends Model
 
         return DB::transaction(function () use ($options, $teachingChanged) {
             // Same lock order as activation; mapping and projection must commit together.
-            $semester = Semester::query()->orderBy('id')->lockForUpdate()->get()->firstWhere('is_active', true);
+            $active = Semester::lockPeriods()->where('is_active', true);
+            $semester = $active->count() === 1 ? $active->first() : null;
             if ($this->teachingSemesterContext !== null && $this->teachingSemesterContext !== (int) $semester?->id) {
                 throw new \LogicException('A historical semester-specific course view cannot be saved.');
             }

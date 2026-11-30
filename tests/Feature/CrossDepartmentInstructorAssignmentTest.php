@@ -13,6 +13,7 @@ use App\Models\Schedule;
 use App\Models\ScheduleSubmission;
 use App\Models\Sections;
 use App\Models\Semester;
+use App\Models\SystemNotification;
 use App\Models\User;
 use App\Services\Scheduling\Engine\RuleEngine;
 use App\Support\ApiCache;
@@ -536,6 +537,75 @@ class CrossDepartmentInstructorAssignmentTest extends TestCase
         return ['cross-department single class' => ['instructor-assignments'], 'batch' => ['batch-faculty']];
     }
 
+    public function test_archiving_a_completed_assignments_instructor_reopens_staffing_and_preserves_restore_links(): void
+    {
+        $fixture = $this->fixture();
+        $replace = $this->meetingBlocks($fixture);
+        $newClass = function (string $name) use ($fixture) {
+            $section = $fixture['section']->replicate();
+            $section->section_name = $name;
+            $section->save();
+
+            return $this->meetingBlocks(array_replace($fixture, ['section' => $section]));
+        };
+        $return = $newClass('BSIT 1B');
+        $untouched = $newClass('BSIT 1C');
+        $other = $newClass('BSIT 1D');
+        $archivedId = $fixture['casInstructor']->id;
+        $alternate = $this->instructor('Replacement', $fixture['cas']->id);
+        $vpaa = User::factory()->create(['role' => 'vpaa']);
+
+        Schedule::whereIn('id', $replace->merge($return)->merge($untouched)->pluck('id'))->update([
+            'faculty_id' => $archivedId, 'faculty_assignment_done' => true,
+        ]);
+        // One live meeting remains in the replacement class. Its flag must reopen with its class.
+        $replace->last()->update(['faculty_id' => $alternate->id]);
+        Schedule::whereIn('id', $other->pluck('id'))->update([
+            'faculty_id' => $alternate->id, 'faculty_assignment_done' => true, 'start_time' => '10:00', 'end_time' => '11:00',
+        ]);
+
+        $badgePath = '/api/departments/'.$fixture['cas']->id.'/schedule-status';
+        $this->actingAs($fixture['casSecretary'])->getJson($badgePath)->assertOk()->assertJsonPath('cross_department_pending', 0);
+        $this->getJson('/api/instructor-assignments')->assertOk();
+        $this->getJson('/api/initial-data?include=schedules')->assertOk();
+
+        $this->actingAs($vpaa)->deleteJson('/api/faculties/'.$archivedId)->assertOk();
+        $this->actingAs($fixture['casSecretary'])->getJson($badgePath)->assertOk()->assertJsonPath('cross_department_pending', 3);
+        foreach (['/api/instructor-assignments', '/api/initial-data?include=schedules'] as $path) {
+            $rows = collect($this->getJson($path)->assertOk()->json('schedules'))->keyBy('id');
+            $this->assertNull($rows[$replace->first()->id]['faculty_id']);
+            $this->assertFalse($rows[$replace->first()->id]['faculty_assignment_done']);
+            $this->assertSame($alternate->id, $rows[$replace->last()->id]['faculty_id']);
+            $this->assertFalse($rows[$replace->last()->id]['faculty_assignment_done']);
+            $this->assertTrue($rows[$other->first()->id]['faculty_assignment_done']);
+        }
+        $compact = collect($this->getJson('/api/initial-data?include=schedules&schedule_limit=1&schedule_occupancy=1')
+            ->assertOk()->json('schedule_occupancy'))->whereIn('id', $return->pluck('id'));
+        $this->assertNotEmpty($compact);
+        $this->assertTrue($compact->every(fn (array $row): bool => $row['faculty_id'] === null && ! $row['faculty_assignment_done']));
+        $this->assertSame($archivedId, $replace->first()->refresh()->faculty_id);
+        $this->assertTrue($untouched->first()->refresh()->faculty_assignment_done);
+        $this->patchJson('/api/schedules/batch-faculty-done', ['ids' => [$replace->first()->id], 'done' => true])->assertUnprocessable();
+        $this->actingAs($fixture['itSecretary'])->patchJson('/api/schedules/batch-status', [
+            'ids' => $replace->pluck('id')->all(), 'status' => 'finalized',
+        ])->assertUnprocessable()->assertJsonCount(2, 'missing_instructors');
+
+        $this->actingAs($fixture['casSecretary'])->patchJson('/api/schedules/batch-faculty', ['assignments' => [[
+            'schedule_ids' => $replace->take(2)->pluck('id')->all(), 'faculty_id' => $alternate->id,
+        ]]])->assertOk();
+        $this->postJson('/api/instructor-assignments/return-sections', ['schedule_ids' => [$return->first()->id]])->assertOk();
+        $this->assertFalse($replace->last()->refresh()->faculty_assignment_done);
+        $this->assertTrue($other->first()->refresh()->faculty_assignment_done);
+        $this->getJson($badgePath)->assertOk()->assertJsonPath('cross_department_pending', 1);
+
+        $this->actingAs($vpaa)->postJson('/api/archives/faculties/'.$archivedId.'/restore')->assertOk();
+        $this->actingAs($fixture['casSecretary'])->getJson($badgePath)->assertOk()->assertJsonPath('cross_department_pending', 0);
+        $this->assertSame($alternate->id, $replace->first()->refresh()->faculty_id);
+        $this->assertNull($return->first()->refresh()->faculty_id);
+        $this->assertSame($archivedId, $untouched->first()->refresh()->faculty_id);
+        $this->assertTrue($untouched->first()->faculty_assignment_done);
+    }
+
     #[DataProvider('removalRoutes')]
     public function test_removing_an_instructor_releases_the_done_lock(string $route): void
     {
@@ -857,12 +927,21 @@ class CrossDepartmentInstructorAssignmentTest extends TestCase
             ->json('incoming_cross_department_courses'))->firstWhere('id', $fixture['gec']->id);
         $this->assertSame(3, $incoming['schedule_count']);
         $this->assertTrue($incoming['section_level']);
+
+        $this->patchJson('/api/schedules/batch-faculty-done', ['ids' => [$returned->first()->id], 'done' => true])->assertOk();
+        $notice = SystemNotification::query()->where('type', 'cross_department_instructor_assignments_completed')->sole();
+        $this->assertEquals($fixture['itSecretary']->id, $notice->user_id);
+        $this->assertEquals($fixture['it']->id, $notice->department_id);
+        $this->assertSame($hm['department']->id, $notice->metadata['receiving_department_id']);
+        $this->assertEqualsCanonicalizing($returned->pluck('id')->all(), $notice->metadata['schedule_ids']);
+        $this->assertFalse((bool) $kept->fresh()->faculty_assignment_done);
     }
 
     public function test_only_returned_unstaffed_sections_can_be_reassigned(): void
     {
         $fixture = $this->fixture();
         $hm = $this->thirdCollege($fixture);
+        $this->createApprovedTimetable($fixture['semester'], $hm['program']);
         $returned = $this->meetingBlocks($fixture);
         $kept = $this->sectionClass($fixture, 'BSIT 1B');
         $assign = fn (array $ids, ?int $departmentId = null) => $this->actingAs($fixture['itSecretary'])
@@ -993,19 +1072,84 @@ class CrossDepartmentInstructorAssignmentTest extends TestCase
         $sourceHead = $head($fixture['itProgram']->id);
         $otherHead = $head($otherProgram->id);
         $blocks = $this->meetingBlocks($fixture);
-        Schedule::whereIn('id', $blocks->pluck('id'))->update(['faculty_id' => $fixture['casInstructor']->id]);
+        $noticeType = 'cross_department_instructor_assignments_completed';
+        $completionNotices = fn () => SystemNotification::query()->where('type', $noticeType);
 
         $this->actingAs($fixture['casSecretary'])
-            ->patchJson('/api/schedules/batch-faculty-done', ['ids' => $blocks->pluck('id')->all(), 'done' => true])
-            ->assertOk();
+            ->patchJson("/api/instructor-assignments/{$blocks->first()->id}", ['faculty_id' => $fixture['casInstructor']->id])->assertOk();
+        $this->assertDatabaseHas('system_notifications', ['user_id' => $sourceHead->id, 'type' => 'instructor_assigned']);
+        $this->assertSame(0, $completionNotices()->count());
+        $this->assertDatabaseMissing('system_notifications', ['user_id' => $sourceHead->id, 'type' => 'instructor_assignment_completed']);
 
-        $received = fn (User $user): bool => DB::table('system_notifications')
-            ->where('user_id', $user->id)
-            ->where('type', 'cross_department_instructor_assignments_completed')
-            ->exists();
-        $this->assertTrue($received($sourceHead));
-        $this->assertTrue($received($fixture['itSecretary']));
-        $this->assertFalse($received($otherHead));
+        $payload = ['ids' => $blocks->pluck('id')->all(), 'done' => true];
+        $this->patchJson('/api/schedules/batch-faculty-done', $payload)->assertOk();
+
+        $this->assertEqualsCanonicalizing([$sourceHead->id, $fixture['itSecretary']->id], $completionNotices()->pluck('user_id')->all());
+        $this->assertFalse($completionNotices()->where('user_id', $otherHead->id)->exists());
+        $eventId = $completionNotices()->where('user_id', $sourceHead->id)->sole()->event_id;
+
+        $this->travel(5)->minutes();
+        $this->patchJson('/api/schedules/batch-faculty-done', $payload)->assertOk();
+        $this->assertSame(2, $completionNotices()->count());
+
+        $this->patchJson('/api/schedules/batch-faculty-done', array_replace($payload, ['done' => false]))->assertOk();
+        $this->assertSame(2, $completionNotices()->count());
+        $this->patchJson('/api/schedules/batch-faculty-done', $payload)->assertOk();
+        $this->assertSame(4, $completionNotices()->count());
+        $this->assertSame(1, $completionNotices()->where('user_id', $sourceHead->id)->where('event_id', $eventId)->count());
+        $this->travelBack();
+    }
+
+    public static function handoffCollegeScopes(): array
+    {
+        return ['same college' => [true], 'other college' => [false]];
+    }
+
+    #[DataProvider('handoffCollegeScopes')]
+    public function test_shared_handoff_notifies_the_offering_program_after_all_its_meetings_are_done(bool $sameCollege): void
+    {
+        $fixture = $this->fixture();
+        $receiving = $sameCollege ? $fixture['it'] : $fixture['cas'];
+        $receivingProgram = $sameCollege
+            ? Program::create(['department_id' => $receiving->id, 'code' => 'BSCS', 'name' => 'Computer Science'])
+            : $fixture['casProgram'];
+        $unrelatedProgram = Program::create(['department_id' => $fixture['it']->id, 'code' => 'BSIS', 'name' => 'Information Systems']);
+        $head = fn (Program $program) => $this->grantCapabilities(User::factory()->create([
+            'role' => 'program_head', 'department_id' => $program->department_id, 'program_id' => $program->id,
+        ]));
+        $sourceHead = $head($fixture['itProgram']);
+        $unrelatedHead = $head($unrelatedProgram);
+        $receiver = $head($receivingProgram);
+        $instructor = $this->instructor('Receiving', $receiving->id, ['program_id' => $receivingProgram->id]);
+        $fixture['gec']->update([
+            'department_id' => null, 'program_id' => null,
+            'teaching_department_id' => $receiving->id, 'teaching_program_id' => $receivingProgram->id,
+            'teaching_source_program_id' => $unrelatedProgram->id,
+        ]);
+        $meetings = $this->meetingBlocks($fixture);
+        foreach ($meetings as $index => $row) {
+            $row->update([
+                'faculty_id' => $instructor->id, 'program_id' => $unrelatedProgram->id,
+                'split_group_id' => $index < 2 ? 'first-meeting-group' : 'second-meeting-group',
+            ]);
+        }
+
+        $endpoint = '/api/schedules/batch-faculty-done';
+        $this->actingAs($receiver)->patchJson($endpoint, ['ids' => [$meetings[0]->id], 'done' => true])->assertOk();
+        $this->assertTrue((bool) $meetings[1]->fresh()->faculty_assignment_done);
+        $noticeType = 'cross_department_instructor_assignments_completed';
+        $this->assertDatabaseMissing('system_notifications', ['type' => $noticeType]);
+
+        $this->patchJson($endpoint, ['ids' => [$meetings[2]->id], 'done' => true])->assertOk();
+        $notices = SystemNotification::query()->where('type', $noticeType)->get();
+        $this->assertEqualsCanonicalizing([$sourceHead->id, $fixture['itSecretary']->id], $notices->pluck('user_id')->all());
+        $this->assertFalse($notices->contains('user_id', $unrelatedHead->id));
+        $this->assertFalse($notices->contains('user_id', $receiver->id));
+        $notice = $notices->firstWhere('user_id', $sourceHead->id);
+        $this->assertSame($fixture['itProgram']->id, $notice->metadata['source_program_id']);
+        $this->assertSame($receivingProgram->id, $notice->metadata['receiving_program_id']);
+        $this->assertSame(1, $notice->metadata['class_count']);
+        $this->assertStringContainsString($receivingProgram->shortLabel(), $notice->message);
     }
 
     public function test_batch_assignment_refreshes_the_cached_workspace_with_the_instructor_name(): void
@@ -1488,6 +1632,53 @@ class CrossDepartmentInstructorAssignmentTest extends TestCase
             ->getJson("/api/departments/{$fixture['cas']->id}/schedule-status")
             ->assertOk()
             ->assertJsonPath('cross_department_pending', 0);
+    }
+
+    public function test_shared_sibling_handoffs_count_each_class_for_its_current_receiving_program(): void
+    {
+        $fixture = $this->fixture();
+        $sibling = Program::create(['department_id' => $fixture['it']->id, 'code' => 'BSCS', 'name' => 'Computer Science']);
+        $fallback = Program::create(['department_id' => $fixture['it']->id, 'code' => 'BSIS', 'name' => 'Information Systems']);
+        $head = $this->grantCapabilities(User::factory()->create([
+            'role' => 'program_head', 'department_id' => $fixture['it']->id, 'program_id' => $sibling->id,
+        ]));
+        $fixture['gec']->update([
+            'department_id' => null,
+            'teaching_department_id' => $fixture['it']->id,
+            'teaching_program_id' => $sibling->id,
+            'teaching_source_program_id' => $fixture['itProgram']->id,
+        ]);
+        $this->placeInCurriculum($fixture);
+        $handedOff = $this->meetingBlocks($fixture);
+        $local = $this->sectionClass($fixture, 'BSCS 1A');
+        $local->section->update(['program_id' => $sibling->id]);
+        $local->update(['program_id' => $fixture['itProgram']->id]);
+        $detached = $this->sectionClass($fixture, 'BSIT 1B');
+        $detached->update([
+            'delegation_returned_from_department_id' => $fixture['it']->id,
+            'section_teaching_department_id' => $fixture['it']->id,
+            'section_teaching_program_id' => $fallback->id,
+        ]);
+
+        $statusUrl = "/api/departments/{$fixture['it']->id}/schedule-status";
+        $rows = collect($this->actingAs($head)->getJson('/api/instructor-assignments')->assertOk()->json('schedules'))->keyBy('id');
+        $this->assertEqualsCanonicalizing($handedOff->pluck('id')->all(), $rows->where('instructor_assignment_incoming', true)->keys()->all());
+        $this->assertFalse($rows[$local->id]['instructor_assignment_incoming']);
+        $this->assertFalse($rows->has($detached->id));
+        $this->getJson($statusUrl)->assertOk()->assertJsonPath('cross_department_pending', 1);
+        $this->getJson('/api/course-teaching-assignments')->assertOk()
+            ->assertJsonPath('incoming_cross_department_courses.0.schedule_count', 3)
+            ->assertJsonPath('incoming_cross_department_courses.0.class_count', 1)
+            ->assertJsonPath('incoming_cross_department_courses.0.pending_class_count', 1);
+
+        $rows = collect($this->actingAs($fixture['itSecretary'])->getJson('/api/instructor-assignments')->assertOk()->json('schedules'));
+        $this->assertSame([$detached->id], $rows->where('instructor_assignment_incoming', true)->pluck('id')->all());
+        $this->getJson($statusUrl)->assertOk()->assertJsonPath('cross_department_pending', 1);
+        $this->getJson('/api/course-teaching-assignments')->assertOk()
+            ->assertJsonPath('incoming_cross_department_courses.0.schedule_count', 1)
+            ->assertJsonPath('incoming_cross_department_courses.0.class_count', 1)
+            ->assertJsonPath('incoming_cross_department_courses.0.pending_class_count', 1)
+            ->assertJsonPath('incoming_cross_department_courses.0.section_level', true);
     }
 
     private function meetingBlocks(array $fixture)

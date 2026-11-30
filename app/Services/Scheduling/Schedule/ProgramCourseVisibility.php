@@ -6,6 +6,7 @@ namespace App\Services\Scheduling\Schedule;
 
 use App\Models\Schedule;
 use App\Models\Semester;
+use App\Services\Scheduling\Support\SchedulingPolicy;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -102,14 +103,24 @@ final class ProgramCourseVisibility
 
                 continue;
             }
-            if (! $returned && $programId === null && $actor->role === 'program_head') {
-                // Shared-room rows remain readable for conflicts, but are not instructor choices
-                // for another program. Department-level and unassigned courses keep their rules.
+            if ($programId === null && $actor->role === 'program_head') {
+                // A department-only delegation belongs to the receiving office.
+                if ($departmentId !== null) {
+                    $hidden[] = (int) $schedule->id;
+
+                    continue;
+                }
+                // Without an explicit receiving program, staffing authority follows the owning
+                // program, or the offering program for a shared minor or a returned local class.
                 $attributes = $schedule->getAttributes();
                 $course = isset($attributes['course']) ? (array) $attributes['course'] : $schedule->course?->getAttributes();
                 $section = isset($attributes['section']) ? (array) $attributes['section'] : null;
-                $ownerProgramId = $course['program_id'] ?? $schedule->program_id ?? $section['program_id'] ?? $schedule->section?->program_id;
-                if ((int) $ownerProgramId !== (int) $actor->program_id) {
+                $offeringProgramId = $section['program_id'] ?? $schedule->section?->program_id ?? $schedule->program_id;
+                $ownerProgramId = $course['program_id'] ?? null;
+                if ($course !== null && ! SchedulingPolicy::isMajorCourse($course)) {
+                    $ownerProgramId = $returned ? $offeringProgramId : ($ownerProgramId ?? $offeringProgramId);
+                }
+                if ($ownerProgramId === null || ! in_array((int) $ownerProgramId, $writablePrograms, true)) {
                     $hidden[] = (int) $schedule->id;
                 }
             }

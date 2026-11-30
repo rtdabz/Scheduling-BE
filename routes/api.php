@@ -109,6 +109,7 @@ Route::middleware(['auth:sanctum', 'active'])->group(function () {
         Route::apiResource('semesters', SemesterController::class)->except(['index', 'show']);
         Route::patch('/institution-settings', [InstitutionSettingsController::class, 'update']);
         Route::patch('semesters/{id}/activate', [SemesterController::class, 'activate']);
+        Route::get('semesters/{id}/activation-preview', [SemesterController::class, 'activationPreview'])->whereNumber('id');
         Route::get('semesters/activation-history', [SemesterController::class, 'activationHistory']);
         Route::apiResource('programs', ProgramController::class)->only(['store', 'update', 'destroy']);
     });
@@ -210,9 +211,11 @@ Route::middleware(['auth:sanctum', 'active'])->group(function () {
     });
 
     Route::middleware('capability:schedule.update')->group(function () {
-        Route::patch('schedules/batch-status', [ScheduleController::class, 'batchStatus']);
+        Route::patch('schedules/batch-status', [ScheduleController::class, 'batchStatus'])
+            ->middleware(\App\Http\Middleware\AssignmentSemester::class.':completion');
         Route::match(['put', 'patch'], 'schedules/{schedule}', [ScheduleController::class, 'update'])
-            ->whereNumber('schedule');
+            ->whereNumber('schedule')
+            ->middleware(\App\Http\Middleware\AssignmentSemester::class.':schedule');
         Route::match(['put', 'patch'], 'schedule-splits/{scheduleSplit}', [ScheduleSplitController::class, 'update']);
     });
 
@@ -234,7 +237,7 @@ Route::middleware(['auth:sanctum', 'active'])->group(function () {
         [DepartmentScheduleController::class, 'withdrawSubmission']
     );
 
-    Route::middleware('capability:schedule.assign_instructor')->group(function () {
+    Route::middleware(['capability:schedule.assign_instructor', \App\Http\Middleware\AssignmentSemester::class.':instructor'])->group(function () {
         Route::patch('schedules/batch-faculty', [ScheduleController::class, 'batchFaculty']);
         Route::patch('schedules/batch-faculty-done', [ScheduleController::class, 'batchFacultyDone']);
     });
@@ -307,19 +310,20 @@ Route::middleware(['auth:sanctum', 'active'])->group(function () {
 
     Route::middleware('capability:schedule.assign_instructor')->group(function () {
         Route::get('instructor-assignments', [InstructorAssignmentController::class, 'index']);
-        Route::delete('instructor-assignments/sections/{section}', [InstructorAssignmentController::class, 'clearSection']);
-        Route::post('instructor-assignments/clear', [InstructorAssignmentController::class, 'clearSections']);
-        Route::post('instructor-assignments/return-sections', [InstructorAssignmentController::class, 'returnSections'])
-            ->middleware(\App\Http\Middleware\CourseAssignmentSemester::class);
+        Route::middleware(\App\Http\Middleware\AssignmentSemester::class.':instructor')->group(function () {
+            Route::delete('instructor-assignments/sections/{section}', [InstructorAssignmentController::class, 'clearSection']);
+            Route::post('instructor-assignments/clear', [InstructorAssignmentController::class, 'clearSections']);
+            Route::post('instructor-assignments/return-sections', [InstructorAssignmentController::class, 'returnSections']);
+            Route::patch('instructor-assignments/{schedule}', [InstructorAssignmentController::class, 'update']);
+        });
         Route::get('instructor-assignments/{schedule}/recommendations', [InstructorAssignmentController::class, 'recommendations']);
-        Route::patch('instructor-assignments/{schedule}', [InstructorAssignmentController::class, 'update']);
         Route::get('instructor-assignment-draft', [InstructorAssignmentDraftController::class, 'show']);
         Route::put('instructor-assignment-draft', [InstructorAssignmentDraftController::class, 'update']);
         Route::delete('instructor-assignment-draft', [InstructorAssignmentDraftController::class, 'destroy']);
 
     });
 
-    Route::middleware(['capability:schedule.assign_instructor_cross_department', \App\Http\Middleware\CourseAssignmentSemester::class])->group(function () {
+    Route::middleware(['capability:schedule.assign_instructor_cross_department', \App\Http\Middleware\AssignmentSemester::class])->group(function () {
         Route::get('course-teaching-assignments', [CourseTeachingAssignmentController::class, 'index']);
         Route::post('course-teaching-assignments/batch', [CourseTeachingAssignmentController::class, 'batch']);
         Route::post('course-teaching-assignments/batch-remove', [CourseTeachingAssignmentController::class, 'batchDestroy']);

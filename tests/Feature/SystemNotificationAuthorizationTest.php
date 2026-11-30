@@ -80,7 +80,8 @@ class SystemNotificationAuthorizationTest extends TestCase
             'schedule generation is excluded' => ['schedule_generated', [], []],
             'instructor' => ['instructor_assigned', [], ['secretary', 'program_head']],
             'instructors complete' => ['instructor_assignment_completed', [], ['secretary', 'program_head']],
-            'delegation' => ['incoming_cross_department_courses', [], ['secretary', 'program_head']],
+            'department-only delegation' => ['incoming_cross_department_courses', ['teaching_program_id' => null], ['secretary']],
+            'program delegation' => ['incoming_cross_department_course', [], ['program_head']],
             'submission' => ['schedule_submitted', [], ['secretary', 'program_head', 'dean']],
             'dean return' => ['schedule_returned_by_dean', [], ['secretary', 'program_head', 'dean']],
             'dean approval' => ['schedule_approved_by_dean', [], ['secretary', 'program_head', 'dean', 'vpaa']],
@@ -100,6 +101,11 @@ class SystemNotificationAuthorizationTest extends TestCase
     #[DataProvider('audiences')]
     public function test_delivery_and_feed_share_the_same_role_and_program_policy(string $type, array $metadata, array $expected): void
     {
+        if (str_starts_with($type, 'incoming_cross_department_course')) {
+            foreach (['secretary', 'program_head', 'other_head'] as $key) {
+                $this->users[$key] = $this->grantCapabilities($this->users[$key], ['schedule.view', 'schedule.assign_instructor']);
+            }
+        }
         app(SystemNotificationService::class)->createForUsers(collect($this->users), $type, 'Notice', 'Action completed',
             departmentId: $this->department->id, semesterId: $this->semester->id,
             metadata: [...$metadata, 'program_ids' => [$this->program->id]]);
@@ -108,6 +114,51 @@ class SystemNotificationAuthorizationTest extends TestCase
             $this->assertSame($count, SystemNotification::where('user_id', $user->id)->count(), $key);
             $this->actingAs($user)->getJson('/api/notifications')->assertOk()->assertJsonCount($count, 'data')->assertJsonPath('unread_count', $count);
         }
+    }
+
+    public function test_incoming_handoff_feed_reauthorizes_old_notices_after_staffing_changes(): void
+    {
+        $office = $this->grantCapabilities($this->users['secretary'], ['schedule.view', 'schedule.assign_instructor']);
+        $head = $this->grantCapabilities($this->users['program_head'], ['schedule.view', 'schedule.assign_instructor']);
+        $type = 'incoming_cross_department_course';
+        $notice = fn (User $user, ?array $programs) => SystemNotification::create([
+            'user_id' => $user->id, 'department_id' => $this->department->id, 'type' => $type,
+            'title' => 'Course assigned', 'message' => 'View Cross-Department.',
+            'metadata' => ['program_ids' => $programs, 'department_wide' => $programs === null],
+        ]);
+        $oldOfficeNotice = $notice($office, [$this->program->id]);
+        $oldHeadNotice = $notice($head, null);
+
+        foreach ([[$office, $oldOfficeNotice], [$head, $oldHeadNotice]] as [$user, $unavailable]) {
+            $this->actingAs($user)->getJson('/api/notifications')->assertOk()
+                ->assertJsonCount(0, 'data')->assertJsonPath('unread_count', 0);
+            $this->patchJson("/api/notifications/{$unavailable->id}/read")->assertForbidden();
+            $this->patchJson('/api/notifications/read-all')->assertOk();
+            $this->assertNull($unavailable->fresh()->read_at);
+        }
+
+        $head->update(['is_active' => false]);
+        $this->actingAs($office)->getJson('/api/notifications')->assertOk()
+            ->assertJsonPath('data.0.id', $oldOfficeNotice->id)->assertJsonPath('unread_count', 1);
+        $office->syncRoles([]);
+        $office->syncPermissions(['schedule.view']);
+        $this->assertFalse($office->fresh()->hasCapability('schedule.assign_instructor'));
+        $this->actingAs($office->fresh())->getJson('/api/notifications')->assertOk()
+            ->assertJsonCount(0, 'data')->assertJsonPath('unread_count', 0);
+        $this->assertDatabaseHas('system_notifications', ['id' => $oldOfficeNotice->id]);
+    }
+
+    public function test_a_program_head_without_staffing_permission_does_not_receive_handoff_notices(): void
+    {
+        $office = $this->grantCapabilities($this->users['secretary'], ['schedule.view', 'schedule.assign_instructor']);
+        $head = $this->grantCapabilities($this->users['program_head'], ['schedule.view']);
+        $head->syncRoles([]);
+        $this->assertFalse($head->fresh()->hasCapability('schedule.assign_instructor'));
+        app(SystemNotificationService::class)->createForUsers(collect([$office, $head]), 'incoming_cross_department_course',
+            'Course assigned', 'View Cross-Department.', departmentId: $this->department->id,
+            metadata: ['teaching_program_id' => $this->program->id]);
+
+        $this->assertDatabaseCount('system_notifications', 0);
     }
 
     public function test_list_counts_and_read_operations_reauthorize_legacy_rows(): void

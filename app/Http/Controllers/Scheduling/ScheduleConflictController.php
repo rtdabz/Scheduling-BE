@@ -8,22 +8,26 @@ use App\Exceptions\ConflictResolutionException;
 use App\Exceptions\ScheduleConflictException;
 use App\Http\Controllers\Concerns\EnforcesFacultyUnitCeiling;
 use App\Http\Controllers\Controller;
+use App\Http\Middleware\AssignmentSemester;
 use App\Models\Faculty;
 use App\Models\Schedule;
 use App\Models\SchedulingAuditLog;
 use App\Models\Semester;
 use App\Services\FacultyLoadService;
+use App\Services\Scheduling\Department\CrossDepartmentApprovalGate;
 use App\Services\Scheduling\Recommendations\RecommendationContext;
 use App\Services\Scheduling\Recommendations\RecommendationEngine;
 use App\Services\Scheduling\Recommendations\RecommendationSource;
 use App\Services\Scheduling\Schedule\ConflictRecommender;
 use App\Services\Scheduling\Schedule\ConflictResolutionLog;
+use App\Services\Scheduling\Schedule\InstructorAssignmentMeetings;
 use App\Services\Scheduling\Schedule\ResolveScheduleConflict;
 use App\Services\Scheduling\Schedule\ScheduleAuthorizationService;
 use App\Services\Scheduling\Schedule\ScheduleConflictCase;
 use App\Services\Scheduling\Schedule\ScheduleConflictScanner;
 use App\Services\Scheduling\Schedule\StandingRuleScanner;
 use App\Services\Scheduling\Support\SchedulingPolicy;
+use Illuminate\Http\Exceptions\HttpResponseException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
@@ -35,6 +39,7 @@ class ScheduleConflictController extends Controller
         private readonly ScheduleConflictScanner $scanner,
         private readonly ResolveScheduleConflict $resolver,
         private readonly ScheduleAuthorizationService $authorization,
+        private readonly CrossDepartmentApprovalGate $approvalGate,
         private readonly FacultyLoadService $facultyLoad,
         private readonly RecommendationEngine $recommendationEngine,
         private readonly ConflictResolutionLog $resolutionLog,
@@ -200,7 +205,7 @@ class ScheduleConflictController extends Controller
             'start_time' => 'sometimes|required|date_format:H:i',
             'end_time' => 'sometimes|required|date_format:H:i|after:start_time',
             'room_id' => 'sometimes|nullable|integer|exists:rooms,id',
-            'faculty_id' => 'sometimes|nullable|integer|exists:faculties,id',
+            'faculty_id' => 'sometimes|nullable|integer|exists:faculties,id,deleted_at,NULL',
             'mode' => SchedulingPolicy::allowedDeliveryModesRule('sometimes'),
             'reason' => 'nullable|string|max:2000',
             'source' => 'sometimes|in:manual,recommendation',
@@ -209,7 +214,7 @@ class ScheduleConflictController extends Controller
         $scheduleId = (int) $validated['schedule_id'];
         $action = (string) $validated['action'];
 
-        if (($guard = $this->authorizeAction($request, $scheduleId, $action)) !== null) {
+        if ($action !== 'reassign_instructor' && ($guard = $this->authorizeAction($request, $scheduleId, $action)) !== null) {
             return $guard;
         }
 
@@ -228,21 +233,41 @@ class ScheduleConflictController extends Controller
             return response()->json(['message' => 'Choose a delivery mode for this class.'], 422);
         }
 
+        $guardInstructorChange = null;
         if ($action === 'reassign_instructor') {
             if (! array_key_exists('faculty_id', $validated)) {
                 return response()->json(['message' => 'Choose the instructor to reassign this class to.'], 422);
             }
 
-            $refusal = $this->unitCeilingGate($scheduleId, $validated['faculty_id']);
-            if ($refusal !== null) {
-                return $refusal;
-            }
+            $guardInstructorChange = function (int $conflictSemesterId) use ($request, $scheduleId, $validated): void {
+                $activeSemesterId = (int) AssignmentSemester::lock($request)->id;
+                AssignmentSemester::ensureTarget($conflictSemesterId, $activeSemesterId);
+                if ($refusal = $this->authorizeAction($request, $scheduleId, 'reassign_instructor')) {
+                    throw new HttpResponseException($refusal);
+                }
+                $schedule = Schedule::query()->findOrFail($scheduleId);
+                AssignmentSemester::ensureTarget((int) $schedule->semester_id, $activeSemesterId);
+                $meetings = app(InstructorAssignmentMeetings::class)->linked($schedule);
+                abort_unless($this->authorization->scheduleIdsAssignableByDepartment($request, $meetings->modelKeys())
+                    && ! $this->authorization->majorInstructorAssignmentBlocked($request, $meetings),
+                    403, 'You can only assign instructors for linked meetings your department teaches.');
+                abort_unless($this->authorization->instructorIdsBelongToProgram($request, [$validated['faculty_id']]),
+                    422, ScheduleAuthorizationService::INSTRUCTOR_PROGRAM_FORBIDDEN_MESSAGE);
+                if ($meetings->every(fn (Schedule $row): bool => in_array($row->status, SchedulingPolicy::INSTRUCTOR_ASSIGNABLE_STATUSES, true))
+                    && ($waiting = $this->approvalGate->incomingRefusal($meetings, (int) $request->user()?->department_id, $activeSemesterId))) {
+                    throw new HttpResponseException($waiting);
+                }
+                if ($refusal = $this->unitCeilingGate($schedule, $validated['faculty_id'], $activeSemesterId)) {
+                    throw new HttpResponseException($refusal);
+                }
+            };
         }
 
         return $this->run(fn (): array => $this->resolver->resolve(
             $conflict,
             $validated,
             $request->user()?->id,
+            $guardInstructorChange,
         ));
     }
 
@@ -288,15 +313,15 @@ class ScheduleConflictController extends Controller
             ], 403);
     }
 
-    private function unitCeilingGate(int $scheduleId, mixed $facultyId): ?JsonResponse
+    private function unitCeilingGate(Schedule $schedule, mixed $facultyId, int $activeSemesterId): ?JsonResponse
     {
         if ($facultyId === null) {
             return null;
         }
 
-        $schedule = Schedule::query()->find($scheduleId);
         $faculty = Faculty::query()->find((int) $facultyId);
-        $pair = $schedule !== null && $faculty !== null ? $this->loadPairForSchedule($schedule) : null;
+        abort_if($faculty === null, 422, 'Select an instructor who is available for staffing.');
+        $pair = $this->loadPairForSchedule($schedule);
 
         if ($pair === null) {
             return null;
@@ -304,7 +329,7 @@ class ScheduleConflictController extends Controller
 
         return $this->unitCeilingRefusal([
             $this->withAssignmentLabel(
-                $this->facultyLoad->projectLoad($faculty, $this->activeSemesterId(), [$pair]),
+                $this->facultyLoad->projectLoad($faculty, $activeSemesterId, [$pair]),
                 $this->assignmentLabelForSchedule($schedule),
             ),
         ]);
