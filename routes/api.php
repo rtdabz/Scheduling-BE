@@ -140,6 +140,7 @@ Route::middleware(['auth:sanctum', 'active'])->group(function () {
         Route::get('/reports/departments/{department}', [ReportsController::class, 'show'])
             ->whereNumber('department');
         Route::post('/reports/log-download', [ReportsController::class, 'logDownload']);
+        Route::post('/reports/log-activity', [ReportsController::class, 'logActivity']);
     });
 
     Route::middleware('capability:schedule.view')->group(function () {
@@ -254,6 +255,7 @@ Route::middleware(['auth:sanctum', 'active'])->group(function () {
 
     Route::middleware('capability:room.request,room.review_requests')->group(function () {
         Route::get('room-requests', [RoomRequestController::class, 'index']);
+        Route::get('room-requests/periods', [RoomRequestController::class, 'periods']);
     });
     Route::get('room-requests/rooms/{room}/occupancy', [RoomRequestController::class, 'occupancy'])
         ->middleware('capability:room.request,room.review_requests,schedule.create')

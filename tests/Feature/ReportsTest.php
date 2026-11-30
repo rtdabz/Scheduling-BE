@@ -26,6 +26,58 @@ class ReportsTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_program_head_room_report_matches_requester_scope_even_when_the_lender_has_a_home_program(): void
+    {
+        $f = $this->fixture();
+        $departmentId = $f['department']->id;
+        $sibling = Program::create(['department_id' => $departmentId, 'code' => 'BSCS', 'name' => 'Computer Science']);
+        $lender = Departments::create(['department_name' => 'Business', 'department_code' => 'CBA']);
+        $lenderProgram = Program::create(['department_id' => $lender->id, 'code' => 'BSBA', 'name' => 'Business']);
+        $borrowedRoom = Rooms::create([
+            'room_code' => 'CBA101', 'room_type' => 'lecture', 'status' => 'available',
+            'department_id' => $lender->id,
+        ]);
+        $borrowedRoom->forceFill(['home_program_id' => $lenderProgram->id])->save();
+        $head = User::factory()->create(['role' => 'program_head', 'department_id' => $departmentId, 'program_id' => $f['program']->id]);
+        $request = fn (array $overrides): RoomRequest => RoomRequest::create(array_replace([
+            'room_id' => $borrowedRoom->id, 'semester_id' => $f['semester']->id,
+            'requesting_department_id' => $departmentId, 'owner_department_id' => $lender->id,
+            'requesting_program_id' => $f['program']->id, 'requested_by' => $head->id, 'status' => 'rejected',
+        ], $overrides));
+        $ownRequest = $request([]);
+        $siblingRequest = $request(['room_id' => $f['room']->id, 'requesting_program_id' => $sibling->id]);
+        $legacyRequest = $request(['room_id' => $f['room']->id, 'requesting_program_id' => null]);
+        $received = $request([
+            'room_id' => $f['room']->id, 'requesting_department_id' => $lender->id,
+            'owner_department_id' => $departmentId, 'requesting_program_id' => $lenderProgram->id,
+        ]);
+
+        $headRequests = $this->actingAs($head)->getJson("/api/reports/departments/{$departmentId}")
+            ->assertOk()->assertJsonCount(2, 'room_summary.requests')->json('room_summary.requests');
+        $this->assertEqualsCanonicalizing([$ownRequest->id, $received->id], array_column($headRequests, 'id'));
+        $officeRequests = $this->actingAs($f['secretary'])->getJson("/api/reports/departments/{$departmentId}")
+            ->assertOk()->json('room_summary.requests');
+        $this->assertEqualsCanonicalizing(
+            [$ownRequest->id, $siblingRequest->id, $legacyRequest->id, $received->id],
+            array_column($officeRequests, 'id'),
+        );
+
+        $nextTerm = Semester::create(['academic_year' => '2026-2027', 'semester' => '2nd', 'is_active' => false]);
+        $nextRequest = $request(['semester_id' => $nextTerm->id]);
+        $this->actingAs($head)->getJson("/api/reports/departments/{$departmentId}?semester_id={$nextTerm->id}")
+            ->assertOk()
+            ->assertJsonCount(1, 'room_summary.requests')
+            ->assertJsonPath('room_summary.requests.0.id', $nextRequest->id)
+            ->assertJsonPath('room_summary.requests.0.term.id', $nextTerm->id);
+        $this->getJson("/api/reports/departments/{$departmentId}?semester_id={$f['semester']->id}")
+            ->assertOk()->assertJsonCount(2, 'room_summary.requests')
+            ->assertJsonMissing(['id' => $nextRequest->id, 'semester_id' => $nextTerm->id]);
+        $this->getJson("/api/reports/departments/{$departmentId}")
+            ->assertOk()->assertJsonCount(3, 'room_summary.requests')
+            ->assertJsonFragment(['id' => $nextRequest->id, 'semester_id' => $nextTerm->id])
+            ->assertJsonFragment(['id' => $ownRequest->id, 'semester_id' => $f['semester']->id]);
+    }
+
     public function test_only_fully_approved_sections_are_reported(): void
     {
         $f = $this->fixture();
@@ -243,6 +295,35 @@ class ReportsTest extends TestCase
         $this->assertDatabaseHas('scheduling_audit_logs', ['action' => 'report_downloaded', 'department_id' => $f['department']->id]);
     }
 
+    public function test_report_activity_records_explicit_milestones_in_the_same_scope_as_the_report(): void
+    {
+        $f = $this->fixture();
+        $departmentId = $f['department']->id;
+        $otherDept = Departments::create(['department_name' => 'Education', 'department_code' => 'CED']);
+        $otherProgram = Program::create(['department_id' => $otherDept->id, 'code' => 'BSED', 'name' => 'Education']);
+        $sibling = Program::create(['department_id' => $departmentId, 'code' => 'BSCS', 'name' => 'Computer Science']);
+        $head = User::factory()->create(['role' => 'program_head', 'department_id' => $departmentId, 'program_id' => $f['program']->id]);
+        $base = ['department_id' => $departmentId, 'report_type' => 'load'];
+
+        $this->actingAs($head)->getJson("/api/reports/departments/{$departmentId}")->assertOk();
+        $this->assertDatabaseMissing('scheduling_audit_logs', ['action' => 'schedule_report_generated']);
+        $this->assertDatabaseMissing('scheduling_audit_logs', ['action' => 'report_viewed']);
+
+        $this->postJson('/api/reports/log-activity', [...$base, 'milestone' => 'viewed', 'semester_id' => null])->assertOk();
+        $this->postJson('/api/reports/log-activity', [...$base, 'milestone' => 'generated', 'semester_id' => $f['semester']->id])->assertOk();
+        $this->postJson('/api/reports/log-activity', [...$base, 'milestone' => 'viewed', 'program_id' => $sibling->id])->assertForbidden();
+        $this->postJson('/api/reports/log-download', [...$base, 'department_id' => $otherDept->id])->assertForbidden();
+        $this->actingAs($f['secretary'])->postJson('/api/reports/log-download', [...$base, 'program_id' => $otherProgram->id])->assertNotFound();
+
+        $logs = DB::table('scheduling_audit_logs')->where('action', 'like', 'report_%')->orderBy('id')->get();
+        $this->assertSame(['report_viewed', 'report_generated'], $logs->pluck('action')->all());
+        $this->assertNull($logs[0]->semester_id);
+        $this->assertSame($f['semester']->id, (int) $logs[1]->semester_id);
+        $this->assertSame('all_terms', json_decode($logs[0]->metadata, true)['term_scope']);
+        $this->assertSame($f['program']->id, json_decode($logs[0]->metadata, true)['program_id']);
+        $this->assertSame('single_term', json_decode($logs[1]->metadata, true)['term_scope']);
+    }
+
     public function test_room_summary_uses_department_inventory_and_requests_in_both_directions(): void
     {
         $f = $this->fixture();
@@ -354,6 +435,7 @@ class ReportsTest extends TestCase
         RoomRequest::create([
             'room_id' => $externalRoom->id, 'semester_id' => $f['semester']->id,
             'requesting_department_id' => $f['department']->id, 'owner_department_id' => $other->id,
+            'requesting_program_id' => $f['program']->id,
             'requested_by' => $f['secretary']->id, 'status' => 'approved',
         ]);
         $head = $this->grantCapabilities(User::factory()->create([

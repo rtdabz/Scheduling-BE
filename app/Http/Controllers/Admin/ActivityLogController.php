@@ -210,14 +210,15 @@ class ActivityLogController extends Controller
     {
         $metadata = $log->metadata ?? [];
         $isSemesterTransition = in_array($log->action, ['semester_activated', 'semester_ended'], true);
-        if ($log->history_version_id === null && ! $isSemesterTransition) {
+        $category = $this->archiveCategory($log->action, $metadata) ?? $this->schedulingCategory($log->action);
+        if ($log->history_version_id === null && ! $isSemesterTransition && $category !== 'reports') {
             $metadata['legacy_history'] = true;
         }
 
         return [
             'id' => 'scheduling:'.$log->id,
             'source' => 'scheduling',
-            'category' => $this->archiveCategory($log->action, $metadata) ?? $this->schedulingCategory($log->action),
+            'category' => $category,
             'event' => $log->action,
             'status' => $this->status($log->action),
             'occurred_at' => $log->created_at,

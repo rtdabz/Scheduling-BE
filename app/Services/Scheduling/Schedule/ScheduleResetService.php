@@ -7,6 +7,7 @@ namespace App\Services\Scheduling\Schedule;
 use App\Models\Departments;
 use App\Models\Schedule;
 use App\Models\ScheduleSplit;
+use App\Models\ScheduleSubmission;
 use App\Models\SchedulingAuditLog;
 use App\Models\Sections;
 use App\Models\Semester;
@@ -37,9 +38,6 @@ final class ScheduleResetService
     public const ELIGIBLE_STATUSES = Schedule::PLOTTING_EDITABLE_STATUSES;
 
     public const ACTION = 'schedule_reset';
-
-    /** Same "open submission" set the workflow uses to claim sections (DepartmentScheduleController). */
-    private const OPEN_SUBMISSION_STATUSES = ['pending_dean', 'pending_vpaa', 'approved', 'partially_withdrawn'];
 
     public function __construct(
         private readonly ScheduleAuthorizationService $authorization,
@@ -264,7 +262,7 @@ final class ScheduleResetService
         DB::table('schedule_submission_sections')
             ->join('schedule_submissions', 'schedule_submissions.id', '=', 'schedule_submission_sections.schedule_submission_id')
             ->where('schedule_submissions.semester_id', $semesterId)
-            ->whereIn('schedule_submissions.status', self::OPEN_SUBMISSION_STATUSES)
+            ->whereIn('schedule_submissions.status', ScheduleSubmission::CLAIMING_STATUSES)
             ->where('schedule_submission_sections.state', 'included')
             ->whereIn('schedule_submission_sections.section_id', $sections->modelKeys())
             ->orderBy('schedule_submissions.id')

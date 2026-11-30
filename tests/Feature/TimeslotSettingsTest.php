@@ -14,6 +14,25 @@ class TimeslotSettingsTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_timeslot_lookup_and_generation_reject_invalid_durations_and_agree_for_valid_ones(): void
+    {
+        $this->actingAs(User::factory()->create(['role' => 'vpaa']));
+
+        foreach ([0, 721] as $duration) {
+            $this->getJson("/api/timeslots/available/{$duration}")->assertUnprocessable()->assertJsonValidationErrors('duration_minutes');
+            $this->postJson('/api/timeslots/generate', ['duration_minutes' => $duration])
+                ->assertUnprocessable()->assertJsonValidationErrors('duration_minutes');
+        }
+
+        $slots = $this->getJson('/api/timeslots/available/60')->assertOk()->json();
+        $this->assertNotEmpty($slots);
+        $this->postJson('/api/timeslots/generate', ['duration_minutes' => 60])
+            ->assertOk()->assertExactJson(['duration_minutes' => 60, 'slots' => $slots]);
+
+        $this->expectException(\InvalidArgumentException::class);
+        app(\App\Services\TimeslotService::class)->generateStartTimes(0);
+    }
+
     public function test_vpaa_can_extend_the_institutional_closing_time(): void
     {
         $user = User::factory()->create(['role' => 'vpaa']);

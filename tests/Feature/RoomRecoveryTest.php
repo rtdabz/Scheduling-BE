@@ -505,6 +505,35 @@ class RoomRecoveryTest extends TestCase
             ->assertJsonCount(1, 'schedules')->assertJsonPath('schedules.0.id', $row->id);
     }
 
+    public function test_activation_removes_old_incidents_and_transfers_from_live_queues_and_keeps_history(): void
+    {
+        $f = $this->fixture();
+        $this->close($f);
+        $plan = $this->preview($f);
+        $url = '/api/room-recovery/plans/'.$plan['plan_id'];
+        $this->postJson($url.'/submit', ['group_keys' => array_column($plan['groups'], 'key')])->assertOk();
+        $this->actingAs($f['dean'])->postJson($url.'/approve')->assertOk();
+        $old = $f['semester'];
+        $next = Semester::create(['academic_year' => $old->academic_year, 'semester' => '2nd', 'is_enabled' => true]);
+        $this->actingAs($f['admin'])->patchJson("/api/semesters/{$next->id}/activate")->assertOk();
+
+        $this->actingAs($f['user'])->getJson('/api/room-recovery?include_schedules=1')->assertOk()
+            ->assertJsonPath('semester_id', $next->id)->assertJsonPath('pending_count', 0)
+            ->assertJsonPath('cases', [])->assertJsonPath('transfers', [])->assertJsonPath('schedules', []);
+        $this->postJson('/api/room-recovery/preview', ['schedule_ids' => [$f['row']->id]])->assertConflict();
+        $this->actingAs($f['admin'])->getJson('/api/room-recovery/transfers')->assertOk()->assertJsonPath('transfers', []);
+        $this->postJson($url.'/approve')->assertConflict();
+
+        $old->delete();
+        $this->getJson('/api/room-recovery/transfers?plan_id='.$plan['plan_id'])->assertOk()
+            ->assertJsonPath('transfers.0.preview_semester.id', $old->id);
+        $this->actingAs($f['user'])->getJson("/api/room-recovery?semester_id={$old->id}&include_schedules=1")->assertOk()
+            ->assertJsonPath('cases.0.semester_id', $old->id)->assertJsonPath('schedules.0.can_reassign', false)
+            ->assertJsonPath('transfers.0.id', $plan['plan_id'])->assertJsonPath('transfers.0.status', 'pending_vpaa');
+        $next->update(['is_active' => false]);
+        $this->getJson('/api/room-recovery')->assertOk()->assertJsonPath('cases', [])->assertJsonPath('transfers', []);
+    }
+
     public function test_pending_count_is_current_and_does_not_count_duplicate_incidents(): void
     {
         $f = $this->fixture();

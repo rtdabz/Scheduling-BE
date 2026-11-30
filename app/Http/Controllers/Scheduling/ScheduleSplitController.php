@@ -16,6 +16,7 @@ use App\Support\ApiCache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
 use App\Services\Scheduling\Schedule\ScheduleAuthorizationService;
+use App\Services\Scheduling\Schedule\SchedulePlottingSemester;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
@@ -102,15 +103,18 @@ class ScheduleSplitController extends Controller
         try {
             $response = $this->writeLock->execute($semesters, function () use ($request, $split, $data, $delete, $ids) {
                 return DB::transaction(function () use ($request, $split, $data, $delete, $ids) {
+                    $activeSemesterId = SchedulePlottingSemester::lock($request);
                     $before = Schedule::whereIn('id', $ids)->orderBy('id')->lockForUpdate()->get();
                     abort_if($before->count() !== count($ids), 422, 'The parent schedule is unavailable.');
                     abort_unless($this->authorization->scheduleIdsWritable($request, $ids), 403, ScheduleAuthorizationService::PROGRAM_FORBIDDEN_MESSAGE);
                     foreach ($before as $schedule) {
+                        SchedulePlottingSemester::ensureTarget((int) $schedule->semester_id, $activeSemesterId);
                         abort_unless(in_array($schedule->status, Schedule::PLOTTING_EDITABLE_STATUSES, true), 422, 'This schedule is locked at its current approval stage. Recall it or return it to revision before editing the timetable.');
                     }
                     $groups = $before->pluck('split_group_id')->push($data['split_group_id'] ?? null)->filter()->unique()->all();
                     $existingPartners = Schedule::whereHas('split', fn ($query) => $query->whereIn('split_group_id', $groups))->orderBy('id')->lockForUpdate()->get();
                     foreach ($existingPartners as $partner) {
+                        SchedulePlottingSemester::ensureTarget((int) $partner->semester_id, $activeSemesterId);
                         abort_unless(in_array($partner->status, Schedule::PLOTTING_EDITABLE_STATUSES, true), 422, 'A linked meeting is locked at its current approval stage. Recall it before changing the split.');
                     }
                     if ($split !== null) {

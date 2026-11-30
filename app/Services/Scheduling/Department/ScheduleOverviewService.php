@@ -29,10 +29,10 @@ class ScheduleOverviewService
      */
     public function overview(?int $departmentId = null, ?array $visibleStatuses = null): array
     {
-        $semester = Semester::query()->where('is_active', true)->first();
+        $semester = Semester::current();
         $semesterId = $semester?->id;
 
-        $sections = $this->sections($semesterId, $departmentId);
+        $sections = $semesterId === null ? collect() : $this->sections($semesterId, $departmentId);
         $sectionIds = $sections->pluck('id')->all();
 
         $meetingStats = $this->meetingStats($semesterId, $sectionIds, $visibleStatuses);
@@ -76,12 +76,12 @@ class ScheduleOverviewService
     }
 
     /** @return Collection<int, Sections> */
-    private function sections(?int $semesterId, ?int $departmentId): Collection
+    private function sections(int $semesterId, ?int $departmentId): Collection
     {
         return Sections::query()
             ->select('id', 'section_name', 'year_level', 'department_id', 'program_id')
             ->where('status', 'active')
-            ->when($semesterId, fn ($query) => $query->where('semester_id', $semesterId))
+            ->where('semester_id', $semesterId)
             ->when($departmentId, fn ($query) => $query->where('department_id', $departmentId))
             ->orderBy('year_level')
             ->orderBy('section_name')
@@ -111,10 +111,13 @@ class ScheduleOverviewService
         }
 
         return $this->scheduleQuery($semesterId, $sectionIds, $visibleStatuses)
+            ->leftJoin('faculties', fn ($join) => $join
+                ->on('faculties.id', '=', 'schedules.faculty_id')
+                ->whereNull('faculties.deleted_at'))
             ->select('schedules.section_id')
             ->selectRaw('COUNT(*) AS meetings')
             ->selectRaw('COUNT(DISTINCT schedules.course_id) AS classes')
-            ->selectRaw('SUM(CASE WHEN schedules.faculty_id IS NULL THEN 1 ELSE 0 END) AS unassigned_faculty')
+            ->selectRaw('SUM(CASE WHEN faculties.id IS NULL THEN 1 ELSE 0 END) AS unassigned_faculty')
             ->selectRaw(
                 'SUM(CASE WHEN schedules.room_id IS NULL AND schedules.mode NOT IN (?, ?) THEN 1 ELSE 0 END) AS unassigned_rooms',
                 self::ROOMLESS_MODES,

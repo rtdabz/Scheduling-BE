@@ -5,13 +5,14 @@ namespace App\Http\Middleware;
 use App\Exceptions\ScheduleConflictException;
 use App\Models\Semester;
 use App\Services\Scheduling\Lock\SchedulingScopeLock;
+use App\Services\Scheduling\Schedule\SchedulePlottingSemester;
 use Closure;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Http\Exceptions\HttpResponseException;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 
-/** Serializes assignment writes with semester activation. */
+/** Serializes assignment and direct schedule updates with semester activation. */
 class AssignmentSemester
 {
     public const ATTRIBUTE = 'assignment_semester';
@@ -21,7 +22,6 @@ class AssignmentSemester
     public function handle(Request $request, Closure $next, string $scope = 'course')
     {
         if ($request->isMethod('GET') || $request->isMethod('HEAD')
-            || ($scope === 'schedule' && ! $request->has('faculty_id'))
             || ($scope === 'completion' && ! in_array($request->input('status'), ['finalized', 'reassignment'], true))) {
             return $next($request);
         }
@@ -42,10 +42,16 @@ class AssignmentSemester
     private function withinSemester(Request $request, Closure $next, string $scope, ?int $lockedSemesterId = null)
     {
         return DB::transaction(function () use ($request, $next, $scope, $lockedSemesterId) {
-            $semester = self::lock($request, $scope);
-            abort_if($lockedSemesterId !== null && $lockedSemesterId !== (int) $semester->id,
-                409, 'The active semester changed. Refresh Instructor Assignment before saving.');
-            $request->attributes->set(self::ATTRIBUTE, $semester);
+            if ($scope === 'schedule' && ! $request->has('faculty_id')) {
+                $semesterId = SchedulePlottingSemester::lock($request);
+                SchedulePlottingSemester::ensureTarget((int) $lockedSemesterId, $semesterId);
+                $request->attributes->set(SchedulePlottingSemester::class, $semesterId);
+            } else {
+                $semester = self::lock($request, $scope);
+                abort_if($lockedSemesterId !== null && $lockedSemesterId !== (int) $semester->id,
+                    409, 'The active semester changed. Refresh Instructor Assignment before saving.');
+                $request->attributes->set(self::ATTRIBUTE, $semester);
+            }
 
             // Route binding can run before another writer commits.
             foreach (['course', 'schedule', 'section'] as $parameter) {

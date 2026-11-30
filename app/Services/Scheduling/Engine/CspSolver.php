@@ -2294,6 +2294,9 @@ class CspSolver
         );
 
         $domain = [];
+        // Room and time combinations often share a meeting. Reuse those block
+        // arrays across candidate pairs.
+        $blocks = [];
         $componentOrders = [
             [
                 ['type' => 'lecture', 'slots' => $lectureSlots],
@@ -2306,6 +2309,9 @@ class CspSolver
         ];
 
         foreach ($dayPairs as $dayPairIndex => [$day1, $day2]) {
+            if ($isHybrid && $day1 === $day2) {
+                continue;
+            }
             foreach ($componentOrders as [$firstComponent, $secondComponent]) {
                 // Pins are matched by component type, so either chronological
                 // order can satisfy them; prune before enumerating rooms.
@@ -2326,6 +2332,7 @@ class CspSolver
                 $secondOptions = $secondComponent['type'] === 'laboratory' ? $labOptions : $lectureOptions;
 
                 $isSaturdayPair = $day1 === 'Saturday' || $day2 === 'Saturday';
+                $bothSaturday = $day1 === 'Saturday' && $day2 === 'Saturday';
                 if ($isSaturdayPair) {
                     $startPairs = [];
                     foreach ($day1StartSlots as $d1) {
@@ -2345,10 +2352,6 @@ class CspSolver
                     $day1End = $day1Start + $firstComponent['slots'];
                     $day2End = $day2Start + $secondComponent['slots'];
 
-                    if ($isHybrid && $day1 === $day2) {
-                        continue;
-                    }
-
                     if ($day1 === $day2 && $day1Start < $day2End && $day2Start < $day1End) {
                         continue;
                     }
@@ -2359,7 +2362,11 @@ class CspSolver
                     $windowedSecond = $this->boundedRoomOptions($secondOptions, $rotation, $preferredRoomId);
 
                     foreach ($windowedFirst as $option1) {
+                        $firstBlock = $blocks[$firstComponent['type']][$day1][$day1Start][$option1['room_id'] ?? 0][$option1['mode']]
+                            ??= $this->lectureLabBlock($day1, $day1Start, $day1End, $firstComponent['type'], $option1);
                         foreach ($windowedSecond as $option2) {
+                            $secondBlock = $blocks[$secondComponent['type']][$day2][$day2Start][$option2['room_id'] ?? 0][$option2['mode']]
+                                ??= $this->lectureLabBlock($day2, $day2Start, $day2End, $secondComponent['type'], $option2);
                             $domain[] = [
                                 'course_id' => (int) $course->id,
                                 'room_id' => $option1['room_id'],
@@ -2368,32 +2375,11 @@ class CspSolver
                                 'mode' => $option1['mode'],
                                 'is_hybrid' => $isHybrid,
                                 '_split_lecture_online_default' => true,
-                                '_all_saturday_split' => $day1 === 'Saturday' && $day2 === 'Saturday',
-                                '_room_tba' => (bool) (($option1['_room_tba'] ?? false) || ($option2['_room_tba'] ?? false)),
-                                '_lecture_online_fallback' => (bool) (($option1['_lecture_online_fallback'] ?? false) || ($option2['_lecture_online_fallback'] ?? false)),
-                                '_lab_fallback' => false,
-                                'blocks' => [
-                                    array_merge($this->makeBlock(
-                                        day: $day1,
-                                        startSlot: $day1Start,
-                                        endSlot: $day1End,
-                                    ), [
-                                        'room_id' => $option1['room_id'],
-                                        'room_type' => $option1['room_type'],
-                                        'mode' => $option1['mode'],
-                                        'meeting_type' => $firstComponent['type'],
-                                    ]),
-                                    array_merge($this->makeBlock(
-                                        day: $day2,
-                                        startSlot: $day2Start,
-                                        endSlot: $day2End,
-                                    ), [
-                                        'room_id' => $option2['room_id'],
-                                        'room_type' => $option2['room_type'],
-                                        'mode' => $option2['mode'],
-                                        'meeting_type' => $secondComponent['type'],
-                                    ]),
-                                ],
+                                'blocks' => [$firstBlock, $secondBlock],
+                                ...($bothSaturday ? ['_all_saturday_split' => true] : []),
+                                ...((($option1['_room_tba'] ?? false) || ($option2['_room_tba'] ?? false)) ? ['_room_tba' => true] : []),
+                                ...((($option1['_lecture_online_fallback'] ?? false) || ($option2['_lecture_online_fallback'] ?? false))
+                                    ? ['_lecture_online_fallback' => true] : []),
                             ];
                         }
                     }
@@ -2409,6 +2395,16 @@ class CspSolver
         }
 
         return $domain;
+    }
+
+    private function lectureLabBlock(string $day, int $start, int $end, string $type, array $option): array
+    {
+        return $this->makeBlock($day, $start, $end) + [
+            'room_id' => $option['room_id'],
+            'room_type' => $option['room_type'],
+            'mode' => $option['mode'],
+            'meeting_type' => $type,
+        ];
     }
 
     private function splitLectureLabDayPairs(

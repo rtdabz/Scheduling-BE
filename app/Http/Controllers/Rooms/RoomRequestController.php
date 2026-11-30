@@ -12,6 +12,7 @@ use App\Models\SchedulingAuditLog;
 use App\Models\Semester;
 use App\Models\User;
 use App\Services\RoomRecoveryService;
+use App\Services\RoomWorkflowSemester;
 use App\Services\ScheduleHistoryRecorder;
 use App\Services\ScheduleSemesterArchiver;
 use App\Services\Scheduling\Department\CrossDepartmentApprovalGate;
@@ -23,6 +24,7 @@ use App\Services\Scheduling\Support\SchedulingPolicy;
 use App\Support\ActorIdentity;
 use App\Support\ApiCache;
 use Illuminate\Contracts\Bus\Dispatcher;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Collection;
@@ -48,24 +50,23 @@ class RoomRequestController extends Controller
 
     public function index(Request $request): JsonResponse
     {
-        $user = $request->user();
         $validated = $request->validate([
             'semester_id' => 'nullable|integer|exists:semesters,id',
+            'expected_active_semester_id' => 'sometimes|required|integer|min:1|prohibits:semester_id',
             'status' => ['nullable', Rule::in($this->statuses())],
         ]);
 
-        $departmentId = (int) $user->department_id;
+        $activeId = (int) Semester::current()?->id;
+        $semesterId = (int) ($validated['semester_id'] ?? $activeId);
+        abort_if(isset($validated['expected_active_semester_id']) && (int) $validated['expected_active_semester_id'] !== $activeId,
+            409, 'The active semester changed. Refresh Room Requests and try again.');
+        if ($semesterId === 0) {
+            return response()->json([]);
+        }
 
-        $requests = RoomRequest::query()
+        $requests = $this->visibleRequests($request)
             ->with($this->relations())
-            ->when($user->role === 'program_head', fn ($query) => $query
-                // A Program Head sends requests for their own program and decides none.
-                ->where('requesting_department_id', $departmentId)
-                ->where('requesting_program_id', (int) ($user->program_id ?? 0)), fn ($query) => $query
-                ->where(fn ($scope) => $scope
-                    ->where('requesting_department_id', $departmentId)
-                    ->orWhere('owner_department_id', $departmentId)))
-            ->when(isset($validated['semester_id']), fn ($query) => $query->where('semester_id', (int) $validated['semester_id']))
+            ->where('semester_id', $semesterId)
             ->when(isset($validated['status']), fn ($query) => $query->where('status', $validated['status']))
             ->orderByRaw("CASE WHEN status = 'pending' THEN 0 ELSE 1 END")
             ->orderByDesc('created_at')
@@ -73,7 +74,29 @@ class RoomRequestController extends Controller
             ->get();
 
         return response()->json($requests->map(fn (RoomRequest $roomRequest): array => $this->present($roomRequest)
-            + ['can_cancel' => $this->mayActForRequestingProgram($request, $roomRequest)])->values());
+            + ['can_cancel' => $semesterId === $activeId && $this->mayActForRequestingProgram($request, $roomRequest)])->values());
+    }
+
+    public function periods(Request $request): JsonResponse
+    {
+        return response()->json(Semester::withTrashed()
+            ->whereIn('id', $this->visibleRequests($request)->select('semester_id'))
+            ->orderByDesc('academic_year')->orderByDesc('id')
+            ->get(['id', 'academic_year', 'semester', 'is_active', 'deleted_at']));
+    }
+
+    private function visibleRequests(Request $request): Builder
+    {
+        $user = $request->user();
+        $departmentId = (int) $user->department_id;
+
+        return RoomRequest::query()
+            ->when($user->role === 'program_head', fn ($query) => $query
+                // A Program Head sends requests for their own program and decides none.
+                ->requestedByProgram($departmentId, (int) ($user->program_id ?? 0)), fn ($query) => $query
+                ->where(fn ($scope) => $scope
+                    ->where('requesting_department_id', $departmentId)
+                    ->orWhere('owner_department_id', $departmentId)));
     }
 
     public function occupancy(Request $request, int $room): JsonResponse
@@ -221,6 +244,7 @@ class RoomRequestController extends Controller
         $validated = $request->validate([
             'room_id' => 'required|integer|exists:rooms,id,deleted_at,NULL',
             'semester_id' => 'nullable|integer|exists:semesters,id,deleted_at,NULL',
+            'expected_active_semester_id' => 'sometimes|required|integer|min:1',
             'purpose' => 'required|string|max:1000',
             'program_id' => ['nullable', 'integer', Rule::exists('programs', 'id')->whereNull('deleted_at')->where('department_id', $user->department_id)],
             'windows' => 'required|array|min:1|max:21',
@@ -235,6 +259,12 @@ class RoomRequestController extends Controller
         $departmentId = (int) $user->department_id;
 
         $roomRequest = $this->schedulingTransaction(function () use ($validated, $semester, $windows, $departmentId, $programId, $user): RoomRequest {
+            if (isset($validated['expected_active_semester_id']) || ! isset($validated['semester_id'])) {
+                abort_if(isset($validated['expected_active_semester_id']) && (int) $validated['expected_active_semester_id'] !== (int) $semester->id,
+                    409, 'The active semester changed. Refresh Room Requests and try again.');
+                RoomWorkflowSemester::assertActive((int) $semester->id);
+            }
+
             /** @var Rooms $room */
             $room = Rooms::query()->lockForUpdate()->find((int) $validated['room_id']);
             if ($room === null) {
@@ -307,8 +337,11 @@ class RoomRequestController extends Controller
     {
         $user = $request->user();
         $validated = $request->validate(['remarks' => 'nullable|string|max:1000']);
+        $existing = RoomRequest::query()->findOrFail($roomRequest);
+        $this->assertOwnerReviewer($existing, $user);
 
-        $model = $this->schedulingTransaction(function () use ($roomRequest, $validated, $user): RoomRequest {
+        $model = $this->schedulingTransaction(function () use ($roomRequest, $existing, $validated, $user): RoomRequest {
+            RoomWorkflowSemester::assertActive((int) $existing->semester_id);
             /** @var RoomRequest $model */
             $model = RoomRequest::query()->with('windows')->lockForUpdate()->findOrFail($roomRequest);
             $this->assertOwnerReviewer($model, $user);
@@ -407,6 +440,7 @@ class RoomRequestController extends Controller
         $released = collect();
 
         $this->schedulingTransaction(function () use (&$model, $user, $status, $remarks, $allowedFrom, &$wasApproved, &$released): void {
+            RoomWorkflowSemester::assertActive((int) $model->semester_id);
             $model = RoomRequest::query()->lockForUpdate()->findOrFail($model->id);
             $this->assertStatus($model, $allowedFrom);
             $wasApproved = $model->status === RoomRequest::STATUS_APPROVED;
@@ -872,7 +906,7 @@ class RoomRequestController extends Controller
             return Semester::query()->findOrFail((int) $semesterId);
         }
 
-        $semester = Semester::query()->where('is_active', true)->first();
+        $semester = Semester::current();
         if (! $semester) {
             abort(422, 'There is no active semester to request a room for.');
         }
@@ -1071,10 +1105,13 @@ class RoomRequestController extends Controller
         ];
     }
 
-    /** @return list<string> */
+    /** @return array<int|string, string|\Closure> */
     private function relations(): array
     {
-        return ['room', 'academicSemester', 'requestingDepartment', 'requestingProgram', 'ownerDepartment', 'requester', 'reviewer', 'windows'];
+        return [
+            'room', 'academicSemester' => fn ($semester) => $semester->withTrashed(),
+            'requestingDepartment', 'requestingProgram', 'ownerDepartment', 'requester', 'reviewer', 'windows',
+        ];
     }
 
     /** @return array<string, mixed> */

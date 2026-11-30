@@ -20,6 +20,7 @@ use App\Services\Scheduling\Department\DepartmentScheduleStatusDeriver;
 use App\Services\Scheduling\Department\ScheduleOverviewService;
 use App\Services\Scheduling\Schedule\InstructorAssignmentWorkspace;
 use App\Services\Scheduling\Schedule\ScheduleAuthorizationService;
+use App\Services\Scheduling\Schedule\SchedulePlottingSemester;
 use App\Services\Scheduling\Schedule\ScheduleConflictCase;
 use App\Services\Scheduling\Schedule\ScheduleConflictScanner;
 use App\Services\Scheduling\ScheduleSignatories;
@@ -616,15 +617,15 @@ class DepartmentScheduleController extends Controller
     public function scheduleStatus(int $id, Request $request): JsonResponse
     {
         $department = Departments::findOrFail($id);
-        $activeSemesterId = $this->activeSemesterId();
+        $activeSemesterId = Semester::current()?->id;
 
-        $sections = Sections::with(['schedules' => function ($query) use ($activeSemesterId) {
+        $sections = $activeSemesterId === null ? collect() : Sections::with(['schedules' => function ($query) use ($activeSemesterId) {
             $query->select('id', 'section_id', 'status')
-                ->when($activeSemesterId, fn ($q) => $q->where('semester_id', $activeSemesterId));
+                ->where('semester_id', $activeSemesterId);
         }])
             ->where('department_id', $id)
             ->where('status', 'active')
-            ->when($activeSemesterId, fn ($q) => $q->where('semester_id', $activeSemesterId))
+            ->where('semester_id', $activeSemesterId)
             ->orderBy('year_level')
             ->orderBy('section_name')
             ->get();
@@ -644,6 +645,7 @@ class DepartmentScheduleController extends Controller
         return response()->json([
             'department_id' => $department->id,
             'department_name' => $department->department_name,
+            'semester_id' => $activeSemesterId,
             'sections' => $result->values(),
             'department_status' => $this->deriveStatus($result->pluck('status')->toArray()),
             'has_dean' => $this->departmentHasDean((int) $department->id),
@@ -731,7 +733,6 @@ class DepartmentScheduleController extends Controller
         }
 
         $department = Departments::findOrFail($id);
-        $activeSemesterId = $this->activeSemesterId();
         $validated = $request->validate([
             'section_ids' => ['nullable', 'array', 'min:1'],
             'section_ids.*' => ['integer', 'distinct'],
@@ -740,7 +741,8 @@ class DepartmentScheduleController extends Controller
 
         // Readiness is decided under the workflow lock: a submission or recall that commits first changes
         // which sections are ready, and a duplicate request then finds nothing left to submit.
-        $result = DB::transaction(function () use ($id, $validated, $writableProgramIds, $request, $department, $activeSemesterId, $user): array|JsonResponse {
+        $result = DB::transaction(function () use ($id, $validated, $writableProgramIds, $request, $department, $user): array|JsonResponse {
+            $activeSemesterId = SchedulePlottingSemester::lock($request);
             $this->lockDepartmentWorkflow($id);
 
             $sections = Sections::with([
@@ -898,12 +900,12 @@ class DepartmentScheduleController extends Controller
                 $submission->update(['snapshot_version_id' => $snapshotVersionId]);
             }
 
-            return compact('updated', 'submission', 'sectionIds');
+            return compact('updated', 'submission', 'sectionIds', 'activeSemesterId');
         });
         if ($result instanceof JsonResponse) {
             return $result;
         }
-        ['updated' => $updated, 'submission' => $submission, 'sectionIds' => $sectionIds] = $result;
+        ['updated' => $updated, 'submission' => $submission, 'sectionIds' => $sectionIds, 'activeSemesterId' => $activeSemesterId] = $result;
         $this->forgetWorkflowCaches();
 
         if ($updated > 0) {
@@ -1171,7 +1173,7 @@ class DepartmentScheduleController extends Controller
         ) ? 'vpaa_review' : 'dean_review';
         $legacyStatus = $stage === 'vpaa_review' ? 'pending_vpaa' : 'pending_dean';
 
-        $openStatuses = ['pending_dean', 'pending_vpaa', 'approved', 'partially_withdrawn'];
+        $openStatuses = ScheduleSubmission::CLAIMING_STATUSES;
         $owners = [];
         DB::table('schedule_submission_sections')
             ->join('schedule_submissions', 'schedule_submissions.id', '=', 'schedule_submission_sections.schedule_submission_id')

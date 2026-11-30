@@ -20,7 +20,9 @@ class RoomRecoveryController extends Controller
     public function index(Request $request)
     {
         $input = $request->validate(['semester_id' => 'nullable|integer|exists:semesters,id', 'include_schedules' => 'sometimes|boolean']);
-        $semesterId = (int) ($input['semester_id'] ?? Semester::where('is_active', true)->value('id'));
+        $activeId = (int) Semester::current()?->id;
+        $semesterId = (int) ($input['semester_id'] ?? $activeId);
+        $historical = $semesterId > 0 && $semesterId !== $activeId;
         $auth = app(ScheduleAuthorizationService::class);
         $rooms = $auth->scopeRoomsToProgram(Rooms::query()->whereNotIn('room_type', Rooms::SHARED_ROOM_TYPES), $request);
         $departmentId = $auth->departmentScope($request);
@@ -50,7 +52,7 @@ class RoomRecoveryController extends Controller
         // the office the programs without one); other rows are listed read-only.
         $writable = collect($auth->writableScheduleIdsAmong($request, $models))->flip();
         $rows = $request->boolean('include_schedules')
-            ? $models->map(function ($row) use ($problems, $pending, $writable) {
+            ? $models->map(function ($row) use ($problems, $pending, $writable, $historical) {
                 $needsAttention = $problems[$row->id];
                 $reason = ! $needsAttention ? null : match (true) {
                     $row->isTemporarilyOnline() => 'Temporarily online: room unavailable',
@@ -69,7 +71,7 @@ class RoomRecoveryController extends Controller
                     'end_time' => $row->end_time, 'meeting_type' => $row->meeting_type, 'status' => $row->status,
                     'department_id' => $row->department_id, 'needs_attention' => $needsAttention,
                     'revision_required' => $this->recovery->requiresRevision($row),
-                    'can_reassign' => $writable->has((int) $row->id),
+                    'can_reassign' => ! $historical && $writable->has((int) $row->id),
                     'pending_transfer_id' => $pending[$row->id]['id'] ?? null,
                     'pending_transfer_status' => $pending[$row->id]['status'] ?? null,
                     'room_status' => $row->isTemporarilyOnline() ? $row->displacedRoom?->status : $row->room?->status, 'attention_reason' => $reason,
@@ -79,9 +81,11 @@ class RoomRecoveryController extends Controller
                 ];
             })->all() : [];
 
-        return response()->json(['cases' => $this->recovery->cases($request), 'semester_id' => $semesterId, 'transfers' => $transfers,
+        return response()->json(['cases' => $this->recovery->cases($request, $semesterId, $historical),
+            'semester_id' => $semesterId, 'active_semester_id' => $activeId, 'transfers' => $transfers,
             'pending_count' => count(array_filter($problems)), 'room_tba_count' => $roomTbaCount,
-            'semesters' => Semester::orderByDesc('id')->get(['id', 'academic_year', 'semester', 'is_active']),
+            'semesters' => Semester::withTrashed()->orderByDesc('academic_year')->orderByDesc('id')
+                ->get(['id', 'academic_year', 'semester', 'is_active', 'deleted_at']),
             'rooms' => $roomData, 'new_rooms' => $roomData->filter(fn ($room) => $room->status === 'available' && $room->created_at?->gte(now()->subDays(14)))->values(),
             'schedules' => $rows]);
     }
@@ -115,7 +119,13 @@ class RoomRecoveryController extends Controller
 
     public function transfers(Request $request)
     {
-        return response()->json(['transfers' => $this->recovery->transfers($request)]);
+        $input = $request->validate(['semester_id' => 'nullable|integer|exists:semesters,id', 'plan_id' => 'sometimes|uuid']);
+        $activeId = (int) Semester::current()?->id;
+        $planId = $input['plan_id'] ?? null;
+        $semesterId = isset($input['semester_id']) ? (int) $input['semester_id'] : ($planId === null ? $activeId : null);
+
+        return response()->json(['transfers' => $this->recovery->transfers($request, $semesterId, $planId),
+            'active_semester_id' => $activeId]);
     }
 
     public function approve(Request $request, RoomRecoveryPlan $plan)

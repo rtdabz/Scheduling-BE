@@ -199,34 +199,42 @@ final class RoomRecoveryService
         })->all();
     }
 
-    public function cases(Request $request): array
+    public function cases(Request $request, int $semesterId, bool $historical): array
     {
+        if ($semesterId === 0) {
+            return [];
+        }
+
         $departmentId = $this->authorization->departmentScope($request);
         $cases = RoomRecoveryCase::with(['room', 'semester'])
+            ->where('semester_id', $semesterId)
             ->when($departmentId !== null, fn ($query) => $query->where('department_id', $departmentId))
             ->orderByDesc('id')->get();
         $ids = $cases->flatMap(fn ($case) => array_column($case->original_rows, 'id'))->unique()->all();
-        $visible = $this->readable($request)->whereIn('schedules.id', $ids)->with(['room', 'course', 'section'])->get()->keyBy('id');
-        $problems = $this->roomProblems($visible);
+        if ($ids === []) {
+            return [];
+        }
+
+        $visible = $this->readable($request)->where('schedules.semester_id', $semesterId)
+            ->when($historical, fn ($query) => $query->withTrashed())
+            ->whereIn('schedules.id', $ids)->with(['room', 'course', 'section'])->get()->keyBy('id');
+        $problems = $historical ? [] : $this->roomProblems($visible);
         $seen = [];
 
-        return $cases->map(function ($case) use ($visible, $problems, &$seen) {
+        return $cases->map(function ($case) use ($visible, $problems, $historical, &$seen) {
             $rows = collect($case->original_rows)->map(fn ($row) => $visible->get($row['id']))->filter();
-            if ($rows->isEmpty()) {
-                return null;
-            }
-            $unresolved = $rows->filter(fn ($row) => ! isset($seen[$row->id]) && ($problems[$row->id] ?? false));
-            foreach ($unresolved as $row) {
+            $meetings = $historical ? $rows : $rows->filter(fn ($row) => ! isset($seen[$row->id]) && ($problems[$row->id] ?? false));
+            foreach ($meetings as $row) {
                 $seen[$row->id] = true;
             }
-            if ($unresolved->isEmpty()) {
+            if ($meetings->isEmpty()) {
                 return null;
             }
 
             return ['id' => $case->id, 'room_code' => $case->room?->room_code ?? 'Archived room',
                 'reason' => $case->reason, 'trigger' => $case->trigger, 'semester_id' => $case->semester_id,
                 'semester_label' => $case->semester?->academic_year.' '.$case->semester?->semester,
-                'meeting_count' => $unresolved->count(), 'schedule_ids' => $unresolved->pluck('id')->all()];
+                'meeting_count' => $meetings->count(), 'schedule_ids' => $meetings->pluck('id')->all()];
         })->filter()->values()->all();
     }
 
@@ -315,6 +323,8 @@ final class RoomRecoveryService
                 ? ScheduleAuthorizationService::PROGRAM_HEAD_MANAGED_MESSAGE
                 : 'You cannot change these schedules.');
         }
+        abort_unless((int) Semester::current()?->id === (int) $targets->first()->semester_id, 409,
+            'The active semester changed. Refresh the room workspace and try again.');
         // Include complete linked meetings even when only one of them lost its room.
         $groups = [];
         foreach ($targets as $target) {
@@ -665,6 +675,7 @@ final class RoomRecoveryService
         if ($stage === 'dean') {
             return $this->lock->execute([(int) $plan->semester_id], function () use ($request, $plan) {
                 return DB::transaction(function () use ($request, $plan) {
+                    RoomWorkflowSemester::assertActive((int) $plan->semester_id);
                     $plan = RoomRecoveryPlan::whereKey($plan->id)->lockForUpdate()->firstOrFail();
                     if ($plan->dean_reviewed_at && in_array($plan->status, ['pending_vpaa', 'approved', 'rejected_by_vpaa'], true)) {
                         return ['message' => 'Dean approval was already recorded.', 'status' => $plan->status, 'applied' => $plan->applied_at !== null];
@@ -704,6 +715,7 @@ final class RoomRecoveryService
     {
         $result = $this->lock->execute([(int) $plan->semester_id], function () use ($request, $plan, $selected, $approving) {
             return DB::transaction(function () use ($request, $plan, $selected, $approving) {
+                RoomWorkflowSemester::assertActive((int) $plan->semester_id);
                 $plan = RoomRecoveryPlan::whereKey($plan->id)->lockForUpdate()->firstOrFail();
                 if ($approving) {
                     if ($plan->status === 'approved') {
@@ -863,6 +875,7 @@ final class RoomRecoveryService
 
         return $this->lock->execute([(int) $plan->semester_id], function () use ($request, $plan, $reason, $stage) {
             return DB::transaction(function () use ($request, $plan, $reason, $stage) {
+                RoomWorkflowSemester::assertActive((int) $plan->semester_id);
                 $plan = RoomRecoveryPlan::whereKey($plan->id)->lockForUpdate()->firstOrFail();
                 $rejected = 'rejected_by_'.$stage;
                 if ($plan->status === $rejected) {
@@ -947,10 +960,10 @@ final class RoomRecoveryService
         $plan->forceFill(['actor_snapshots' => $snapshots])->save();
     }
 
-    public function transfers(Request $request, ?int $semesterId = null): array
+    public function transfers(Request $request, ?int $semesterId, ?string $planId = null): array
     {
         $user = $request->user();
-        if (! $user->isVpaa() && $user->department_id === null) {
+        if ($semesterId === 0 || (! $user->isVpaa() && $user->department_id === null)) {
             return [];
         }
         $plans = RoomRecoveryPlan::with(['creator', 'department', 'semester'])
@@ -959,6 +972,7 @@ final class RoomRecoveryService
             ->when(! $user->isVpaa(), fn ($query) => $query->where('department_id', $user->department_id))
             ->when($user->role === 'program_head', fn ($query) => $query->where('created_by', $user->id))
             ->when($semesterId !== null, fn ($query) => $query->where('semester_id', $semesterId))
+            ->when($planId !== null, fn ($query) => $query->whereKey($planId))
             ->orderByDesc('submitted_at')->get();
         $proposed = $plans->flatMap(fn ($plan) => collect($plan->payload['groups'])->flatMap(fn ($group) => $group['after']));
         $rooms = Rooms::whereIn('id', $proposed->pluck('room_id')->filter()->unique())->pluck('room_code', 'id');

@@ -13,6 +13,8 @@ class ScheduleSubmission extends Model
 
     public const REPEATABLE_ACTORS = ['withdrawn_by'];
 
+    public const CLAIMING_STATUSES = ['pending_dean', 'pending_vpaa', 'approved', 'partially_withdrawn'];
+
     protected $fillable = [
         'department_id',
         'semester_id',

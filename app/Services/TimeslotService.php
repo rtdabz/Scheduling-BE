@@ -4,6 +4,7 @@ namespace App\Services;
 
 use App\Models\InstitutionSetting;
 use Carbon\Carbon;
+use InvalidArgumentException;
 
 class TimeslotService
 {
@@ -12,6 +13,10 @@ class TimeslotService
      */
     public function generateStartTimes(int $durationMinutes): array
     {
+        if ($durationMinutes <= 0) {
+            throw new InvalidArgumentException('A timeslot duration must be positive.');
+        }
+
         $settings = $this->settings();
         $start = Carbon::parse($settings->opening_time);
         $end = Carbon::parse($settings->closing_time);

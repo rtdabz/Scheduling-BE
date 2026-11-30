@@ -11,6 +11,7 @@ use App\Models\Faculty;
 use App\Models\Rooms;
 use App\Models\Schedule;
 use App\Models\ScheduleSplit;
+use App\Models\ScheduleSubmission;
 use App\Models\SchedulingAuditLog;
 use App\Models\Sections;
 use App\Models\Semester;
@@ -32,6 +33,7 @@ use App\Services\Scheduling\Schedule\SameTimePartnerMover;
 use App\Services\Scheduling\Schedule\ScheduleAuthorizationService;
 use App\Services\Scheduling\Schedule\ScheduleConflictCase;
 use App\Services\Scheduling\Schedule\ScheduleConflictScanner;
+use App\Services\Scheduling\Schedule\SchedulePlottingSemester;
 use App\Services\Scheduling\ScheduleSignatories;
 use App\Services\Scheduling\Submission\RevisionChangeRecorder;
 use App\Services\Scheduling\Support\ConflictMessage;
@@ -191,6 +193,8 @@ class ScheduleController extends Controller
         try {
             $result = $this->withScheduleWriteLock([(int) $validated['semester_id']], function () use ($request, $validated) {
                 return DB::transaction(function () use ($request, $validated) {
+                    $activeSemesterId = SchedulePlottingSemester::lock($request);
+                    SchedulePlottingSemester::ensureTarget((int) $validated['semester_id'], $activeSemesterId);
                     $section = Sections::with('program')->lockForUpdate()->findOrFail($validated['section_id']);
                     $validated['program_id'] = $validated['program_id'] ?? $section->program_id;
                     if ($validated['program_id'] === null) {
@@ -210,6 +214,7 @@ class ScheduleController extends Controller
                     if (! $this->authorization->programIsWritable($request, (int) $validated['program_id'])) {
                         return $this->programForbidden();
                     }
+                    $this->ensureSectionsCanBePlotted([$section->id], $activeSemesterId);
 
                     $duplicateMessage = $this->delegatedCourseScheduleMessage($validated);
                     if ($duplicateMessage !== null) {
@@ -307,6 +312,10 @@ class ScheduleController extends Controller
             'replace_section_ids' => 'sometimes|array',
             'replace_section_ids.*' => 'integer',
             'replace_semester_id' => 'nullable|integer',
+            'replace_courses' => 'sometimes|array',
+            'replace_courses.*' => 'required|array:section_id,course_id',
+            'replace_courses.*.section_id' => 'required|integer',
+            'replace_courses.*.course_id' => 'required|integer',
             // A generated save may carry the run's Lecture/Laboratory Required
             // Days. They only add checks; manual batches omit them.
             'section_configs' => 'sometimes|array|max:500',
@@ -333,12 +342,7 @@ class ScheduleController extends Controller
                 (int) $operation['id'] => array_keys($operation),
             ])
             ->all();
-        $validated['operations'] = array_map(
-            fn (array $operation): array => $this->hydrateExistingScheduleOperation(
-                $this->clearOnlineRoomId($operation)
-            ),
-            $validated['operations']
-        );
+        $validated['operations'] = array_map($this->clearOnlineRoomId(...), $validated['operations']);
 
         if ($replaceSectionIds !== []) {
             $operationSemesterIds = collect($validated['operations'])
@@ -363,28 +367,9 @@ class ScheduleController extends Controller
                 return response()->json(['message' => 'You can only manage schedules for your department.'], 403);
             }
 
-            $generatedCourseIdsBySection = collect($validated['operations'])
-                ->filter(static fn (array $operation): bool => ! isset($operation['id']) && isset($operation['section_id'], $operation['course_id']))
-                ->groupBy(static fn (array $operation): int => (int) $operation['section_id'])
-                ->map(static fn ($operations): array => $operations->pluck('course_id')->map('intval')->unique()->values()->all());
-
-            $replaceScheduleIds = Schedule::query()
-                ->where('semester_id', $replaceSemesterId)
-                ->whereIn('section_id', $replaceSectionIds)
-                ->whereIn('status', self::REPLACEABLE_BATCH_STATUSES)
-                ->get(['id', 'section_id', 'course_id'])
-                ->filter(static function (Schedule $schedule) use ($generatedCourseIdsBySection): bool {
-                    $courseIds = $generatedCourseIdsBySection->get((int) $schedule->section_id);
-
-                    return $courseIds === null || in_array((int) $schedule->course_id, $courseIds, true);
-                })
-                ->pluck('id')
-                ->map('intval')
-                ->values()
-                ->all();
-
-            $deleteIds = array_values(array_unique(array_merge(array_map('intval', $deleteIds), $replaceScheduleIds)));
         }
+
+        $replacementCourses = $this->replacementCourses($validated, $replaceSectionIds);
 
         $missingCreateFields = [];
         foreach ($validated['operations'] as $index => $operation) {
@@ -427,12 +412,6 @@ class ScheduleController extends Controller
                         'message' => 'New timetable entries must start as draft. Use the approval workflow to advance status.',
                     ], 422);
                 }
-                $duplicateMessage = $this->delegatedCourseScheduleMessage($operation);
-                if ($duplicateMessage !== null) {
-                    return response()->json([
-                        'message' => $duplicateMessage,
-                    ], 422);
-                }
             }
         }
 
@@ -442,87 +421,11 @@ class ScheduleController extends Controller
             ->map('intval')
             ->all();
 
-        if (! $this->authorization->scheduleIdsBelongToDepartment($request, $operationIds)) {
-            return response()->json(['message' => 'You can only manage schedules for your department.'], 403);
-        }
-
-        if (! empty($deleteIds) && ! $this->authorization->scheduleIdsBelongToDepartment($request, $deleteIds)) {
-            return response()->json(['message' => 'You can only manage schedules for your department.'], 403);
-        }
-
-        $touchedSectionIds = array_merge(
-            $replaceSectionIds,
-            collect($validated['operations'])->pluck('section_id')->filter()->map('intval')->all(),
-        );
-        if (! $this->authorization->scheduleIdsWritable($request, array_merge($operationIds, array_map('intval', $deleteIds)))
-            || ! $this->authorization->sectionIdsWritable($request, $touchedSectionIds)) {
-            return $this->programForbidden();
-        }
-
-        // Context sections must lie inside the authorized replacement scope.
+        // Configuration constraints apply only to sections included in this replacement.
         $componentRequiredDays = ComponentRequiredDays::normalizeContext(
             $validated['section_configs'] ?? [],
             $replaceSectionIds,
         );
-
-        $plottingFields = [
-            'semester_id', 'section_id', 'course_id', 'subject_id', 'room_id', 'department_id',
-            'day', 'start_time', 'end_time', 'mode', 'is_hybrid', 'preferred_pattern',
-            'split_group_id', 'meeting_type', 'meeting_index', 'status',
-        ];
-        $existingBatchSchedules = $operationIds === []
-            ? collect()
-            : Schedule::query()->whereIn('id', $operationIds)->get()->keyBy('id');
-        foreach ($validated['operations'] as $operation) {
-            if (! isset($operation['id'])) {
-                continue;
-            }
-            $existing = $existingBatchSchedules->get((int) $operation['id']);
-            if ($existing === null) {
-                continue;
-            }
-            $providedFields = $providedOperationFields[(int) $operation['id']] ?? array_keys($operation);
-            if (collect(['course_id', 'section_id', 'semester_id'])->contains(
-                fn (string $field): bool => isset($operation[$field]) && (int) $operation[$field] !== (int) $existing->$field,
-            )) {
-                $selection = array_merge($existing->toArray(), $operation);
-                unset($selection['id']);
-                if (($refusal = $this->delegatedCourseScheduleMessage($selection)) !== null) {
-                    return response()->json(['message' => $refusal], 422);
-                }
-            }
-            $statusOnlyUpdate = array_key_exists('status', $operation)
-                && $operation['status'] !== $existing->status
-                && ! in_array($operation['status'], ['finalized', 'reassignment'], true)
-                && SchedulingPolicy::allowsManualStatusChange($existing->status, $operation['status'])
-                && collect($providedFields)
-                    ->reject(static fn (string $field): bool => in_array($field, ['id', 'status'], true))
-                    ->isEmpty();
-            if (array_key_exists('status', $operation) && $operation['status'] !== $existing->status && ! $statusOnlyUpdate) {
-                return response()->json([
-                    'message' => 'Schedule status must be changed through the approval workflow.',
-                ], 422);
-            }
-            $changesPlotting = collect($plottingFields)->contains(
-                static fn (string $field): bool => in_array($field, $providedFields, true)
-            );
-            if ($changesPlotting && ! in_array($existing->status, self::PLOTTING_EDITABLE_STATUSES, true)) {
-                return response()->json([
-                    'message' => 'This schedule is locked at its current approval stage. Recall it or return it to revision before editing the timetable.',
-                ], 422);
-            }
-        }
-
-        if (! empty($deleteIds)) {
-            if (! $this->authorization->scheduleIdsBelongToDepartment($request, $deleteIds)) {
-                return response()->json(['message' => 'You can only manage schedules for your department.'], 403);
-            }
-            if (Schedule::query()->whereIn('id', $deleteIds)->whereNotIn('status', self::DELETABLE_STATUSES)->exists()) {
-                return response()->json(['message' => self::LOCKED_DELETE_MESSAGE], 422);
-            }
-        }
-
-        $mergedIgnoreIds = array_values(array_unique(array_merge($operationIds, array_map('intval', $deleteIds))));
 
         $savedSchedules = [];
         $notificationScheduleIds = [];
@@ -531,18 +434,23 @@ class ScheduleController extends Controller
         $releasedInstructorRows = new \Illuminate\Database\Eloquent\Collection;
 
         try {
-            $semesterIds = [...$this->conflictScopeSemesterIds($validated['operations'], $deleteIds), ...$existingBatchSchedules->pluck('semester_id')];
-            $this->withScheduleWriteLock($semesterIds, function () use ($request, $validated, $deleteIds, $mergedIgnoreIds, $componentRequiredDays, $providedOperationFields, &$savedSchedules, &$notificationScheduleIds, &$deletedScheduleIds, &$resolvedConflicts, &$releasedInstructorRows): void {
-                DB::transaction(function () use ($request, $validated, $deleteIds, $mergedIgnoreIds, $componentRequiredDays, $providedOperationFields, &$savedSchedules, &$notificationScheduleIds, &$deletedScheduleIds, &$resolvedConflicts, &$releasedInstructorRows): void {
-                    $validated['operations'] = $this->revalidateBatchStaffing($request, $validated['operations'], $providedOperationFields);
+            $semesterIds = $this->conflictScopeSemesterIds($validated['operations'], array_merge($operationIds, $deleteIds));
+            $semesterIds[] = $replaceSemesterId ?? (int) Semester::current()?->id;
+            $context = compact('validated', 'deleteIds', 'operationIds', 'replaceSectionIds', 'replaceSemesterId', 'replacementCourses', 'componentRequiredDays', 'providedOperationFields');
+            $this->withScheduleWriteLock($semesterIds, function () use ($request, $context, &$savedSchedules, &$notificationScheduleIds, &$deletedScheduleIds, &$resolvedConflicts, &$releasedInstructorRows): void {
+                DB::transaction(function () use ($request, $context, &$savedSchedules, &$notificationScheduleIds, &$deletedScheduleIds, &$resolvedConflicts, &$releasedInstructorRows): void {
+                    [$operations, $existing, $deletedBefore] = $this->prepareBatchWrite($request, $context);
+                    $deleteIds = $deletedBefore->modelKeys();
+                    $mergedIgnoreIds = array_values(array_unique(array_merge($context['operationIds'], $deleteIds)));
+                    $componentRequiredDays = $context['componentRequiredDays'];
                     $sectionsById = [];
                     $allViolations = array_merge(
-                        $this->checkIntraBatchConflicts($validated['operations']),
-                        $this->ruleEngine->validateConfiguredMeetingGroups($validated['operations']),
-                        $this->componentRequiredDayViolations($validated['operations'], $componentRequiredDays),
+                        $this->checkIntraBatchConflicts($operations),
+                        $this->ruleEngine->validateConfiguredMeetingGroups($operations),
+                        $this->componentRequiredDayViolations($operations, $componentRequiredDays),
                     );
 
-                    $orderedOperations = $this->prioritizeSplitAnchorMeetings($validated['operations']);
+                    $orderedOperations = $this->prioritizeSplitAnchorMeetings($operations);
 
                     foreach ($orderedOperations as $orderedOperation) {
                         $index = (int) $orderedOperation['index'];
@@ -564,7 +472,7 @@ class ScheduleController extends Controller
                         $attemptData['ignore_schedule_id'] = $mergedIgnoreIds;
 
                         // A Consecutive Days run is judged with the rest of the save, so its whole duration is checked at once.
-                        $siblings = array_values(array_diff_key($validated['operations'], [$index => true]));
+                        $siblings = array_values(array_diff_key($operations, [$index => true]));
                         $violations = $this->ruleEngine->validate($attemptData, $siblings);
                         if (! empty($violations)) {
                             foreach ($violations as $violation) {
@@ -585,9 +493,7 @@ class ScheduleController extends Controller
                         : (int) Schedule::query()->whereIn('id', $touchedIds)->value('semester_id');
                     $conflictsBefore = $this->conflictsTouching($conflictSemesterId, $touchedIds);
 
-                    $deletedBefore = collect();
-                    if (! empty($deleteIds)) {
-                        $deletedBefore = Schedule::whereIn('id', $deleteIds)->get();
+                    if ($deleteIds !== []) {
                         // Schedules are never archived: removed rows and their splits are deleted permanently.
                         $removedIds = $deletedBefore->modelKeys();
                         if ($removedIds !== []) {
@@ -603,17 +509,14 @@ class ScheduleController extends Controller
                     $savedIds = [];
                     $updateIds = array_values(array_filter(array_map(
                         static fn (array $op): int => (int) ($op['id'] ?? 0),
-                        $validated['operations'],
+                        $operations,
                     )));
-                    $existing = $updateIds === []
-                        ? collect()
-                        : Schedule::query()->whereIn('id', $updateIds)->get()->keyBy('id');
-                    $revisionBefore = $existing
+                    $revisionBefore = $existing->only($updateIds)->toBase()
                         ->map(static fn (Schedule $schedule): array => $schedule->getAttributes())
                         ->values()
                         ->merge($deletedBefore->map(static fn (Schedule $schedule): array => $schedule->getAttributes()));
 
-                    foreach ($validated['operations'] as $op) {
+                    foreach ($operations as $op) {
                         if (isset($op['subject_id']) && ! isset($op['course_id'])) {
                             $op['course_id'] = $op['subject_id'];
                         }
@@ -761,34 +664,199 @@ class ScheduleController extends Controller
         ]);
     }
 
+    /** @return array<int, array<int, true>> */
+    private function replacementCourses(array $validated, array $replaceSectionIds): array
+    {
+        $sections = array_fill_keys($replaceSectionIds, true);
+        $bySection = [];
+        foreach ($validated['replace_courses'] ?? [] as $class) {
+            $sectionId = (int) $class['section_id'];
+            abort_unless(isset($sections[$sectionId]), 422, 'A replacement course must belong to a selected replacement section.');
+            $bySection[$sectionId][(int) $class['course_id']] = true;
+        }
+        if (array_key_exists('replace_courses', $validated)) {
+            return $bySection;
+        }
+
+        // Older clients imply replacement only for classes they are actually creating.
+        foreach ($validated['operations'] as $operation) {
+            $sectionId = (int) ($operation['section_id'] ?? 0);
+            if (! isset($operation['id']) && isset($operation['course_id'], $sections[$sectionId])) {
+                $bySection[$sectionId][(int) $operation['course_id']] = true;
+            }
+        }
+
+        return $bySection;
+    }
+
+    /** Rebuild the write from committed rows after taking the scheduling and term locks. */
+    private function prepareBatchWrite(Request $request, array $context): array
+    {
+        $activeSemesterId = SchedulePlottingSemester::lock($request);
+        if ($context['replaceSemesterId'] !== null) {
+            SchedulePlottingSemester::ensureTarget($context['replaceSemesterId'], $activeSemesterId);
+        }
+
+        $deleteIds = array_map('intval', $context['deleteIds']);
+        $explicitIds = array_values(array_unique(array_merge($context['operationIds'], $deleteIds)));
+        $existing = Schedule::query()->whereKey($explicitIds)->orderBy('id')->lockForUpdate()->get()->keyBy('id');
+        abort_unless($existing->count() === count($explicitIds), 409, 'Some schedules changed. Refresh Schedule Management before saving.');
+        foreach ($existing as $schedule) {
+            $fields = $context['providedOperationFields'][$schedule->id] ?? [];
+            if (! in_array((int) $schedule->id, $deleteIds, true) && in_array('faculty_id', $fields, true)
+                && array_diff($fields, ['id', 'faculty_id']) === []) {
+                AssignmentSemester::ensureTarget((int) $schedule->semester_id, $activeSemesterId);
+            } else {
+                SchedulePlottingSemester::ensureTarget((int) $schedule->semester_id, $activeSemesterId);
+            }
+        }
+
+        $operations = array_map(
+            fn (array $operation): array => isset($operation['id'])
+                ? $this->hydrateExistingScheduleOperation($operation, $existing->get((int) $operation['id']))
+                : $operation,
+            $context['validated']['operations'],
+        );
+        $replaceSectionIds = $context['replaceSectionIds'];
+        $touchedSectionIds = array_values(array_unique(array_merge($replaceSectionIds, array_column($operations, 'section_id'))));
+        abort_unless($this->authorization->sectionIdsBelongToDepartment($request, $replaceSectionIds)
+            && $this->authorization->scheduleIdsBelongToDepartment($request, $explicitIds),
+            403, 'You can only manage schedules for your department.');
+        abort_unless($this->authorization->sectionIdsWritable($request, $touchedSectionIds)
+            && $this->authorization->scheduleIdsWritable($request, $explicitIds),
+            403, ScheduleAuthorizationService::PROGRAM_FORBIDDEN_MESSAGE);
+        abort_if(Sections::query()->whereKey($replaceSectionIds)->where('semester_id', '!=', $activeSemesterId)->exists(),
+            409, 'A replacement section belongs to another semester. Refresh Schedule Management before saving.');
+
+        foreach ($operations as $operation) {
+            SchedulePlottingSemester::ensureTarget((int) $operation['semester_id'], $activeSemesterId);
+            if (! isset($operation['id']) && ($refusal = $this->delegatedCourseScheduleMessage($operation)) !== null) {
+                abort(422, $refusal);
+            }
+        }
+        // The old delete-only Reset request still names whole sections. A generation
+        // request with any placements or an explicit course scope never does.
+        $legacyClear = $operations === [] && $deleteIds !== [] && ! array_key_exists('replace_courses', $context['validated']);
+        $replacementCourses = $context['replacementCourses'];
+        $replacementSectionIds = $legacyClear ? $replaceSectionIds : array_keys($replacementCourses);
+        $plottingSectionIds = array_merge(
+            $replacementSectionIds,
+            collect($operations)->filter(fn (array $operation): bool => ! isset($operation['id'])
+                || (int) $operation['section_id'] !== (int) $existing->get((int) $operation['id'])->section_id)
+                ->pluck('section_id')->all(),
+        );
+        $this->ensureSectionsCanBePlotted($plottingSectionIds, $activeSemesterId);
+        $this->validateBatchUpdates($operations, $context['providedOperationFields'], $existing);
+
+        $deletedBefore = $existing->only($deleteIds)->values();
+        abort_if($deletedBefore->contains(fn (Schedule $row): bool => ! in_array($row->status, self::DELETABLE_STATUSES, true)),
+            422, self::LOCKED_DELETE_MESSAGE);
+        if (array_key_exists('replace_courses', $context['validated'])) {
+            abort_if($deletedBefore->contains(fn (Schedule $row): bool => ! isset($replacementCourses[$row->section_id][$row->course_id])),
+                422, 'A schedule selected for deletion is outside the replacement scope.');
+        }
+
+        if ($replacementSectionIds !== []) {
+            $replacementRows = Schedule::query()
+                ->where('semester_id', $activeSemesterId)
+                ->whereIn('section_id', $replacementSectionIds)
+                ->whereIn('status', self::REPLACEABLE_BATCH_STATUSES)
+                ->orderBy('id')->lockForUpdate()->get()
+                ->filter(fn (Schedule $row): bool => $legacyClear || isset($replacementCourses[$row->section_id][$row->course_id]));
+            abort_unless($this->authorization->scheduleIdsWritable($request, $replacementRows->modelKeys()),
+                403, ScheduleAuthorizationService::PROGRAM_FORBIDDEN_MESSAGE);
+            $deletedBefore = $deletedBefore->merge($replacementRows)->values();
+        }
+        abort_if(array_intersect($context['operationIds'], $deletedBefore->modelKeys()) !== [],
+            422, 'A schedule cannot be updated and deleted in the same save.');
+
+        $this->validateBatchStaffing($request, $operations, $context['providedOperationFields'], $existing, $activeSemesterId);
+
+        return [$operations, $existing, $deletedBefore];
+    }
+
+    private function ensureSectionsCanBePlotted(array $sectionIds, int $semesterId): void
+    {
+        if ($sectionIds === []) {
+            return;
+        }
+
+        $claimed = ScheduleSubmission::query()
+            ->where('semester_id', $semesterId)
+            ->whereIn('status', ScheduleSubmission::CLAIMING_STATUSES)
+            ->whereHas('sections', fn (Builder $query) => $query
+                ->whereIn('sections.id', $sectionIds)
+                ->where('schedule_submission_sections.state', 'included'))
+            ->exists();
+
+        abort_if($claimed, 422, 'A selected section is locked by a submission. Recall it or return it to revision before editing the timetable.');
+    }
+
+    private function validateBatchUpdates(array $operations, array $providedOperationFields, Collection $existingSchedules): void
+    {
+        $plottingFields = [
+            'semester_id', 'section_id', 'course_id', 'subject_id', 'room_id', 'department_id',
+            'day', 'start_time', 'end_time', 'mode', 'is_hybrid', 'preferred_pattern',
+            'split_group_id', 'meeting_type', 'meeting_index', 'status',
+        ];
+        foreach ($operations as $operation) {
+            if (! isset($operation['id'])) {
+                continue;
+            }
+            $existing = $existingSchedules->get((int) $operation['id']);
+            if ($existing === null) {
+                continue;
+            }
+            $providedFields = $providedOperationFields[(int) $operation['id']] ?? array_keys($operation);
+            if (collect(['course_id', 'section_id', 'semester_id'])->contains(
+                fn (string $field): bool => isset($operation[$field]) && (int) $operation[$field] !== (int) $existing->$field,
+            )) {
+                $selection = array_merge($existing->toArray(), $operation);
+                unset($selection['id']);
+                if (($refusal = $this->delegatedCourseScheduleMessage($selection)) !== null) {
+                    abort(422, $refusal);
+                }
+            }
+            $statusOnlyUpdate = array_key_exists('status', $operation)
+                && $operation['status'] !== $existing->status
+                && ! in_array($operation['status'], ['finalized', 'reassignment'], true)
+                && SchedulingPolicy::allowsManualStatusChange($existing->status, $operation['status'])
+                && collect($providedFields)
+                    ->reject(static fn (string $field): bool => in_array($field, ['id', 'status'], true))
+                    ->isEmpty();
+            if (array_key_exists('status', $operation) && $operation['status'] !== $existing->status && ! $statusOnlyUpdate) {
+                abort(422, 'Schedule status must be changed through the approval workflow.');
+            }
+            $changesPlotting = collect($plottingFields)->contains(
+                static fn (string $field): bool => in_array($field, $providedFields, true)
+            );
+            if ($changesPlotting && ! in_array($existing->status, self::PLOTTING_EDITABLE_STATUSES, true)) {
+                abort(422, 'This schedule is locked at its current approval stage. Recall it or return it to revision before editing the timetable.');
+            }
+        }
+    }
+
     /**
      * @param  list<array<string, mixed>>  $operations
      * @param  array<int, list<string>>  $providedFields
-     * @return list<array<string, mixed>>
      */
-    private function revalidateBatchStaffing(Request $request, array $operations, array $providedFields): array
+    private function validateBatchStaffing(Request $request, array $operations, array $providedFields, Collection $schedules, int $activeSemesterId): void
     {
         if ($providedFields === []) {
-            return $operations;
+            return;
         }
 
-        $hasExplicitFaculty = collect($providedFields)->contains(fn (array $fields): bool => in_array('faculty_id', $fields, true));
-        $activeSemesterId = $hasExplicitFaculty ? (int) AssignmentSemester::lock($request)->id : null;
-        $schedules = Schedule::query()->whereKey(array_keys($providedFields))->orderBy('id')->lockForUpdate()->get()->keyBy('id');
         $requestedFaculty = collect($operations)
             ->filter(fn (array $operation): bool => isset($operation['id']) && in_array('faculty_id', $providedFields[$operation['id']] ?? [], true))
             ->mapWithKeys(fn (array $operation): array => [(int) $operation['id'] => isset($operation['faculty_id']) ? (int) $operation['faculty_id'] : null]);
 
-        foreach ($operations as &$operation) {
+        foreach ($operations as $operation) {
             $schedule = isset($operation['id']) ? $schedules->get((int) $operation['id']) : null;
             if ($schedule === null) {
                 continue;
             }
 
             if (! in_array('faculty_id', $providedFields[$schedule->id], true)) {
-                // Hydration before the lock can carry an instructor that has since changed.
-                $operation['faculty_id'] = $schedule->faculty_id;
-
                 continue;
             }
 
@@ -797,8 +865,6 @@ class ScheduleController extends Controller
                 continue;
             }
 
-            AssignmentSemester::ensureTarget((int) $schedule->semester_id, $activeSemesterId);
-            AssignmentSemester::ensureTarget((int) $operation['semester_id'], $activeSemesterId);
             abort_if(app(ProgramCourseVisibility::class)->hiddenInstructorScheduleIds($request, [$schedule]) !== [],
                 403, ProgramCourseVisibility::ASSIGNED_ELSEWHERE);
             abort_if($this->authorization->majorInstructorAssignmentBlocked($request, [$schedule]),
@@ -821,9 +887,6 @@ class ScheduleController extends Controller
             abort_unless($meetings->every(fn (Schedule $meeting): bool => $requestedFaculty->has($meeting->id)
                 && $requestedFaculty->get($meeting->id) === $facultyId), 422, 'Set the same instructor on every linked meeting.');
         }
-        unset($operation);
-
-        return $operations;
     }
 
     /** @param list<int> $semesterIds */
@@ -1299,13 +1362,13 @@ class ScheduleController extends Controller
         return app(BatchConflictMessages::class)->describe($this->batchConflicts->validate($operations), $operations);
     }
 
-    private function hydrateExistingScheduleOperation(array $operation): array
+    private function hydrateExistingScheduleOperation(array $operation, ?Schedule $schedule = null): array
     {
         if (! isset($operation['id'])) {
             return $operation;
         }
 
-        $schedule = Schedule::query()->find((int) $operation['id']);
+        $schedule ??= Schedule::query()->find((int) $operation['id']);
         if ($schedule === null) {
             return $operation;
         }
@@ -1503,8 +1566,20 @@ class ScheduleController extends Controller
         ]);
 
         $semesterId = (int) ($validated['semester_id'] ?? $schedule->semester_id);
+        if ($activePlottingSemesterId = $request->attributes->get(SchedulePlottingSemester::class)) {
+            SchedulePlottingSemester::ensureTarget((int) $schedule->semester_id, $activePlottingSemesterId);
+            SchedulePlottingSemester::ensureTarget($semesterId, $activePlottingSemesterId);
+            if (isset($validated['section_id']) && (int) $validated['section_id'] !== (int) $schedule->section_id) {
+                $this->ensureSectionsCanBePlotted([(int) $validated['section_id']], $activePlottingSemesterId);
+            }
+        }
 
         $groupPartners = $this->sameTimePartners->partnersFor($schedule, $validated);
+        if ($activePlottingSemesterId) {
+            foreach ($groupPartners as $partner) {
+                SchedulePlottingSemester::ensureTarget((int) $partner->semester_id, $activePlottingSemesterId);
+            }
+        }
 
         /** @var list<int> $movedPartnerIds */
         $movedPartnerIds = [];
@@ -1593,7 +1668,7 @@ class ScheduleController extends Controller
                 });
             };
 
-            if ($request->attributes->has(AssignmentSemester::ATTRIBUTE)) {
+            if ($request->attributes->has(AssignmentSemester::ATTRIBUTE) || $request->attributes->has(SchedulePlottingSemester::class)) {
                 $save();
             } else {
                 $this->withScheduleWriteLock($semesterId > 0 ? [$semesterId] : [], $save);
@@ -1731,7 +1806,9 @@ class ScheduleController extends Controller
         try {
             $result = $this->withScheduleWriteLock($semesterIds, function () use ($request, $schedule, $semesterIds) {
                 return DB::transaction(function () use ($request, $schedule, $semesterIds) {
+                    $activeSemesterId = SchedulePlottingSemester::lock($request);
                     $schedule = Schedule::query()->lockForUpdate()->findOrFail($schedule->id);
+                    SchedulePlottingSemester::ensureTarget((int) $schedule->semester_id, $activeSemesterId);
                     if (! in_array((int) $schedule->semester_id, $semesterIds, true)) {
                         return response()->json(['message' => 'The schedule changed. Refresh and try again.'], 422);
                     }
@@ -1760,6 +1837,9 @@ class ScheduleController extends Controller
 
                         if ($schedules->contains(fn (Schedule $row) => ! in_array((int) $row->semester_id, $semesterIds, true))) {
                             return response()->json(['message' => 'The meeting group changed. Refresh and try again.'], 422);
+                        }
+                        foreach ($schedules as $row) {
+                            SchedulePlottingSemester::ensureTarget((int) $row->semester_id, $activeSemesterId);
                         }
 
                         foreach ($schedules as $s) {
@@ -1833,6 +1913,10 @@ class ScheduleController extends Controller
         }
         foreach ($validated['replace_section_ids'] ?? [] as $index => $id) {
             $references['sections']["replace_section_ids.{$index}"] = (int) $id;
+        }
+        foreach ($validated['replace_courses'] ?? [] as $index => $class) {
+            $references['sections']["replace_courses.{$index}.section_id"] = (int) $class['section_id'];
+            $references['courses']["replace_courses.{$index}.course_id"] = (int) $class['course_id'];
         }
         if (isset($validated['replace_semester_id'])) {
             $references['semesters']['replace_semester_id'] = (int) $validated['replace_semester_id'];

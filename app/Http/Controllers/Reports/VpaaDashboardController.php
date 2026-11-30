@@ -19,7 +19,7 @@ class VpaaDashboardController extends Controller
 
     public function __invoke(): JsonResponse
     {
-        $activeSemester = Semester::query()->where('is_active', true)->first();
+        $activeSemester = Semester::current();
         $semesterId = $activeSemester?->id;
 
         $cacheKey = ApiCache::compositeKey(
@@ -64,12 +64,15 @@ class VpaaDashboardController extends Controller
         return Schedule::query()
             ->leftJoin('courses', 'schedules.course_id', '=', 'courses.id')
             ->leftJoin('rooms', 'schedules.room_id', '=', 'rooms.id')
+            ->leftJoin('faculties', fn ($join) => $join
+                ->on('faculties.id', '=', 'schedules.faculty_id')
+                ->whereNull('faculties.deleted_at'))
             ->where('schedules.semester_id', $semesterId)
             ->whereIn('schedules.status', self::LIVE_STATUSES)
             ->select([
                 'schedules.id',
                 'schedules.section_id',
-                'schedules.faculty_id',
+                'faculties.id as faculty_id',
                 'schedules.room_id',
                 'schedules.department_id',
                 'schedules.day',

@@ -11,6 +11,7 @@ use App\Models\Schedule;
 use App\Models\Sections;
 use App\Models\Semester;
 use App\Models\User;
+use App\Support\ApiCache;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Tests\TestCase;
 
@@ -67,6 +68,62 @@ class ScheduleOverviewTest extends TestCase
         $department = $this->departmentRow($this->overview(), 'CIT');
 
         $this->assertSame(0, $department['unassigned_rooms'], 'Online delivery needs no room.');
+    }
+
+    public function test_live_coverage_recounts_archived_restored_and_replaced_instructors(): void
+    {
+        $context = $this->scaffold();
+        $faculty = $context['faculty'];
+        $replacement = Faculty::create([
+            'first_name' => 'Grace', 'last_name' => 'Hopper', 'employment_type' => 'full-time',
+            'max_units' => 18, 'department_id' => $context['department']->id, 'status' => 'active',
+        ]);
+        $first = Schedule::create($this->meeting($context, ['day' => 'Monday']));
+        $second = Schedule::create($this->meeting($context, ['day' => 'Wednesday']));
+        $vpaa = $this->grantCapabilities(User::factory()->create(['role' => 'vpaa', 'department_id' => null]));
+        $this->actingAs($vpaa);
+        $assertCoverage = function (int $gaps, int $classes): void {
+            $this->getJson('/api/departments/schedule-overview')->assertOk()
+                ->assertJsonPath('totals.unassigned_faculty', $gaps);
+            $this->getJson('/api/vpaa/dashboard-insights')->assertOk()
+                ->assertJsonPath('coverage.classes_without_instructor', $classes);
+        };
+
+        $assertCoverage(0, 0);
+        $this->deleteJson("/api/faculties/{$faculty->id}")->assertOk();
+        $this->assertSame($faculty->id, $first->refresh()->faculty_id);
+        $assertCoverage(2, 1);
+        $this->postJson("/api/archives/faculties/{$faculty->id}/restore")->assertOk();
+        $assertCoverage(0, 0);
+
+        $this->deleteJson("/api/faculties/{$faculty->id}")->assertOk();
+        $first->update(['faculty_id' => $replacement->id]);
+        $assertCoverage(1, 1);
+        $second->update(['faculty_id' => $replacement->id]);
+        ApiCache::forgetGroups(['initial.data']);
+        $assertCoverage(0, 0);
+    }
+
+    public function test_live_status_and_overview_exclude_historical_rows_until_a_term_is_active(): void
+    {
+        $context = $this->scaffold();
+        Schedule::create($this->meeting($context));
+        $vpaa = $this->grantCapabilities(User::factory()->create(['role' => 'vpaa', 'department_id' => null]));
+        $this->actingAs($vpaa);
+        $statusUrl = "/api/departments/{$context['department']->id}/schedule-status";
+
+        $context['semester']->update(['is_active' => false]);
+        $this->getJson($statusUrl)->assertOk()->assertJsonPath('semester_id', null)->assertJsonPath('sections', [])
+            ->assertJsonPath('cross_department_unlocked', false)->assertJsonPath('cross_department_pending', 0);
+        $this->getJson('/api/departments/schedule-overview')->assertOk()->assertJsonPath('semester', null)
+            ->assertJsonPath('totals.sections_total', 0)->assertJsonPath('totals.meetings', 0);
+        $this->getJson('/api/vpaa/dashboard-insights')->assertOk()->assertJsonPath('semester_id', null)
+            ->assertJsonPath('coverage.sections_with_schedule', 0);
+
+        $context['semester']->update(['is_active' => true]);
+        $this->getJson($statusUrl)->assertOk()->assertJsonCount(2, 'sections');
+        $this->getJson('/api/departments/schedule-overview')->assertOk()
+            ->assertJsonPath('semester.id', $context['semester']->id)->assertJsonPath('totals.meetings', 1);
     }
 
     public function test_overlapping_meetings_are_counted_once_per_meeting_and_split_by_kind(): void

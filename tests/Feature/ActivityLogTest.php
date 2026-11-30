@@ -136,6 +136,9 @@ class ActivityLogTest extends TestCase
             ['action' => 'room_requested', 'expected_category' => 'room_request'],
             // Reports
             ['action' => 'schedule_report_generated', 'expected_category' => 'reports'],
+            ['action' => 'report_viewed', 'expected_category' => 'reports'],
+            ['action' => 'report_generated', 'expected_category' => 'reports'],
+            ['action' => 'report_downloaded', 'expected_category' => 'reports'],
         ];
 
         foreach ($events as $index => $item) {
@@ -157,6 +160,9 @@ class ActivityLogTest extends TestCase
             $this->assertNotEmpty($entries);
             foreach ($entries as $entry) {
                 $this->assertSame($category, $entry['category']);
+                if ($category === 'reports') {
+                    $this->assertArrayNotHasKey('legacy_history', $entry['metadata']);
+                }
             }
         }
 

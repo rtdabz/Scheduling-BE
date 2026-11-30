@@ -20,6 +20,7 @@ use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\Rule;
 
 class ReportsController extends Controller
 {
@@ -31,6 +32,7 @@ class ReportsController extends Controller
     public function index(Request $request): JsonResponse
     {
         $user = $request->user();
+        $programScope = $this->viewerProgramId($user);
 
         $departments = Departments::query()
             ->with(['programs' => fn ($query) => $query->orderBy('code')])
@@ -38,7 +40,6 @@ class ReportsController extends Controller
             ->orderBy('department_name')
             ->get();
 
-        $programScope = $this->viewerProgramId($user);
         $semester = $this->requestedSemester($request);
         $completeSections = Sections::query()
             ->whereIn('id', $this->completeSectionIds($departments->pluck('id')->all(), $semester?->id))
@@ -91,24 +92,8 @@ class ReportsController extends Controller
     public function show(Request $request, int $department): JsonResponse
     {
         $user = $request->user();
-        $programId = $request->filled('program_id') ? (int) $request->query('program_id') : null;
-
-        if (! $user->isVpaa() && (int) $user->department_id !== $department) {
-            abort(403, 'You can only print reports for your own department.');
-        }
-
-        $viewerProgramId = $this->viewerProgramId($user);
-        if ($viewerProgramId !== null) {
-            if ($programId !== null && $programId !== $viewerProgramId) {
-                abort(403, 'You can only print reports for your own program.');
-            }
-            $programId = $viewerProgramId;
-        }
-
-        $departmentRecord = Departments::query()->findOrFail($department);
-        if ($programId !== null && ! $departmentRecord->programs()->whereKey($programId)->exists()) {
-            abort(404, 'That program does not belong to this department.');
-        }
+        $validated = $request->validate(['program_id' => 'nullable|integer']);
+        $programId = $this->authorizeReportScope($user, $department, $validated['program_id'] ?? null);
 
         // Without a term the report spans every term; a term keeps loads and documents to that period.
         $semester = $this->requestedSemester($request);
@@ -151,19 +136,6 @@ class ReportsController extends Controller
                 ->orWhere('program_id', $programId)))
             ->get(['id', 'name', 'role', 'department_id', 'program_id']);
 
-        SchedulingAuditLog::create([
-            'user_id' => $user->id,
-            'semester_id' => $semester?->id,
-            'department_id' => $department,
-            'action' => 'schedule_report_generated',
-            'metadata' => [
-                'department_code' => $departmentRecord->department_code,
-                'program_id' => $programId,
-                'semester_id' => $semester?->id,
-            ],
-            'created_at' => now(),
-        ]);
-
         return response()->json([
             'active_semester' => $semester ? $this->semesterPayload($semester) : null,
             'terms' => $this->approvedTerms([$department], $programId),
@@ -174,7 +146,7 @@ class ReportsController extends Controller
                 'slot_count' => SchedulingPolicy::totalSlots(),
             ],
             'rooms' => $schedules->pluck('room')->filter()->unique('id')->values(),
-            'room_summary' => $this->roomSummary($department, $programId),
+            'room_summary' => $this->roomSummary($department, $programId, $user->role === 'program_head', $semester?->id),
             'courses' => $schedules->pluck('course')->filter()->unique('id')->values(),
             'faculties' => $faculties->filter(fn (Faculty $faculty): bool => (int) $faculty->assigned_units > 0)->values(),
             'sections' => $sections->values(),
@@ -186,48 +158,75 @@ class ReportsController extends Controller
         ]);
     }
 
+    public function logActivity(Request $request): JsonResponse
+    {
+        $validated = $request->validate(['milestone' => 'required|in:viewed,generated']);
+
+        return $this->writeReportActivity($request, $validated['milestone']);
+    }
+
     public function logDownload(Request $request): JsonResponse
+    {
+        return $this->writeReportActivity($request, 'downloaded');
+    }
+
+    private function writeReportActivity(Request $request, string $milestone): JsonResponse
     {
         $validated = $request->validate([
             'report_type' => 'required|string|in:schedule,load,room,conflict',
             'department_id' => 'nullable|integer|exists:departments,id',
-            'semester_id' => 'nullable|integer|exists:semesters,id',
-            'program_id' => 'nullable|integer|exists:programs,id',
+            'semester_id' => ['nullable', 'integer', Rule::exists('semesters', 'id')->whereNull('deleted_at')],
+            'program_id' => 'nullable|integer',
             'format' => 'nullable|string|max:10',
         ]);
 
         $user = $request->user();
-        $action = match ($validated['report_type']) {
-            'conflict' => 'conflict_report_generated',
-            default => 'report_downloaded',
-        };
+        $department = (int) ($validated['department_id'] ?? $user->department_id);
+        abort_if($department <= 0, 422, 'A report department is required.');
+        $programId = $this->authorizeReportScope($user, $department, $validated['program_id'] ?? null);
+        $semesterId = $validated['semester_id'] ?? null;
 
         SchedulingAuditLog::create([
-            'user_id' => $user?->id,
-            'semester_id' => $validated['semester_id'] ?? $this->activeSemester()?->id,
-            'department_id' => $validated['department_id'] ?? $user?->department_id,
-            'action' => $action,
+            'user_id' => $user->id,
+            'semester_id' => $semesterId,
+            'department_id' => $department,
+            'action' => 'report_'.$milestone,
             'metadata' => [
+                'target' => ['type' => 'report', 'id' => null],
                 'report_type' => $validated['report_type'],
-                'program_id' => $validated['program_id'] ?? null,
-                'format' => $validated['format'] ?? 'pdf',
+                'program_id' => $programId,
+                'term_scope' => $semesterId === null ? 'all_terms' : 'single_term',
+                'format' => $validated['format'] ?? ($milestone === 'viewed' ? null : 'pdf'),
             ],
             'created_at' => now(),
         ]);
 
-        return response()->json(['message' => 'Report download logged successfully.']);
+        return response()->json(['message' => 'Report activity logged successfully.']);
     }
 
-    private function activeSemester(): ?Semester
+    private function authorizeReportScope(User $user, int $departmentId, ?int $programId): ?int
     {
-        return Semester::query()->where('is_active', true)->first();
+        abort_if(! $user->isVpaa() && (int) $user->department_id !== $departmentId, 403, 'You can only access reports for your own department.');
+
+        $viewerProgramId = $this->viewerProgramId($user);
+        if ($viewerProgramId !== null) {
+            abort_if($programId !== null && $programId !== $viewerProgramId, 403, 'You can only access reports for your own program.');
+            $programId = $viewerProgramId;
+        }
+
+        $department = Departments::query()->findOrFail($departmentId);
+        abort_if($programId !== null && ! $department->programs()->whereKey($programId)->exists(), 404, 'That program does not belong to this department.');
+
+        return $programId;
     }
 
     private function requestedSemester(Request $request): ?Semester
     {
-        $validated = $request->validate(['semester_id' => 'nullable|integer|exists:semesters,id']);
+        $validated = $request->validate([
+            'semester_id' => ['nullable', 'integer', Rule::exists('semesters', 'id')->whereNull('deleted_at')],
+        ]);
 
-        return isset($validated['semester_id']) ? Semester::query()->find((int) $validated['semester_id']) : null;
+        return isset($validated['semester_id']) ? Semester::query()->findOrFail((int) $validated['semester_id']) : null;
     }
 
     /** @return array{id: int, academic_year: string, semester: string, is_active: bool} */
@@ -276,13 +275,17 @@ class ReportsController extends Controller
 
     private function viewerProgramId(User $user): ?int
     {
-        return $user->role === 'program_head' && $user->program_id !== null
-            ? (int) $user->program_id
-            : null;
+        if ($user->role !== 'program_head') {
+            return null;
+        }
+
+        abort_if($user->program_id === null, 403, 'You must be assigned to a program to access reports.');
+
+        return (int) $user->program_id;
     }
 
     /** @return array<string, mixed> */
-    private function roomSummary(int $departmentId, ?int $programId): array
+    private function roomSummary(int $departmentId, ?int $programId, bool $programHead, ?int $semesterId): array
     {
         // Department-wide rooms remain visible alongside the selected program's rooms.
         $programScope = fn (Builder $query) => $query
@@ -302,12 +305,22 @@ class ReportsController extends Controller
                 'room:id,room_code',
                 'requestingDepartment:id,department_code,department_name',
                 'ownerDepartment:id,department_code,department_name',
+                'academicSemester' => fn ($query) => $query->withTrashed()->select('id', 'academic_year', 'semester', 'is_active'),
                 'windows',
             ])
-            ->where(fn (Builder $query) => $query
-                ->where('requesting_department_id', $departmentId)
-                ->orWhere('owner_department_id', $departmentId))
-            ->whereHas('room', $programScope)
+            ->when($semesterId !== null, fn (Builder $query) => $query->where('semester_id', $semesterId))
+            ->when($programHead,
+                fn (Builder $query) => $query->where(fn (Builder $scope) => $scope
+                    ->where(fn (Builder $sent) => $sent->requestedByProgram($departmentId, $programId ?? 0))
+                    ->orWhere(fn (Builder $received) => $received
+                        ->where('owner_department_id', $departmentId)
+                        ->where('requesting_department_id', '!=', $departmentId)
+                        ->whereHas('room', $programScope))),
+                fn (Builder $query) => $query->where(fn (Builder $scope) => $scope
+                    ->where('requesting_department_id', $departmentId)
+                    ->orWhere('owner_department_id', $departmentId))
+                    ->whereHas('room', $programScope),
+            )
             ->orderByDesc('created_at')
             ->orderByDesc('id')
             ->get();
@@ -319,6 +332,8 @@ class ReportsController extends Controller
             'rooms' => $rooms->values(),
             'requests' => $requests->map(fn (RoomRequest $roomRequest): array => [
                 'id' => (int) $roomRequest->id,
+                'semester_id' => $roomRequest->semester_id,
+                'term' => $roomRequest->academicSemester ? $this->semesterPayload($roomRequest->academicSemester) : null,
                 'direction' => (int) $roomRequest->requesting_department_id === $departmentId ? 'sent' : 'received',
                 'room_code' => $roomRequest->room?->room_code,
                 'owner_department' => $roomRequest->ownerDepartment?->department_code

@@ -87,31 +87,11 @@ class ScheduleConflictController extends Controller
             'limit' => 'sometimes|integer|min:1|max:10',
         ]);
 
-        $parsed = ScheduleConflictCase::parseId($conflict);
-        if ($parsed === null) {
-            return response()->json(['message' => 'That is not a conflict identifier.'], 404);
+        $lookup = $this->openReadableConflict($request, $conflict);
+        if ($lookup instanceof JsonResponse) {
+            return $lookup;
         }
-
-        $ids = [$parsed['schedule_id'], $parsed['other_schedule_id']];
-        if (! $this->authorization->scheduleIdsBelongToDepartment($request, [$ids[0]])
-            && ! $this->authorization->scheduleIdsBelongToDepartment($request, [$ids[1]])
-            && ! $this->authorization->scheduleIdsAssignableByDepartment($request, [$ids[0]])
-            && ! $this->authorization->scheduleIdsAssignableByDepartment($request, [$ids[1]])) {
-            return $this->forbidden();
-        }
-
-        $semesterId = (int) Schedule::query()->whereIn('id', $ids)->value('semester_id');
-        $case = null;
-        foreach ($this->scanner->scan($semesterId, onlyScheduleIds: $ids) as $open) {
-            if ($open->id() === $conflict) {
-                $case = $open;
-                break;
-            }
-        }
-
-        if ($case === null) {
-            return response()->json(['message' => 'This conflict is already resolved.'], 404);
-        }
+        [$case] = $lookup;
 
         $result = $this->recommendationEngine->recommend(new RecommendationContext(
             RecommendationSource::Conflict,
@@ -337,30 +317,60 @@ class ScheduleConflictController extends Controller
 
     public function review(Request $request, string $conflict): JsonResponse
     {
-        $parsed = ScheduleConflictCase::parseId($conflict);
-        if ($parsed === null) {
-            return response()->json(['message' => 'Invalid conflict id.'], 404);
+        $lookup = $this->openReadableConflict($request, $conflict);
+        if ($lookup instanceof JsonResponse) {
+            return $lookup;
         }
-
-        $schedule = Schedule::query()->find($parsed['schedule_id']);
-        $user = $request->user();
+        [$case, $schedule] = $lookup;
 
         SchedulingAuditLog::create([
-            'user_id' => $user?->id,
-            'semester_id' => $schedule?->semester_id,
-            'department_id' => $schedule?->department_id,
-            'section_id' => $schedule?->section_id,
+            'user_id' => $request->user()->id,
+            'semester_id' => $case->semesterId,
+            'department_id' => $schedule->department_id,
+            'section_id' => $schedule->section_id,
             'action' => 'conflict_reviewed',
             'metadata' => [
                 'conflict_id' => $conflict,
-                'rule' => $parsed['rule'] ?? null,
-                'schedule_id' => $parsed['schedule_id'],
-                'other_schedule_id' => $parsed['other_schedule_id'],
+                'rule' => $case->rule,
+                'schedule_id' => $case->scheduleId,
+                'other_schedule_id' => $case->otherScheduleId,
             ],
             'created_at' => now(),
         ]);
 
         return response()->json(['message' => 'Conflict review logged successfully.']);
+    }
+
+    /** @return array{ScheduleConflictCase, Schedule}|JsonResponse */
+    private function openReadableConflict(Request $request, string $conflict): array|JsonResponse
+    {
+        $parsed = ScheduleConflictCase::parseId($conflict);
+        if ($parsed === null) {
+            return response()->json(['message' => 'That is not a conflict identifier.'], 404);
+        }
+
+        $ids = [$parsed['schedule_id'], $parsed['other_schedule_id']];
+        $meetings = Schedule::query()->whereKey($ids)->get(['id', 'semester_id']);
+        if ($meetings->count() !== 2 || $meetings->pluck('semester_id')->unique()->count() !== 1) {
+            return response()->json(['message' => 'This conflict is no longer available.'], 404);
+        }
+
+        $visible = $this->authorization->scopeReadableSchedules(Schedule::query()->whereKey($ids), $request)
+            ->orderBy('schedules.id')
+            ->get(['schedules.id', 'schedules.department_id', 'schedules.section_id']);
+        if ($visible->isEmpty()) {
+            return $this->forbidden();
+        }
+
+        $semesterId = (int) $meetings->first()->semester_id;
+        $case = $this->scanner->findPairConflict($semesterId, $ids, $parsed['rule']);
+        if ($case?->id() !== $conflict) {
+            return response()->json(['message' => 'This conflict is already resolved.'], 404);
+        }
+
+        $anchor = $visible->firstWhere('department_id', $this->authorization->departmentScope($request)) ?? $visible->first();
+
+        return [$case, $anchor];
     }
 
     private function forbidden(): JsonResponse

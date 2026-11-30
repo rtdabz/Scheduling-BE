@@ -1065,6 +1065,35 @@ class RoomRequestTest extends TestCase
             ->assertJsonPath('semester.id', $future->id);
     }
 
+    public function test_room_requests_switch_period_while_history_and_windows_remain_available(): void
+    {
+        $f = $this->fixture();
+        $old = $f['semester'];
+        $requestId = $this->actingAs($f['secretary'])->postJson('/api/room-requests', $this->payload($f))
+            ->assertCreated()->json('data.id');
+        $next = Semester::create(['academic_year' => '2027-2028', 'semester' => '1st', 'is_enabled' => true]);
+        $this->actingAs($f['vpaa'])->patchJson("/api/semesters/{$next->id}/activate")->assertOk();
+
+        $this->actingAs($f['ownerSecretary'])->getJson('/api/room-requests?status=pending')->assertExactJson([]);
+        $this->getJson("/api/room-requests?expected_active_semester_id={$old->id}")->assertConflict();
+        $this->postJson("/api/room-requests/{$requestId}/reject", ['remarks' => 'Old queue'])
+            ->assertConflict();
+        $this->assertFalse(RoomRequest::whereKey($requestId)->unresolvedOperational()->exists());
+        $this->actingAs($f['secretary'])->postJson('/api/room-requests', [
+            'semester_id' => $old->id, 'expected_active_semester_id' => $old->id,
+        ] + $this->payload($f))->assertConflict();
+
+        $old->delete();
+        $this->getJson('/api/room-requests/periods')->assertOk()
+            ->assertJsonCount(1)->assertJsonPath('0.id', $old->id);
+        $this->getJson("/api/room-requests?semester_id={$old->id}")->assertOk()
+            ->assertJsonPath('0.id', $requestId)->assertJsonPath('0.status', 'pending')
+            ->assertJsonPath('0.academic_semester.id', $old->id)->assertJsonPath('0.can_cancel', false)
+            ->assertJsonCount(count($this->payload($f)['windows']), '0.windows');
+        $next->update(['is_active' => false]);
+        $this->getJson('/api/room-requests')->assertExactJson([]);
+    }
+
     // RR-08: rooms with open requests or grants cannot be archived.
 
     public function test_a_pending_request_blocks_archiving_its_room(): void

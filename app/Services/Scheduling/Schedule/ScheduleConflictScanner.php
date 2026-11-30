@@ -54,6 +54,19 @@ final class ScheduleConflictScanner
         ));
     }
 
+    /** @param array{int, int} $scheduleIds */
+    public function findPairConflict(int $semesterId, array $scheduleIds, string $rule): ?ScheduleConflictCase
+    {
+        $rows = $this->rows($semesterId, $scheduleIds);
+        foreach ($this->batchConflicts->validate($rows) as $conflict) {
+            if ($conflict->rule === $rule) {
+                return ScheduleConflictCase::fromBatchConflict($conflict, $rows);
+            }
+        }
+
+        return null;
+    }
+
     /**
      * @param  list<ScheduleConflictCase>  $before
      * @param  list<ScheduleConflictCase>  $after
@@ -137,9 +150,10 @@ final class ScheduleConflictScanner
     }
 
     /**
+     * @param  list<int>  $scheduleIds
      * @return array<int, array<string, mixed>>
      */
-    private function rows(int $semesterId): array
+    private function rows(int $semesterId, array $scheduleIds = []): array
     {
         return $this->withAssigningOwner(DB::table('schedules')
             ->leftJoin('courses', 'courses.id', '=', 'schedules.course_id')
@@ -148,6 +162,7 @@ final class ScheduleConflictScanner
             ->leftJoin('faculties', 'faculties.id', '=', 'schedules.faculty_id')
             ->leftJoin('departments as class_departments', 'class_departments.id', '=', 'schedules.department_id')
             ->where('schedules.semester_id', $semesterId)
+            ->when($scheduleIds !== [], fn ($query) => $query->whereIn('schedules.id', $scheduleIds))
             ->whereNull('schedules.deleted_at')
             ->orderBy('schedules.id')
             ->get([

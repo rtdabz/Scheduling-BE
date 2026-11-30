@@ -947,6 +947,36 @@ class ScheduleConflictResolutionTest extends TestCase
             ->assertOk()->assertJsonPath('options', []);
     }
 
+    public function test_conflict_review_requires_an_open_conflict_and_attributes_it_to_a_visible_meeting(): void
+    {
+        $f = $this->fixture();
+        $peer = Departments::create(['department_name' => 'Peer department', 'department_code' => 'PEER']);
+        $unrelated = Departments::create(['department_name' => 'Unrelated department', 'department_code' => 'OUT']);
+        $left = $this->schedule($f);
+        $right = $this->schedule($f, [
+            'department_id' => $peer->id, 'course_id' => $f['otherCourse']->id,
+        ]);
+        $url = "/api/conflicts/room_conflict:{$left->id}:{$right->id}/review";
+        $asDean = fn (Departments $department) => $this->actingAs($this->grantCapabilities(
+            User::factory()->create(['role' => 'dean', 'department_id' => $department->id]), ['schedule.view'],
+        ));
+
+        $asDean($unrelated)->postJson($url)->assertForbidden();
+        $asDean($peer)->postJson($url)->assertOk();
+        $right->update(['day' => 'Friday']);
+        $this->postJson($url)->assertNotFound();
+        $right->delete();
+        $this->postJson($url)->assertNotFound();
+
+        $logs = DB::table('scheduling_audit_logs')->where('action', 'conflict_reviewed')->get();
+        $this->assertCount(1, $logs);
+        $this->assertSame($peer->id, (int) $logs[0]->department_id);
+        $this->assertSame($f['semester']->id, (int) $logs[0]->semester_id);
+        $this->assertSame([$left->id, $right->id], array_values(array_intersect_key(
+            json_decode($logs[0]->metadata, true), array_flip(['schedule_id', 'other_schedule_id']),
+        )));
+    }
+
     /** @return array{array, Schedule, Schedule, Schedule, string} */
     private function linkedConflict(bool $onGrid = false): array
     {

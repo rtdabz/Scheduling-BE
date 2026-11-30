@@ -14,6 +14,39 @@ class SystemNotificationReadIntegrityTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_unread_and_cursor_pages_keep_the_badge_and_audience_correct(): void
+    {
+        $department = Departments::create(['department_code' => 'PG', 'department_name' => 'Pagination']);
+        $user = User::factory()->create(['role' => 'dean', 'department_id' => $department->id]);
+        $other = User::factory()->create(['role' => 'secretary', 'department_id' => $department->id]);
+        $now = now();
+        $add = fn (array $overrides = []): int => DB::table('system_notifications')->insertGetId(array_replace([
+            'user_id' => $user->id, 'department_id' => $department->id,
+            'type' => 'schedule_submitted', 'title' => 'Review', 'message' => 'Ready', 'created_at' => $now,
+        ], $overrides));
+        $legacy = $add(['created_at' => null]);
+        $older = $add();
+        $latest = $add();
+        for ($i = 0; $i < 8; $i++) {
+            $add(['read_at' => $now]);
+        }
+        $unrelated = $add(['user_id' => $other->id]);
+
+        $this->actingAs($user)->getJson('/api/notifications?limit=8')->assertOk()
+            ->assertJsonCount(8, 'data')->assertJsonPath('unread_count', 3)->assertJsonMissing(['id' => $latest]);
+        $firstPage = $this->getJson('/api/notifications?unread_only=1&limit=2')->assertOk()
+            ->assertJsonPath('data.0.id', $latest)->assertJsonPath('data.1.id', $older);
+        $arrival = $add();
+        $this->getJson('/api/notifications?unread_only=1&limit=2&cursor='.urlencode($firstPage->json('next_cursor')))
+            ->assertOk()->assertJsonCount(1, 'data')->assertJsonPath('data.0.id', $legacy)
+            ->assertJsonPath('next_cursor', null)->assertJsonPath('unread_count', 4)->assertJsonMissing(['id' => $arrival]);
+        $this->getJson('/api/notifications?cursor=e30')->assertUnprocessable();
+
+        $this->patchJson('/api/notifications/read-all')->assertOk();
+        $this->getJson('/api/notifications?unread_only=1')->assertOk()->assertJsonPath('data', [])->assertJsonPath('unread_count', 0);
+        $this->assertDatabaseHas('system_notifications', ['id' => $unrelated, 'read_at' => null]);
+    }
+
     public function test_single_and_bulk_reads_preserve_user_system_and_legacy_actor_evidence(): void
     {
         $department = Departments::create(['department_code' => 'READ', 'department_name' => 'Read checks']);

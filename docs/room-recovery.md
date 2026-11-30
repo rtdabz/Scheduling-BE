@@ -30,6 +30,8 @@ GET accepts semester_id and include_schedules. It returns pending_count for the 
 
 Teaching delegation does not transfer responsibility for rooms. A Business Administration class taught by IT remains in Business Administration's room-transfer list and alerts. IT retains its existing schedule visibility for instructor assignment, but its room-transfer list, affected counts, and incident selections only include IT-owned schedules. Existing program and status visibility restrictions still apply.
 
+The default recovery response scopes schedules, cases, counts, and transfers to the unique active semester. When no semester is active, all live room records and counts are empty. The **View history** action reads an explicit semester and shows its cases and submitted transfers, including archived semester labels. Verified historical notification links open the recorded period with editing disabled. Transfer submission and review verify the active semester under the same semester locks as activation.
+
 ## Validation and persistence
 
 - Reuses SchedulingSnapshotRepository with all unchanged occupancy retained, AvailableSlotFinder, PlacementGroupValidator, BatchConflictValidator, and final RuleEngine validation.

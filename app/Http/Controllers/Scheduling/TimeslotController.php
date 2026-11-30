@@ -10,9 +10,12 @@ use App\Support\ApiCache;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Validator;
 
 class TimeslotController extends Controller
 {
+    private const DURATION_RULES = ['required', 'integer', 'min:1', 'max:720'];
+
     public function __construct(private readonly TimeslotService $timeslotService)
     {
     }
@@ -71,21 +74,23 @@ class TimeslotController extends Controller
     public function generateSlots(Request $request): JsonResponse
     {
         $validated = $request->validate([
-            'duration_minutes' => ['required', 'integer', 'min:1', 'max:720'],
+            'duration_minutes' => self::DURATION_RULES,
         ]);
 
         return response()->json([
             'duration_minutes' => (int) $validated['duration_minutes'],
-            'slots' => $this->getAvailableSlots((int) $validated['duration_minutes']),
+            'slots' => $this->timeslotService->generateStartTimes((int) $validated['duration_minutes']),
         ]);
     }
 
     /**
      * @return array<int, string>
      */
-    public function getAvailableSlots(int $duration): array
+    public function getAvailableSlots(string $duration): array
     {
-        return $this->timeslotService->generateStartTimes($duration);
+        Validator::validate(['duration_minutes' => $duration], ['duration_minutes' => self::DURATION_RULES]);
+
+        return $this->timeslotService->generateStartTimes((int) $duration);
     }
 
     private function toDatabaseTime(string $time): string

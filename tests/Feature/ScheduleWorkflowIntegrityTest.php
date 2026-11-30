@@ -8,10 +8,12 @@ use App\Models\Departments;
 use App\Models\Program;
 use App\Models\Rooms;
 use App\Models\Schedule;
+use App\Models\ScheduleSplit;
 use App\Models\Sections;
 use App\Models\Semester;
 use App\Models\User;
 use App\Services\Scheduling\Support\SchedulingPolicy;
+use App\Services\Scheduling\Lock\SchedulingScopeLock;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\TestCase;
@@ -242,6 +244,73 @@ class ScheduleWorkflowIntegrityTest extends TestCase
 
         $this->assertDatabaseMissing('schedules', ['id' => $first->id]);
         $this->assertDatabaseMissing('schedules', ['id' => $second->id]);
+    }
+
+    public function test_partial_generation_only_replaces_selected_courses_in_a_section_without_new_meetings(): void
+    {
+        $f = $this->fixture();
+        $secondSection = $f['section']->replicate()->fill(['section_name' => 'A2']);
+        $secondSection->save();
+        $selected = $this->schedule($f, $f['courseA'], ['section_id' => $secondSection->id]);
+        $excluded = $this->schedule($f, $f['courseB'], ['section_id' => $secondSection->id, 'day' => 'Tuesday']);
+        $payload = [
+            'operations' => [$this->creationPayload($f)],
+            'delete_ids' => [],
+            'replace_section_ids' => [$f['section']->id, $secondSection->id],
+            'replace_semester_id' => $f['semester']->id,
+        ];
+
+        $this->actingAs($f['user'])->postJson('/api/schedules/batch', $payload + [
+            'replace_courses' => [['section_id' => $secondSection->id, 'course_id' => $f['courseA']->id]],
+        ])->assertOk()->assertJsonPath('deleted_schedule_ids', [$selected->id]);
+        $this->assertDatabaseMissing('schedules', ['id' => $selected->id]);
+        $this->assertDatabaseHas('schedules', ['id' => $excluded->id, 'status' => 'draft']);
+    }
+
+    public function test_a_batch_refuses_a_meeting_that_enters_review_before_it_takes_the_write_lock(): void
+    {
+        $f = $this->fixture();
+        $row = $this->schedule($f, $f['courseA']);
+        $this->app->instance(SchedulingScopeLock::class, new class ($row->id) implements SchedulingScopeLock
+        {
+            public function __construct(private readonly int $scheduleId) {}
+
+            public function execute(array $semesterIds, callable $callback): mixed
+            {
+                Schedule::whereKey($this->scheduleId)->update(['status' => 'submitted']);
+
+                return $callback();
+            }
+        });
+
+        $this->actingAs($f['user'])->postJson('/api/schedules/batch', ['delete_ids' => [$row->id]])->assertUnprocessable();
+        $row->update(['status' => 'draft']);
+        $this->postJson('/api/schedules/batch', ['operations' => [['id' => $row->id, 'day' => 'Thursday']]])->assertUnprocessable();
+        $this->assertDatabaseHas('schedules', ['id' => $row->id, 'status' => 'submitted', 'day' => 'Monday']);
+    }
+
+    public function test_plotting_writes_reject_the_outgoing_term_even_without_an_expected_semester(): void
+    {
+        $f = $this->fixture();
+        $payload = $this->creationPayload($f);
+        $row = $this->schedule($f, $f['courseA']);
+        $split = ScheduleSplit::create(['schedule_id' => $row->id, 'split_group_id' => 'split-test', 'meeting_index' => 1, 'meeting_type' => 'lecture']);
+        Semester::create(['academic_year' => '2026-2027', 'semester' => '2nd', 'is_active' => true, 'is_enabled' => true]);
+
+        $this->actingAs($f['user'])->postJson('/api/schedules', $payload)->assertConflict();
+        $this->postJson('/api/schedules/batch', ['operations' => [$payload]])->assertConflict();
+        $this->postJson('/api/schedules/batch', ['delete_ids' => [$row->id]])->assertConflict();
+        $this->patchJson("/api/schedules/{$row->id}", ['day' => 'Thursday'])->assertConflict();
+        $this->deleteJson("/api/schedules/{$row->id}")->assertConflict();
+        $this->patchJson("/api/schedule-splits/{$split->id}", ['meeting_index' => 2])->assertConflict();
+        $this->deleteJson("/api/schedule-splits/{$split->id}")->assertConflict();
+        $this->assertDatabaseHas('schedules', ['id' => $row->id, 'day' => 'Monday', 'status' => 'draft']);
+        $this->assertDatabaseHas('schedule_splits', ['id' => $split->id, 'meeting_index' => 1]);
+
+        $split->forceDelete();
+        $f['semester']->refresh()->update(['is_active' => true]);
+        $this->patchJson("/api/schedules/{$row->id}", ['day' => 'Thursday', 'expected_active_semester_id' => $f['semester']->id])
+            ->assertOk()->assertJsonPath('day', 'Thursday');
     }
 
     private function fixture(): array

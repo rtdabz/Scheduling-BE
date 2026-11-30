@@ -19,11 +19,11 @@ class RoomRecoveryCase extends Model
 
     public function room()
     {
-        return $this->belongsTo(Rooms::class);
+        return $this->belongsTo(Rooms::class)->withTrashed();
     }
 
     public function semester()
     {
-        return $this->belongsTo(Semester::class);
+        return $this->belongsTo(Semester::class)->withTrashed();
     }
 }

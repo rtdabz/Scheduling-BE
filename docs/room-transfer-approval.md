@@ -27,13 +27,15 @@ Room Transfer follows **Secretary or Director → Dean → VPAA → applied sche
 
 | Endpoint | Authorization / result |
 | --- | --- |
-| `GET /api/room-recovery/transfers` | `schedule.view`; scoped pending/approved/rejected requests, department ID, Dean review time, and physical before/after details with meeting mode |
+| `GET /api/room-recovery/transfers` | `schedule.view`. Defaults to the active semester. An explicit `semester_id` selects history and `plan_id` resolves one record for a notification link. Existing department, program, and review-stage restrictions apply. |
 | `POST /api/room-recovery/plans/{plan}/submit` | Secretary or Director (`role:secretary,director`) plus `schedule.update`; creator-owned plan and existing ownership/program checks; body `group_keys`; returns `pending_dean`, `applied=false` |
 | `POST /api/room-recovery/plans/{plan}/apply` | Compatibility alias for submission; cannot apply changes directly |
 | `POST /api/room-recovery/plans/{plan}/approve` | Department Dean plus `schedule.approve_dean` forwards to VPAA; VPAA plus `schedule.approve_vpaa` applies the stored selection after Dean approval |
 | `POST /api/room-recovery/plans/{plan}/reject` | Role, department and stage checks as above; body `reason` (nonblank, maximum 1,000 characters) |
 
 `GET /api/room-recovery` additionally returns requests for its selected semester and `pending_transfer_id` / `pending_transfer_status` on pending schedule rows. `pending_count` continues to count unresolved room problems, including those awaiting either approval.
+
+Inactive transfers remain available in **Room reassignment history** with their original period and decision details. Actions on an outgoing period return a refresh-required conflict. Reactivating that period brings its pending work back into the live queue, where the existing checks revalidate it before a decision.
 
 ## Deployment and verification
 
