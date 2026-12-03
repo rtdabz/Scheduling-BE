@@ -52,8 +52,8 @@ final class ArchiveCatalog
         'users' => ['id', 'name', 'first_name', 'middle_initial', 'last_name', 'suffix', 'honorific_prefix', 'credentials', 'username', 'email', 'role', 'is_active', 'department_id', 'program_id', 'last_login_at', 'created_at', 'deleted_at'],
         'departments' => ['id', 'department_name', 'department_code', 'created_at', 'deleted_at'],
         'programs' => ['id', 'department_id', 'major', 'code', 'name', 'created_at', 'deleted_at'],
-        'rooms' => ['id', 'room_code', 'building', 'room_type', 'allow_lecture_usage', 'status', 'department_id', 'home_program_id', 'created_at', 'deleted_at'],
-        'buildings' => ['id', 'room_code', 'building', 'room_type', 'allow_lecture_usage', 'status', 'department_id', 'home_program_id', 'created_at', 'deleted_at'],
+        'rooms' => ['id', 'room_code', 'building', 'building_key', 'room_type', 'allow_lecture_usage', 'status', 'department_id', 'home_program_id', 'created_at', 'deleted_at'],
+        'buildings' => ['id', 'room_code', 'building', 'building_key', 'room_type', 'allow_lecture_usage', 'status', 'department_id', 'home_program_id', 'created_at', 'deleted_at'],
         'faculties' => ['id', 'user_id', 'first_name', 'middle_name', 'last_name', 'suffix', 'honorific_prefix', 'credentials', 'employment_type', 'max_units', 'department_id', 'program_id', 'status', 'created_at', 'deleted_at'],
         'designations' => ['id', 'parent_id', 'name', 'code', 'deload_units', 'status', 'created_at', 'deleted_at'],
         'courses' => ['id', 'course_code', 'course_name', 'units', 'year_level', 'semester', 'department_id', 'teaching_department_id', 'teaching_program_id', 'teaching_source_program_id', 'program_id', 'status', 'created_at', 'deleted_at'],
@@ -81,7 +81,7 @@ final class ArchiveCatalog
     {
         $modelClass = self::modelClass($type);
 
-        return $modelClass === null ? null : $modelClass::withTrashed()->select(self::DISPLAY_COLUMNS[$type])->find($id);
+        return $modelClass === null ? null : $modelClass::withTrashed()->select([...self::DISPLAY_COLUMNS[$type], 'archive_audit_log_id'])->find($id);
     }
 
     /**
@@ -296,7 +296,7 @@ final class ArchiveCatalog
             'context' => $this->context($type, $record),
             'status' => $this->status($type, $record),
             'deleted_at' => ($type === 'buildings'
-                ? $this->archivedBuildingRooms($record)->max('deleted_at')
+                ? $this->lastArchivedBuildingRoom($record)?->deleted_at
                 : $record->getAttribute('deleted_at'))?->toIso8601String(),
             'restore' => [
                 'state' => $blockers !== [] ? 'blocked' : 'clear',
@@ -333,13 +333,30 @@ final class ArchiveCatalog
      */
     public function buildingRooms(Model $room): Collection
     {
-        $building = $room->getAttribute('building');
-        if ($building === null) {
+        $key = $room->getAttribute('building_key');
+        if ($key === null) {
             return collect([$room]);
         }
 
-        return $this->lookups['building-rooms'][Rooms::buildingKey($building)]
-            ??= Rooms::inBuilding($building, withTrashed: true)->sortBy('room_code', SORT_NATURAL | SORT_FLAG_CASE)->values();
+        $this->loadBuildingRooms(collect([$room]));
+
+        return $this->lookups['building-rooms'][$key];
+    }
+
+    /** @param Collection<int, Model> $buildings */
+    public function loadBuildingRooms(Collection $buildings): void
+    {
+        $keys = $buildings->pluck('building_key')->filter(fn ($key) => $key !== null)->unique()
+            ->reject(fn (string $key): bool => isset($this->lookups['building-rooms'][$key]));
+        if ($keys->isEmpty()) {
+            return;
+        }
+
+        $groups = Rooms::withTrashed()->whereIn('building_key', $keys->all())
+            ->get([...self::DISPLAY_COLUMNS['rooms'], 'archive_audit_log_id'])->groupBy('building_key');
+        foreach ($keys as $key) {
+            $this->lookups['building-rooms'][$key] = $groups->get($key, collect())->sortBy('room_code', SORT_NATURAL | SORT_FLAG_CASE)->values();
+        }
     }
 
     /** @return Collection<int, Rooms> */
@@ -351,8 +368,17 @@ final class ArchiveCatalog
     /** A building is archived only while none of its rooms are live. */
     public function buildingArchived(Model $room): bool
     {
-        return $room->getAttribute('building') !== null
-            && $this->buildingRooms($room)->every(fn (Rooms $row): bool => $row->trashed());
+        $rooms = $this->buildingRooms($room);
+
+        return $room->getAttribute('building_key') !== null
+            && $rooms->isNotEmpty() && $rooms->every(fn (Rooms $row): bool => $row->trashed());
+    }
+
+    public function lastArchivedBuildingRoom(Model $room): ?Rooms
+    {
+        return $this->archivedBuildingRooms($room)->sortBy([
+            ['deleted_at', 'desc'], ['archive_audit_log_id', 'desc'], ['id', 'desc'],
+        ])->first();
     }
 
     private function roomCount(Model $room): string

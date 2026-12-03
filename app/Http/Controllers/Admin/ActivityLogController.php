@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Admin;
 use App\Http\Controllers\Controller;
 use App\Models\AuthenticationAuditLog;
 use App\Models\SchedulingAuditLog;
+use App\Support\ActorIdentity;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -62,7 +63,7 @@ class ActivityLogController extends Controller
         $status = $validated['status'] ?? null;
         $search = isset($validated['search']) ? mb_strtolower(trim($validated['search'])) : null;
 
-        // Scan every matching source in bounded chunks; never truncate before normalization/filtering.
+        // Exact totals and actor facets still need all matches. Scan projected rows without Eloquent hydration.
         $scheduling = SchedulingAuditLog::query()
             ->when($from, fn ($q) => $q->where('created_at', '>=', $from))
             ->when($to, fn ($q) => $q->where('created_at', '<=', $to))
@@ -70,16 +71,20 @@ class ActivityLogController extends Controller
             ->when($validated['department_id'] ?? null, fn ($q, $id) => $q->where('department_id', $id))
             ->when($validated['semester_id'] ?? null, fn ($q, $id) => $q->where('semester_id', $id))
             ->when($event, fn ($q, $ev) => $this->applyEventFilter($q, $ev, 'action'))
-            ->lazyById(500)
-            ->map(fn (SchedulingAuditLog $log) => $this->schedulingEntry($log));
+            ->toBase()
+            ->select('id', 'user_id', 'action', 'metadata', 'created_at', 'department_id', 'semester_id', 'history_version_id', 'schedule_recommendation_id', 'section_id')
+            ->lazyById(1000)
+            ->map(fn (object $log) => $this->schedulingEntry($log));
 
         $authentication = AuthenticationAuditLog::query()
             ->when(($validated['semester_id'] ?? null) !== null, fn ($q) => $q->whereRaw('1 = 0'))
             ->when($from, fn ($q) => $q->where('created_at', '>=', $from))
             ->when($to, fn ($q) => $q->where('created_at', '<=', $to))
             ->when($event, fn ($q, $ev) => $this->applyEventFilter($q, $ev, 'event'))
-            ->lazyById(500)
-            ->map(fn (AuthenticationAuditLog $log) => $this->authenticationEntry($log));
+            ->toBase()
+            ->select('id', 'actor_user_id', 'subject_user_id', 'event', 'metadata', 'created_at', 'ip_address', 'user_agent')
+            ->lazyById(1000)
+            ->map(fn (object $log) => $this->authenticationEntry($log));
 
         $departmentId = $validated['department_id'] ?? null;
         $semesterId = $validated['semester_id'] ?? null;
@@ -92,13 +97,26 @@ class ActivityLogController extends Controller
         $summary = ['approved' => 0, 'returned' => 0, 'rejected' => 0, 'failed' => 0];
         $actorsInResult = [];
         $actorFacets = [];
+        $lastStamp = null;
+        $timestamp = null;
+        $sortTime = null;
         foreach ($scheduling->concat($authentication) as $entry) {
             if (($category && ! $this->categoryMatchesAlias($category, $entry['category'], $entry['event']))
                 || ($event && ! $this->eventMatchesAlias($event, $entry['event']))
                 || ($departmentId && (int) $entry['department_id'] !== (int) $departmentId)
                 || ($semesterId && (int) $entry['semester_id'] !== (int) $semesterId)
-                || ($status && $entry['status'] !== $status)
-                || ($search && ! str_contains($this->searchText($entry), $search))) {
+                || ($status && $entry['status'] !== $status)) {
+                continue;
+            }
+
+            if ($timestamp === null || $lastStamp !== $entry['occurred_at']) {
+                $lastStamp = $entry['occurred_at'];
+                $occurredAt = Carbon::parse($lastStamp);
+                $timestamp = $occurredAt->toISOString();
+                $sortTime = $occurredAt->format('U.u');
+            }
+            $entry['occurred_at'] = $timestamp;
+            if ($search && ! str_contains($this->searchText($entry), $search)) {
                 continue;
             }
 
@@ -123,7 +141,7 @@ class ActivityLogController extends Controller
             if ($entryActorId !== null) {
                 $actorsInResult[$entryActorId] = true;
             }
-            $latest->insert([$entry['occurred_at']->format('U.u'), $entry['source'], (int) substr(strrchr($entry['id'], ':'), 1), $entry]);
+            $latest->insert([$sortTime, $entry['source'], (int) substr(strrchr($entry['id'], ':'), 1), $entry]);
             if ($latest->count() > $keep) {
                 $latest->extract();
             }
@@ -143,7 +161,7 @@ class ActivityLogController extends Controller
                     $actor = $entry['actor'];
                     fputcsv($output, array_map([$this, 'csvCell'], [
                         $entry['id'],
-                        $entry['occurred_at']->toISOString(),
+                        $entry['occurred_at'],
                         $entry['category'],
                         $entry['event'],
                         $entry['status'],
@@ -162,11 +180,7 @@ class ActivityLogController extends Controller
             }, 'vpaa-activity-log-'.now()->format('Y-m-d-His').'.csv', ['Content-Type' => 'text/csv']);
         }
 
-        $data = $entries->slice(($page - 1) * $perPage, $perPage)->map(function (array $entry) {
-            $entry['occurred_at'] = $entry['occurred_at']->toISOString();
-
-            return $entry;
-        })->values();
+        $data = $entries->slice(($page - 1) * $perPage, $perPage)->values();
 
         return response()->json([
             'data' => $data,
@@ -206,9 +220,17 @@ class ActivityLogController extends Controller
         return is_string($value) && $value !== '' && in_array($value[0], ['=', '+', '-', '@', "\t", "\r"], true) ? "'".$value : $value;
     }
 
-    private function schedulingEntry(SchedulingAuditLog $log): array
+    private function decodeMetadata(?string $value): array
     {
-        $metadata = $log->metadata ?? [];
+        $decoded = $value === null ? null : json_decode($value, true);
+
+        return is_array($decoded) ? $decoded : [];
+    }
+
+    private function schedulingEntry(object $log): array
+    {
+        $metadata = $this->decodeMetadata($log->metadata);
+        $actor = ActorIdentity::recorded($metadata, $log->user_id);
         $isSemesterTransition = in_array($log->action, ['semester_activated', 'semester_ended'], true);
         $category = $this->archiveCategory($log->action, $metadata) ?? $this->schedulingCategory($log->action);
         if ($log->history_version_id === null && ! $isSemesterTransition && $category !== 'reports') {
@@ -222,7 +244,7 @@ class ActivityLogController extends Controller
             'event' => $log->action,
             'status' => $this->status($log->action),
             'occurred_at' => $log->created_at,
-            'actor' => $log->recorded_actor,
+            'actor' => $actor,
             'actor_type' => $metadata['_actor_type'] ?? 'unknown',
             'department_id' => $log->department_id,
             'semester_id' => $log->semester_id,
@@ -247,12 +269,12 @@ class ActivityLogController extends Controller
         return in_array($action, self::ARCHIVE_EVENTS, true) ? (self::ARCHIVE_TARGETS[$metadata['type'] ?? ''][1] ?? null) : null;
     }
 
-    private function authenticationEntry(AuthenticationAuditLog $log): array
+    private function authenticationEntry(object $log): array
     {
-        $metadata = $log->metadata ?? [];
+        $metadata = $this->decodeMetadata($log->metadata);
         $subjectSnapshot = $metadata['_subject'] ?? null;
         $isInstitutional = in_array($log->event, ['department_created', 'department_updated', 'program_created', 'program_updated', 'room_created', 'room_updated', 'instructor_created', 'instructor_updated', 'designation_updated'], true);
-        $actor = $log->recorded_actor;
+        $actor = ActorIdentity::authenticationFrom($metadata, $log->event, $log->actor_user_id);
 
         $category = 'account_access';
         if ($isInstitutional) {

@@ -17,7 +17,7 @@ use Tests\TestCase;
 
 /**
  * Employment type supplies default availability (full-time Mon-Fri
- * 7:00 AM-8:30 PM; part-time Mon-Fri 5:00-8:30 PM and Saturday 7:00 AM-8:30 PM).
+ * 7:00 AM-8:30 PM; part-time Mon-Fri 5:30-8:30 PM and Saturday 7:00 AM-8:30 PM).
  * Added windows extend the default; classes outside the combined hours are
  * refused on every assignment route.
  */
@@ -27,8 +27,7 @@ class FacultyDefaultAvailabilityTest extends TestCase
 
     public function test_defaults_by_employment_type(): void
     {
-        $inside = fn (string $type, string $day, string $start, string $end): bool =>
-            ! InstructorAvailabilityRule::outsideAvailability($type, [], $day, $start, $end);
+        $inside = fn (string $type, string $day, string $start, string $end): bool => ! InstructorAvailabilityRule::outsideAvailability($type, [], $day, $start, $end);
 
         $this->assertTrue($inside('full-time', 'Monday', '07:00', '08:30'));
         $this->assertTrue($inside('full-time', 'Friday', '16:00', '19:00'));
@@ -65,7 +64,8 @@ class FacultyDefaultAvailabilityTest extends TestCase
         $this->actingAs($fixture['user'])
             ->patchJson($url, ['faculty_id' => $fixture['faculty']->id])
             ->assertStatus(422)
-            ->assertJsonPath('violations.0.rule', 'part_time_faculty_availability');
+            ->assertJsonPath('violations.0.rule', 'part_time_faculty_availability')
+            ->assertJsonPath('violations.0.schedule_id', $class->id);
         $this->assertDatabaseHas('schedules', ['id' => $class->id, 'faculty_id' => null]);
 
         $this->putJson("/api/faculties/{$fixture['faculty']->id}/availabilities", [
@@ -89,9 +89,52 @@ class FacultyDefaultAvailabilityTest extends TestCase
             ->assertJsonPath('violations.0.rule', 'part_time_faculty_availability');
 
         $evening = $this->schedule($fixture, ['start_time' => '16:00', 'end_time' => '19:00']);
+        $this->putJson("/api/faculties/{$fixture['faculty']->id}/availabilities", [
+            'availabilities' => [['day_index' => 5, 'start_time' => '08:00', 'end_time' => '11:00']],
+        ])->assertOk();
         $this->patchJson('/api/schedules/batch-faculty', [
             'assignments' => [['schedule_ids' => [$evening->id], 'faculty_id' => $fixture['faculty']->id]],
         ])->assertOk();
+        $this->assertDatabaseHas('schedules', ['id' => $saturday->id, 'faculty_id' => $fixture['faculty']->id]);
+    }
+
+    public function test_stale_editor_cannot_replace_the_latest_added_windows(): void
+    {
+        $fixture = $this->fixture('part-time');
+        $url = "/api/faculties/{$fixture['faculty']->id}/availabilities";
+        $this->actingAs($fixture['user']);
+        $revision = $this->getJson($url)->assertOk()->json('availability_revision');
+        $monday = ['day_index' => 0, 'start_time' => '08:00', 'end_time' => '10:00'];
+        $tuesday = ['day_index' => 1, 'start_time' => '08:00', 'end_time' => '10:00'];
+
+        $saved = $this->putJson($url, ['expected_revision' => $revision, 'availabilities' => [$monday]])->assertOk();
+        $latest = $saved->json('availability_revision');
+        $this->assertNotSame($revision, $latest);
+        $this->putJson($url, ['expected_revision' => $revision, 'availabilities' => [$tuesday]])
+            ->assertConflict()
+            ->assertJsonPath('current_availability.availability_revision', $latest)
+            ->assertJsonPath('current_availability.availabilities.0.day_label', 'Monday');
+        $this->getJson($url)->assertOk()->assertJsonCount(1, 'availabilities');
+
+        $merged = $this->putJson($url, ['expected_revision' => $latest, 'availabilities' => [$monday, $tuesday]])
+            ->assertOk()
+            ->assertJsonCount(2, 'availabilities');
+        $this->putJson($url, ['expected_revision' => $merged->json('availability_revision'), 'availabilities' => [$tuesday, $monday]])
+            ->assertOk()
+            ->assertJsonPath('availability_revision', $merged->json('availability_revision'))
+            ->assertJsonPath('availabilities', $merged->json('availabilities'));
+    }
+
+    public function test_existing_availability_conflict_does_not_block_adding_an_unrelated_window(): void
+    {
+        $fixture = $this->fixture('part-time');
+        $class = $this->schedule($fixture, ['start_time' => '08:00', 'end_time' => '11:00', 'faculty_id' => $fixture['faculty']->id]);
+
+        $this->actingAs($fixture['user'])->putJson("/api/faculties/{$fixture['faculty']->id}/availabilities", [
+            'availabilities' => [['day_index' => 1, 'start_time' => '08:00', 'end_time' => '11:00']],
+        ])->assertOk()
+            ->assertJsonPath('availabilities.0.day_label', 'Tuesday')
+            ->assertJsonPath('existing_conflicts.0.schedule_id', $class->id);
     }
 
     public function test_windows_may_not_overlap_the_default_or_each_other(): void

@@ -12,6 +12,7 @@ use App\Models\Sections;
 use App\Models\Semester;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\TestCase;
 
@@ -58,6 +59,39 @@ class GanttScheduleVisibilityTest extends TestCase
         }
 
         return $cases;
+    }
+
+    public function test_master_calendar_can_read_more_than_two_thousand_published_meetings_in_scope(): void
+    {
+        $fixture = $this->fixture('vpaa');
+        $other = Departments::create(['department_name' => 'Other Department', 'department_code' => 'OTH']);
+        $previous = Semester::create(['academic_year' => '2025-2026', 'semester' => '1st', 'is_active' => false, 'is_enabled' => true]);
+        $template = (array) DB::table('schedules')->find($fixture['approvedIds'][0]);
+        unset($template['id']);
+        foreach ([500, 500, 500, 500, 49] as $count) {
+            DB::table('schedules')->insert(array_fill(0, $count, $template));
+        }
+        $otherId = DB::table('schedules')->insertGetId(array_replace($template, ['department_id' => $other->id]));
+        DB::table('schedules')->insert([
+            array_replace($template, ['semester_id' => $previous->id]),
+            array_replace($template, ['status' => 'submitted']),
+        ]);
+
+        $this->actingAs($fixture['user']);
+        $base = '/api/schedules?view=gantt&paginate=1&with_signatories=1&per_page=1000&semester_id='.$fixture['semester']->id;
+        $first = $this->getJson($base)->assertOk()->assertJsonCount(1000, 'data');
+        $first->assertJsonPath('data.0.id', $otherId);
+
+        $url = $base.'&department_id='.$fixture['department']->id;
+        $first = $this->getJson($url)->assertOk()->assertJsonCount(1000, 'data');
+        $second = $this->getJson($url.'&cursor='.urlencode($first->json('next_cursor')))->assertOk()->assertJsonCount(1000, 'data');
+        $last = $this->getJson($url.'&cursor='.urlencode($second->json('next_cursor')))->assertOk()
+            ->assertJsonCount(53, 'data')->assertJsonPath('next_cursor', null);
+        $ids = collect([$first, $second, $last])->flatMap(fn ($page) => array_column($page->json('data'), 'id'))->all();
+        $this->assertCount(2053, array_unique($ids));
+        $this->assertNotContains($otherId, $ids);
+        $this->assertSame($fixture['approvedIds'][0], end($ids));
+        $last->assertJsonPath('data.52.section.program.code', 'BSGT');
     }
 
     public static function publishedViews(): array

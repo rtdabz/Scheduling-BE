@@ -275,8 +275,8 @@ final class ValidateGenerationConfiguration
                 $recommendations[] = $this->disableSplitRecommendation($configuration, $course, 'disable_minor_split');
             }
 
-            if ($configuration->isHybrid && $mode === 'field') {
-                $violations[] = $this->violation('hybrid_mode', 'Field delivery cannot be combined with Hybrid generation.', $this->courseContext($course));
+            if ($mode === 'field' && ($isLectureLabSplit || $isHybridSplit)) {
+                $violations[] = $this->violation('hybrid_mode', 'Choose Regular configuration for Field delivery.', $this->courseContext($course));
             }
 
             if ($mode === 'online'
@@ -285,15 +285,6 @@ final class ValidateGenerationConfiguration
                 $violations[] = $this->violation(
                     'room_type_match',
                     'This course cannot be generated as an online-only meeting.',
-                    $this->courseContext($course),
-                );
-                $recommendations[] = $this->deliveryModeRecommendation($configuration, $course, 'automatic');
-            }
-
-            if ($mode === 'field' && ! SchedulingPolicy::isFieldSchedulingEligible($course)) {
-                $violations[] = $this->violation(
-                    'room_type_match',
-                    SchedulingPolicy::LABORATORY_FIELD_MESSAGE,
                     $this->courseContext($course),
                 );
                 $recommendations[] = $this->deliveryModeRecommendation($configuration, $course, 'automatic');
@@ -490,7 +481,7 @@ final class ValidateGenerationConfiguration
             }
 
             $mode = $configuration->deliveryModesByCourseId[$courseId] ?? $configuration->deliveryMode;
-            if ($mode === 'online' || SchedulingConstraintPredicates::isFieldCourse($course, $snapshot->fieldCourseCodes)) {
+            if (in_array($mode, ['online', 'field'], true) || SchedulingConstraintPredicates::isFieldCourse($course, $snapshot->fieldCourseCodes)) {
                 continue;
             }
 

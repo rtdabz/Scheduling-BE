@@ -7,7 +7,6 @@ use App\Models\Curriculum;
 use App\Models\Departments;
 use App\Models\Program;
 use App\Models\Rooms;
-use App\Models\Schedule;
 use App\Models\Sections;
 use App\Models\Semester;
 use App\Models\User;
@@ -34,7 +33,7 @@ class LaboratoryFieldPlacementTest extends TestCase
     }
 
     #[DataProvider('laboratoryCourses')]
-    public function test_laboratory_requirements_cannot_be_replaced_by_field_placement(string $category, int $lecture, int $lab, bool $legacyField, bool $integrated): void
+    public function test_regular_laboratory_placement_can_use_field_without_reclassifying_the_course(string $category, int $lecture, int $lab, bool $legacyField, bool $integrated): void
     {
         $department = Departments::create(['department_name' => 'Science', 'department_code' => 'SCI']);
         $program = Program::create(['department_id' => $department->id, 'code' => 'SCI', 'name' => 'Science']);
@@ -57,9 +56,7 @@ class LaboratoryFieldPlacementTest extends TestCase
             ->assertUnprocessable()->assertJsonValidationErrors('room_type_required');
 
         $placement = ['semester_id' => $semester->id, 'department_id' => $department->id, 'section_id' => $section->id, 'course_id' => $course->id, 'day' => 'Monday', 'start_time' => '08:00', 'end_time' => '11:00', 'mode' => 'field', 'room_id' => $field->id];
-        $this->postJson('/api/schedules', $placement)->assertUnprocessable();
-        $this->postJson('/api/schedules/batch', ['operations' => [$placement]])->assertUnprocessable();
-        $this->assertDatabaseCount('schedules', 0);
+        $this->postJson('/api/schedules', [...$placement, 'room_id' => $labRoom->id])->assertUnprocessable();
 
         $snapshot = app(SchedulingSnapshotRepository::class)->capture($semester->id, $department->id, [$section->id], [$course->id]);
         $options = app(AvailableSlotFinder::class)->find(snapshot: $snapshot, sectionId: $section->id, courseId: $course->id, durationSlots: 6, modes: ['on-site', 'field']);
@@ -80,12 +77,28 @@ class LaboratoryFieldPlacementTest extends TestCase
             $room = Rooms::find($row['room_id']);
             $this->assertSame(($row['meeting_type'] ?? null) === 'lecture' ? 'lecture' : 'laboratory', $room?->room_type);
         }
-        $payload['section_configs'][0]['delivery_modes_by_course_id'][$course->id] = 'field';
-        $this->postJson('/api/schedule-recommendations/year-level-preview', $payload)->assertUnprocessable();
+        $this->getJson('/api/scheduling-settings?section_id='.$section->id)
+            ->assertOk()
+            ->assertJsonFragment(['room_code' => 'FIELD', 'room_type' => 'field']);
 
-        $saved = $this->postJson('/api/schedules', [...$placement, 'mode' => 'on-site', 'room_id' => $labRoom->id])->assertCreated();
-        $this->patchJson('/api/schedules/'.$saved->json('id'), ['mode' => 'field', 'room_id' => $field->id])->assertUnprocessable();
-        $this->assertSame('on-site', Schedule::findOrFail($saved->json('id'))->mode);
+        $payload['section_configs'][0]['delivery_modes_by_course_id'][$course->id] = 'field';
+        $payload['section_configs'][0]['preferred_rooms_by_course_id'] = [$course->id => $field->id];
+        if ($integrated) {
+            $this->postJson('/api/schedule-recommendations/year-level-preview', $payload)->assertUnprocessable();
+            $payload['section_configs'][0]['selected_split_session_course_ids'] = [];
+        }
+
+        $preview = $this->postJson('/api/schedule-recommendations/year-level-preview', $payload)
+            ->assertOk()
+            ->assertJsonCount(1, 'schedules')
+            ->assertJsonPath('schedules.0.mode', 'field')
+            ->assertJsonPath('schedules.0.room_id', $field->id);
+        $row = $preview->json('schedules.0');
+        $row['start_time'] = substr($row['start_time'], 0, 5);
+        $row['end_time'] = substr($row['end_time'], 0, 5);
+        $this->postJson('/api/schedules/batch', ['operations' => [$row]])
+            ->assertSuccessful();
+        $this->assertDatabaseHas('schedules', ['course_id' => $course->id, 'mode' => 'field', 'room_id' => $field->id]);
         if ($legacyField) {
             $this->patchJson('/api/courses/'.$course->id, ['course_name' => 'Updated Science'])
                 ->assertOk()->assertJsonPath('room_type_required', 'laboratory');

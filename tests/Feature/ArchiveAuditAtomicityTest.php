@@ -69,6 +69,7 @@ class ArchiveAuditAtomicityTest extends TestCase
         $this->deleteJson("/api/{$type}/{$record->id}")->assertOk();
         $this->assertSoftDeleted($record->getTable(), ['id' => $record->id]);
         $log = SchedulingAuditLog::query()->where('action', 'record_archived')->sole();
+        $this->assertSame((int) $log->id, (int) $record->fresh()->archive_audit_log_id);
         $this->assertSame($actor->id, $log->recorded_actor['id']);
         $this->assertSame('Archiving VPAA', $log->recorded_actor['name']);
         $this->assertSame($type, $log->metadata['type']);

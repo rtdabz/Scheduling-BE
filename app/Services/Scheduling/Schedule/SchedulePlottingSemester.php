@@ -23,6 +23,6 @@ final class SchedulePlottingSemester
     public static function ensureTarget(int $targetSemesterId, int $activeSemesterId): void
     {
         abort_unless($targetSemesterId === $activeSemesterId, 409,
-            'The active semester changed. Refresh Schedule Management before saving.');
+            'The active semester changed. Refresh this page and review the current semester before saving.');
     }
 }

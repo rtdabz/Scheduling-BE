@@ -11,8 +11,12 @@ use App\Models\Rooms;
 use App\Models\Semester;
 use App\Models\User;
 use App\Services\AdministrativeRoleSlots;
+use App\Services\DesignationHierarchy;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Query\JoinClause;
+use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\DB;
 
 /**
  * Known restore preconditions, shared by the archive list, the detail view, and the restore
@@ -20,13 +24,56 @@ use Illuminate\Database\Eloquent\Model;
  */
 final class ArchiveRestoreChecks
 {
-    /** @var array<string, ?Model> */
-    private array $memo = [];
+    private array $duplicates = [];
+
+    private ?Collection $designations = null;
+
+    private ?Collection $roleHolders = null;
 
     public function __construct(
         private readonly ArchiveCatalog $catalog,
         private readonly AdministrativeRoleSlots $roleSlots,
     ) {}
+
+    /** Load the preview checks in batches. Write-side checks use fresh reads under locks. */
+    public function prepare(Collection $records): void
+    {
+        $buildings = $records->get('buildings', collect());
+        $this->catalog->loadBuildingRooms($buildings);
+        $rooms = $records->get('rooms', collect())->concat($buildings->flatMap($this->catalog->archivedBuildingRooms(...)));
+
+        foreach ([
+            ['rooms', $rooms, ['room_code']],
+            ['programs', $records->get('programs', collect()), ['department_id', 'code', 'major']],
+            ['semesters', $records->get('semesters', collect()), ['academic_year', 'semester']],
+            ['designations', $records->get('designations', collect()), ['name', 'parent_id']],
+        ] as [$table, $rows, $columns]) {
+            if ($rows->isEmpty()) {
+                continue;
+            }
+            $this->duplicates[$table] = DB::table($table.' as archived')
+                ->join($table.' as live', function (JoinClause $join) use ($columns): void {
+                    $join->whereNull('live.deleted_at');
+                    foreach ($columns as $column) {
+                        $join->where(fn ($scope) => $scope->whereColumn('live.'.$column, 'archived.'.$column)
+                            ->orWhere(fn ($nulls) => $nulls->whereNull('live.'.$column)->whereNull('archived.'.$column)));
+                    }
+                })
+                ->whereIn('archived.id', $rows->pluck('id')->unique()->all())
+                ->distinct()->pluck('archived.id')->flip();
+        }
+
+        $designations = $records->get('designations', collect());
+        if ($designations->isNotEmpty()) {
+            $this->designations = Designation::withTrashed()->withCount(['children', 'faculties'])
+                ->whereKey($designations->pluck('id')->concat($designations->pluck('parent_id'))->filter()->unique()->all())->get()->keyBy('id');
+        }
+        if ($records->get('users', collect())->whereIn('role', User::SLOT_ROLES)->isNotEmpty()) {
+            $this->roleHolders = User::query()->where('is_active', true)->whereIn('role', User::SLOT_ROLES)
+                ->get(['id', 'name', 'username', 'role', 'department_id', 'program_id'])
+                ->keyBy($this->roleSlot(...));
+        }
+    }
 
     /** @return list<array<string, mixed>> */
     public function blockers(string $type, Model $record, bool $locked = false): array
@@ -41,16 +88,19 @@ final class ArchiveRestoreChecks
             'users' => $this->roleBlocker($record, $locked),
             'designations' => $this->designationBlockers($record, $locked),
             'programs' => $this->liveDuplicate(
+                $record, $locked,
                 Program::query()->where('department_id', $record->getAttribute('department_id'))
                     ->where('code', $record->getAttribute('code'))
                     ->when($record->getAttribute('major') === null, fn ($query) => $query->whereNull('major'), fn ($query) => $query->where('major', $record->getAttribute('major'))),
                 'An active program in this department already uses this code and major. Rename or archive it first.',
             ),
             'rooms' => $this->liveDuplicate(
+                $record, $locked,
                 Rooms::query()->where('room_code', $record->getAttribute('room_code')),
                 'An active room already uses this room code. Rename or archive it first.',
             ),
             'semesters' => $this->liveDuplicate(
+                $record, $locked,
                 Semester::query()->where('academic_year', $record->getAttribute('academic_year'))->where('semester', $record->getAttribute('semester')),
                 'An active semester already covers this academic year and term.',
             ),
@@ -126,7 +176,9 @@ final class ArchiveRestoreChecks
         $programId = $user->getAttribute('program_id') === null ? null : (int) $user->getAttribute('program_id');
         $holder = $locked
             ? $this->roleSlots->lockedHolder($role, $departmentId, $programId, (int) $user->getKey())
-            : User::activeRoleHolder($role, $departmentId, $programId, (int) $user->getKey());
+            : ($this->roleHolders === null
+                ? User::activeRoleHolder($role, $departmentId, $programId, (int) $user->getKey())
+                : $this->roleHolders->get($this->roleSlot($user)));
         if ($holder === null) {
             return [];
         }
@@ -144,26 +196,53 @@ final class ArchiveRestoreChecks
         ]];
     }
 
+    private function roleSlot(Model $user): string
+    {
+        $role = (string) $user->getAttribute('role');
+        $scope = $user->getAttribute($role === 'program_head' ? 'program_id' : 'department_id');
+
+        return implode('/', User::slotRolesFor($role)).':'.$scope;
+    }
+
     /** @return list<array<string, mixed>> */
     private function designationBlockers(Model $designation, bool $locked): array
     {
         $parentId = $designation->getAttribute('parent_id');
-        $parent = $this->archived(Designation::class, $parentId, $locked);
-        if ($parent !== null) {
+        $parent = $parentId === null ? null : $this->designation($parentId, $locked);
+        if ($parent?->trashed()) {
             return [$this->parentBlocker('designations', $parent, 'Restore its parent designation from Archives first.')];
+        }
+        $child = $this->designation((int) $designation->getKey(), $locked);
+        $problem = DesignationHierarchy::parentProblem($parentId, $parent, $child);
+        if ($problem === null && $child?->children_count > 0 && $child->faculties_count > 0) {
+            $problem = 'Clear the instructor assignments from this designation before restoring it as a heading.';
+        }
+        if ($problem !== null) {
+            return [['code' => 'designation_hierarchy', 'message' => $problem]];
         }
 
         return $this->liveDuplicate(
-            Designation::query()->where('name', $designation->getAttribute('name'))
-                ->when($parentId === null, fn ($query) => $query->whereNull('parent_id'), fn ($query) => $query->where('parent_id', $parentId)),
+            $designation, $locked,
+            Designation::query()->withSiblingName($designation->getAttribute('name'), $parentId),
             'A designation with this name already exists here. Rename it first.',
         );
     }
 
     /** @return list<array<string, mixed>> */
-    private function liveDuplicate(Builder $query, string $message): array
+    private function designation(int $id, bool $locked): ?Designation
     {
-        return $query->exists() ? [['code' => 'unique_conflict', 'message' => $message]] : [];
+        return ! $locked && $this->designations !== null
+            ? $this->designations->get($id)
+            : Designation::withTrashed()->withCount(['children', 'faculties'])->find($id);
+    }
+
+    /** @return list<array<string, mixed>> */
+    private function liveDuplicate(Model $record, bool $locked, Builder $query, string $message): array
+    {
+        $ids = $locked ? null : ($this->duplicates[$record->getTable()] ?? null);
+        $duplicate = $ids === null ? $query->exists() : $ids->has($record->getKey());
+
+        return $duplicate ? [['code' => 'unique_conflict', 'message' => $message]] : [];
     }
 
     /** @return array<string, mixed> */
@@ -182,16 +261,12 @@ final class ArchiveRestoreChecks
         if ($id === null) {
             return null;
         }
-        $key = $modelClass.':'.$id;
-        if (! $locked && array_key_exists($key, $this->memo)) {
-            return $this->memo[$key];
+        if (! $locked) {
+            $parent = $this->catalog->referenceData()[$modelClass === Departments::class ? 'departments' : 'programs']->get($id);
+
+            return $parent?->trashed() ? $parent : null;
         }
 
-        $query = $modelClass::onlyTrashed()->whereKey($id);
-        if ($locked) {
-            $query->sharedLock();
-        }
-
-        return $this->memo[$key] = $query->first();
+        return $modelClass::onlyTrashed()->whereKey($id)->sharedLock()->first();
     }
 }

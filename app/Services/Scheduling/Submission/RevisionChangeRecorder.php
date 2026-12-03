@@ -86,26 +86,22 @@ class RevisionChangeRecorder
         );
     }
 
-    public function recordSectionDeleted(Sections $section, ?int $actorUserId): void
+    /** @param  Collection<int, ScheduleSubmission>  $submissions  Newest revision first. */
+    public function recordSectionDeleted(Sections $section, Collection $submissions, ?int $actorUserId): void
     {
-        $submissions = ScheduleSubmission::query()
-            ->whereHas('sections', fn ($query) => $query->where('sections.id', $section->id))
-            ->orderByDesc('revision_number')
-            ->get();
-        if ($submissions->isEmpty()) {
+        $rows = $section->schedules()->with('split')->orderBy('id')->lockForUpdate()->get();
+        if ($submissions->isEmpty() && $rows->whereNotIn('status', Schedule::UNLOCKED_STATUSES)->isEmpty()) {
             return;
         }
 
-        $rows = Schedule::withTrashed()->where('section_id', $section->id)->orderBy('id')->get();
-        $versions = $this->statuses->versionsUnderRevision([(int) $section->id]);
-        $linked = $versions !== [] ? $versions : [(int) $section->id => $submissions->first()];
+        $latest = $submissions->first();
 
         $this->store(
             self::SECTION_DELETED,
-            $this->keyed($rows),
+            $rows->keyBy('id'),
             collect(),
             $actorUserId,
-            $linked,
+            $latest === null ? [] : [(int) $section->id => $latest],
             [
                 'section' => [
                     'id' => (int) $section->id,
@@ -171,8 +167,8 @@ class RevisionChangeRecorder
     }
 
     /**
-     * @param  Collection<int, array>  $before
-     * @param  Collection<int, array>  $after
+     * @param  Collection<int, Schedule|array>  $before
+     * @param  Collection<int, Schedule|array>  $after
      * @param  array<int, ScheduleSubmission>  $versions  Keyed by section id.
      * @param  array<int, array>  $afterNames
      * @param  array<int, array>  $beforeNames
@@ -220,18 +216,19 @@ class RevisionChangeRecorder
             $itemMetadata,
         );
 
-        foreach ($submissions as $submission) {
+        foreach ($submissions->isEmpty() ? [null] : $submissions as $submission) {
+            $sectionIds = $submission === null
+                ? [$summary['section']['id']]
+                : $sectionsBySubmission[(int) $submission->id];
             SchedulingAuditLog::create([
                 'user_id' => $actorUserId,
-                'semester_id' => $submission->semester_id,
-                'department_id' => $submission->department_id,
-                'section_id' => count($sectionsBySubmission[(int) $submission->id] ?? []) === 1
-                    ? $sectionsBySubmission[(int) $submission->id][0]
-                    : null,
-                'schedule_submission_id' => $submission->id,
+                'semester_id' => $submission?->semester_id ?? $semesterId,
+                'department_id' => $submission?->department_id ?? $departmentId,
+                'section_id' => count($sectionIds) === 1 ? $sectionIds[0] : null,
+                'schedule_submission_id' => $submission?->id,
                 'history_version_id' => $version->id,
                 'action' => $action,
-                'metadata' => $summary + ['section_ids' => $sectionsBySubmission[(int) $submission->id] ?? []],
+                'metadata' => $summary + ['section_ids' => $sectionIds],
                 'created_at' => now(),
             ]);
         }

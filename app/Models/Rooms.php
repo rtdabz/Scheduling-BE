@@ -3,13 +3,14 @@
 namespace App\Models;
 
 use Illuminate\Database\Eloquent\Model;
-use Illuminate\Database\Eloquent\SoftDeletes;
+use App\Models\Concerns\RecordsArchive;
 
 class Rooms extends Model
 {
-    use SoftDeletes;
+    use RecordsArchive;
 
     protected $table = 'rooms';
+    protected $hidden = ['building_key'];
     protected $fillable = [
         'room_code',
         'building',
@@ -27,6 +28,11 @@ class Rooms extends Model
     protected static function booted(): void
     {
         static::saving(function (Rooms $room): void {
+            if ($room->isDirty('building')) {
+                $key = self::buildingKey($room->building);
+                $room->building_key = $key === '' ? null : $key;
+            }
+
             if ($room->home_program_id === null) {
                 return;
             }
@@ -73,10 +79,10 @@ class Rooms extends Model
         }
 
         return self::query()
-            ->whereNotNull('building')
+            ->where('building_key', self::buildingKey($name))
             ->when($ignoreRoomId !== null, fn ($query) => $query->whereKeyNot($ignoreRoomId))
-            ->pluck('building')
-            ->first(fn ($existing) => self::buildingKey($existing) === self::buildingKey($name))
+            ->orderBy('id')
+            ->value('building')
             ?? $name;
     }
 
@@ -85,11 +91,9 @@ class Rooms extends Model
     {
         $key = self::buildingKey($building);
 
-        return ($withTrashed ? self::withTrashed() : self::query())
-            ->whereNotNull('building')
-            ->get()
-            ->filter(fn (self $room) => self::buildingKey($room->building) === $key)
-            ->values();
+        return $key === '' ? new \Illuminate\Database\Eloquent\Collection : ($withTrashed ? self::withTrashed() : self::query())
+            ->where('building_key', $key)
+            ->get();
     }
 
     public function department()

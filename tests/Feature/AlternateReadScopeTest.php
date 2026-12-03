@@ -91,6 +91,47 @@ class AlternateReadScopeTest extends TestCase
         }
     }
 
+    public function test_program_timetables_are_scoped_to_the_offering_section_before_pagination(): void
+    {
+        $f = $this->fixture();
+        $sociology = $f['a'];
+        $comdev = $f['b'];
+        $comdevHead = User::factory()->create([
+            'role' => 'program_head',
+            'department_id' => $comdev['department']->id,
+            'program_id' => $comdev['program']->id,
+        ]);
+
+        $sociology['room']->forceFill(['home_program_id' => null])->save();
+        $sociology['schedule']->update(['status' => 'approved', 'program_id' => null]);
+        $comdev['schedule']->update([
+            'status' => 'approved',
+            'room_id' => $sociology['room']->id,
+            'course_id' => $sociology['course']->id,
+        ]);
+        $route = '/api/initial-data?include=sections,schedules&view=gantt';
+        $programRoute = $route.'&schedule_scope=program';
+        $both = [$sociology['schedule']->id, $comdev['schedule']->id];
+
+        $this->actingAs($f['head']);
+        $this->assertEqualsCanonicalizing($both, array_column($this->getJson($route)->assertOk()->json('schedules'), 'id'));
+
+        foreach ([[$f['head'], $sociology], [$comdevHead, $comdev], [$f['head'], $sociology]] as [$head, $own]) {
+            $timetable = $this->actingAs($head)->getJson($programRoute.'&per_page=1')->assertOk();
+            $this->assertSame(1, $timetable->json('schedules.meta.total'));
+            $this->assertSame([$own['schedule']->id], array_column($timetable->json('schedules.data'), 'id'));
+            $this->assertSame([$own['section']->id], array_column($timetable->json('sections.data'), 'id'));
+            $dashboard = $this->getJson('/api/initial-data?include=sections,schedules&schedule_scope=program&program_id='.$comdev['program']->id)
+                ->assertOk();
+            $this->assertSame([$own['schedule']->id], array_column($dashboard->json('schedules'), 'id'));
+        }
+
+        foreach ([$f['secretary'], $f['dean']] as $reader) {
+            $rows = $this->actingAs($reader)->getJson($programRoute)->assertOk()->json('schedules');
+            $this->assertEqualsCanonicalizing($both, array_column($rows, 'id'));
+        }
+    }
+
     public function test_vpaa_schedule_visibility_also_applies_to_splits(): void
     {
         $f = $this->fixture();

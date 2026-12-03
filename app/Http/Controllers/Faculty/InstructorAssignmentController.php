@@ -70,7 +70,7 @@ class InstructorAssignmentController extends Controller
             'program_id' => $programId,
             'active_semester_id' => $activeSemester?->id,
             'active_semester_revision' => $activeSemester?->getRawOriginal('updated_at'),
-            'version' => 8,
+            'version' => 10,
         ]);
 
         $data = Cache::remember($cacheKey, ApiCache::LOOKUP_TTL_SECONDS, function () use ($departmentId, $programId, $activeSemester) {
@@ -86,7 +86,7 @@ class InstructorAssignmentController extends Controller
             }
 
             $schedules = $this->workspace->query((int) $activeSemester->id, $departmentId, $programId)
-                ->with(['section', 'course.department', 'course.program', 'faculty', 'room', 'department'])
+                ->with(['section.program:id,code', 'course.department', 'course.program', 'faculty', 'room', 'department'])
                 ->orderBy('department_id')
                 ->orderBy('day')
                 ->orderBy('start_time')
@@ -125,6 +125,9 @@ class InstructorAssignmentController extends Controller
         });
 
         $rows = collect($data['schedules'] ?? []);
+        $data['time_grid'] = SchedulingPolicy::timeGrid();
+        $data['writable_program_ids'] = $request->user()?->isSecretaryOrDirector() === true
+            ? $this->authorization->writableProgramIds($request) : null;
         $semesterId = (int) ($data['active_semester']?->id ?? 0);
         $data['schedules'] = $this->workspace->visible($request, $rows, $departmentId, $semesterId);
         $visibleCourses = $data['schedules']->pluck('course_id')->unique()->all();
@@ -136,6 +139,9 @@ class InstructorAssignmentController extends Controller
             ->filter(fn (Departments $department): bool => in_array($department->id, $visibleDepartments))->values();
         $data['schedules'] = $this->assignmentMeetings->forWorkspace($data['schedules']);
         $incoming = $this->workspace->incoming($data['schedules'], $departmentId)->pluck('id')->flip();
+        $data['faculty_bookings'] = $incoming->isEmpty() ? [] : $this->workspace->facultyBookings(
+            $request, $semesterId, $departmentId, $data['faculties']->modelKeys(),
+        );
         $candidates = $data['schedules']->filter(fn (Schedule $row): bool => $this->isDelegatedHere($row, $departmentId)
             && in_array($row->status, self::ASSIGNABLE_STATUSES, true) && ! $row->hasAssignedInstructor());
         $classes = $this->returnClasses($candidates, $semesterId);
@@ -238,7 +244,9 @@ class InstructorAssignmentController extends Controller
                 'ignore_schedule_id' => $linkedScheduleIds,
             ]);
             $linkedViolations = $this->ruleEngine->validateInstructorAssignment($attempt);
-            $violations = array_merge($violations, $linkedViolations);
+            foreach ($linkedViolations as $violation) {
+                $violations[] = [...$violation, 'schedule_id' => $linkedSchedule->id];
+            }
         }
 
         if ($violations !== []) {
@@ -642,7 +650,10 @@ class InstructorAssignmentController extends Controller
         }
 
         return Schedule::query()
-            ->with(['course.department', 'section', 'faculty'])
+            ->with([
+                'course.department', 'section', 'faculty',
+                'course.teachingAssignments' => fn ($query) => $query->where('semester_id', $semesterId),
+            ])
             ->where('semester_id', $semesterId)
             ->when($lock, function ($query) use ($seeds): void {
                 $query->where(function ($scope) use ($seeds): void {

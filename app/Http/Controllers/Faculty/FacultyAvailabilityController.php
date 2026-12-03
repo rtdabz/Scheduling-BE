@@ -10,10 +10,11 @@ use App\Services\Scheduling\Lock\SchedulingScopeLock;
 use App\Services\Scheduling\Support\ConflictMessage;
 use App\Services\Scheduling\Support\SchedulingPolicy;
 use App\Support\ApiCache;
+use App\Support\LiveUpdates;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Validator;
+use Illuminate\Validation\ValidationException;
 
 class FacultyAvailabilityController extends Controller
 {
@@ -27,19 +28,15 @@ class FacultyAvailabilityController extends Controller
         6 => 'Sunday',
     ];
 
+    private const MAX_WINDOWS = 35;
+
     public function index(Request $request, Faculty $faculty): JsonResponse
     {
         if ($response = $this->guardDepartment($request, $faculty)) {
             return $response;
         }
 
-        return response()->json([
-            'faculty_id' => $faculty->id,
-            'employment_type' => $faculty->employment_type,
-            'opening_time' => SchedulingPolicy::openingTime(),
-            'closing_time' => SchedulingPolicy::closingTime(),
-            ...$this->modeFields($faculty),
-        ]);
+        return response()->json($this->availability($faculty));
     }
 
     public function replace(Request $request, Faculty $faculty, FacultyAvailabilityImpact $impact, SchedulingScopeLock $lock): JsonResponse
@@ -48,122 +45,136 @@ class FacultyAvailabilityController extends Controller
             return $response;
         }
 
-        $validator = Validator::make($request->all(), [
-            'availabilities' => 'present|array|max:35',
+        $validated = $request->validate([
+            'expected_revision' => 'sometimes|required|string|size:64',
+            'availabilities' => 'present|array|list|max:'.self::MAX_WINDOWS,
+            'availabilities.*' => 'array',
             'availabilities.*.day_index' => 'required|integer|between:0,6',
             'availabilities.*.start_time' => 'required|date_format:H:i,H:i:s',
             'availabilities.*.end_time' => 'required|date_format:H:i,H:i:s',
         ]);
 
-        $validator->after(function ($validator) use ($request, $faculty) {
-            $windows = $request->input('availabilities', []);
-            if (! is_array($windows)) {
-                return;
-            }
-
-            $byDay = [];
-            foreach ($windows as $index => $window) {
-                if (! is_array($window) || ! isset($window['start_time'], $window['end_time'])) {
-                    continue;
-                }
-
-                $start = SchedulingPolicy::normalizeTime((string) $window['start_time']);
-                $end = SchedulingPolicy::normalizeTime((string) $window['end_time']);
-
-                if ($start >= $end) {
-                    $validator->errors()->add(
-                        "availabilities.{$index}.end_time",
-                        'The window must end after it starts.'
-                    );
-
-                    continue;
-                }
-
-                if (! SchedulingPolicy::isWithinOperatingHours($start, $end)) {
-                    $validator->errors()->add(
-                        "availabilities.{$index}.start_time",
-                        'The window must fall inside operating hours ('
-                            .SchedulingPolicy::openingTime().'-'.SchedulingPolicy::closingTime().').'
-                    );
-
-                    continue;
-                }
-
-                $day = (int) ($window['day_index'] ?? -1);
-                // Added windows extend the default hours; overlapping them adds nothing.
-                foreach (SchedulingPolicy::standardFacultyHours($faculty->employment_type) as $default) {
-                    if ($default['day_index'] === $day && $start < $default['end_time'] && $end > $default['start_time']) {
-                        $validator->errors()->add(
-                            "availabilities.{$index}.start_time",
-                            'This window overlaps the default '.$faculty->employment_type.' hours for '
-                                .(self::DAY_LABELS[$day] ?? "day {$day}").' ('
-                                .ConflictMessage::time($default['start_time']).' - '.ConflictMessage::time($default['end_time'])
-                                .'). Add only hours outside the default.'
-                        );
-
-                        continue 2;
-                    }
-                }
-
-                foreach ($byDay[$day] ?? [] as $existing) {
-                    if ($start < $existing['end'] && $end > $existing['start']) {
-                        $label = self::DAY_LABELS[$day] ?? "day {$day}";
-                        $validator->errors()->add(
-                            "availabilities.{$index}.start_time",
-                            "This window overlaps another {$label} window."
-                        );
-
-                        break;
-                    }
-                }
-
-                $byDay[$day][] = ['start' => $start, 'end' => $end];
-            }
-        });
-
-        if ($validator->fails()) {
-            return response()->json(['errors' => $validator->errors()], 422);
-        }
-
-        $windows = collect($validator->validated()['availabilities'] ?? [])
-            ->map(fn (array $window) => [
-                'faculty_id' => $faculty->id,
-                'day' => SchedulingPolicy::DAYS[(int) $window['day_index']],
-                'start_time' => SchedulingPolicy::normalizeTime((string) $window['start_time']),
-                'end_time' => SchedulingPolicy::normalizeTime((string) $window['end_time']),
-                'created_at' => now(),
-                'updated_at' => now(),
-            ])
-            ->all();
+        $windows = array_map(static fn (array $window): array => [
+            'day_index' => (int) $window['day_index'],
+            'start_time' => SchedulingPolicy::normalizeTime($window['start_time']),
+            'end_time' => SchedulingPolicy::normalizeTime($window['end_time']),
+        ], $validated['availabilities']);
+        $expectedRevision = $validated['expected_revision'] ?? null;
 
         // Same per-semester lock as assignment saves, so an assignment cannot
         // slip in between this impact check and the write.
         $activeSemesterId = (int) Semester::query()->where('is_active', true)->value('id');
-        $lock->execute([$activeSemesterId], fn () => DB::transaction(function () use ($faculty, $windows, $impact): void {
+        [$response, $changed] = $lock->execute([$activeSemesterId], fn () => DB::transaction(function () use ($request, $faculty, $windows, $expectedRevision, $impact): array {
             $current = Faculty::query()->whereKey($faculty->id)->lockForUpdate()->firstOrFail();
-            $impact->assertNoneOutside(
+            if ($response = $this->guardDepartment($request, $current)) {
+                return [$response, false];
+            }
+
+            $saved = $this->availability($current);
+            if ($expectedRevision !== null && $saved['availability_revision'] !== $expectedRevision) {
+                return [response()->json([
+                    'message' => 'Availability changed while you were editing. Review the latest windows before saving.',
+                    'current_availability' => $saved,
+                ], 409), false];
+            }
+
+            if ($this->windowSlots($windows) === $this->windowSlots($saved['availabilities'])) {
+                return [response()->json($saved), false];
+            }
+
+            $this->validateWindows($windows, $saved);
+            $existingConflicts = $impact->assertNoneOutside(
                 $current,
                 $current->employment_type,
-                array_map(static fn (array $window): array => [
-                    'day_index' => SchedulingPolicy::dayIndex($window['day']),
-                    'start_time' => $window['start_time'],
-                    'end_time' => $window['end_time'],
-                ], $windows),
+                $windows,
                 'availabilities',
+                $saved['availabilities'],
             );
 
             $current->availabilities()->delete();
             if ($windows !== []) {
-                DB::table('faculty_availabilities')->insert($windows);
+                $now = now();
+                DB::table('faculty_availabilities')->insert(array_map(static fn (array $window): array => [
+                    'faculty_id' => $current->id,
+                    'day' => SchedulingPolicy::DAYS[$window['day_index']],
+                    'start_time' => $window['start_time'],
+                    'end_time' => $window['end_time'],
+                    'created_at' => $now,
+                    'updated_at' => $now,
+                ], $windows));
             }
+
+            return [response()->json([
+                ...$this->availability($current),
+                'existing_conflicts' => $existingConflicts,
+            ]), true];
         }));
 
-        ApiCache::forgetGroups(['faculty.index', 'initial.data', 'instructor_assignments.index']);
+        if ($changed) {
+            $updates = app(LiveUpdates::class);
+            $updates->withoutRecording(fn () => ApiCache::forgetGroups([
+                'faculty.index', 'initial.data.faculties', 'instructor_assignments.index',
+            ]));
+            $updates->touch('faculty');
+        }
 
-        return response()->json([
-            'faculty_id' => $faculty->id,
-            ...$this->modeFields($faculty->refresh()),
-        ]);
+        return $response;
+    }
+
+    private function validateWindows(array $windows, array $availability): void
+    {
+        $byDay = [];
+        $errors = [];
+        $opening = $availability['opening_time'];
+        $closing = $availability['closing_time'];
+        $employment = $availability['employment_type'];
+
+        foreach ($windows as $index => $window) {
+            $day = $window['day_index'];
+            $start = $window['start_time'];
+            $end = $window['end_time'];
+            if ($start >= $end) {
+                $errors["availabilities.{$index}.end_time"] = 'The window must end after it starts.';
+
+                continue;
+            }
+            if ($start < $opening || $end > $closing) {
+                $errors["availabilities.{$index}.start_time"] = "The window must fall inside operating hours ({$opening}-{$closing}).";
+
+                continue;
+            }
+            foreach ($availability['standard_availabilities'] as $default) {
+                if ($default['day_index'] === $day && $start < $default['end_time'] && $end > $default['start_time']) {
+                    $errors["availabilities.{$index}.start_time"] = 'This window overlaps the default '.$employment.' hours for '
+                        .self::DAY_LABELS[$day].' ('.ConflictMessage::time($default['start_time']).' - '
+                        .ConflictMessage::time($default['end_time']).'). Add only hours outside the default.';
+
+                    continue 2;
+                }
+            }
+            foreach ($byDay[$day] ?? [] as $existing) {
+                if ($start < $existing['end_time'] && $end > $existing['start_time']) {
+                    $errors["availabilities.{$index}.start_time"] = 'This window overlaps another '.self::DAY_LABELS[$day].' window.';
+
+                    break;
+                }
+            }
+            $byDay[$day][] = $window;
+        }
+
+        if ($errors !== []) {
+            throw ValidationException::withMessages($errors);
+        }
+    }
+
+    private function windowSlots(array $windows): array
+    {
+        $slots = array_map(static fn (array $window): string => implode('|', [
+            $window['day_index'], $window['start_time'], $window['end_time'],
+        ]), $windows);
+        sort($slots, SORT_STRING);
+
+        return $slots;
     }
 
     /**
@@ -172,15 +183,24 @@ class FacultyAvailabilityController extends Controller
      *
      * @return array<string, mixed>
      */
-    private function modeFields(Faculty $faculty): array
+    private function availability(Faculty $faculty): array
     {
         $windows = $this->windows($faculty);
 
-        return [
+        $payload = [
+            'faculty_id' => $faculty->id,
+            'employment_type' => $faculty->employment_type,
+            'opening_time' => SchedulingPolicy::openingTime(),
+            'closing_time' => SchedulingPolicy::closingTime(),
+            'max_windows' => self::MAX_WINDOWS,
             'availability_mode' => $windows === [] ? 'standard' : 'custom',
             'availabilities' => $windows,
             'standard_availabilities' => SchedulingPolicy::standardFacultyHours($faculty->employment_type),
         ];
+
+        $payload['availability_revision'] = hash('sha256', json_encode($payload, JSON_THROW_ON_ERROR));
+
+        return $payload;
     }
 
     /** @return array<int, array<string, mixed>> */
@@ -188,6 +208,8 @@ class FacultyAvailabilityController extends Controller
     {
         return $faculty->availabilities()
             ->orderBy('start_time')
+            ->orderBy('end_time')
+            ->orderBy('id')
             ->get()
             ->sortBy(fn ($window) => $window->day_index, SORT_NUMERIC)
             ->values()

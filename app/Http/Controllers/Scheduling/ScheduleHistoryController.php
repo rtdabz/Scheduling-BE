@@ -9,6 +9,7 @@ use App\Models\ScheduleHistoryItem;
 use App\Models\ScheduleHistoryVersion;
 use App\Models\User;
 use App\Services\Scheduling\History\ApprovedScheduleHistory;
+use App\Services\Scheduling\History\ArchiveSignatories;
 use App\Services\Scheduling\History\ScheduleHistoryExporter;
 use App\Services\Scheduling\History\ScheduleHistorySummaries;
 use App\Services\Scheduling\History\ScheduleReuseRejected;
@@ -101,6 +102,8 @@ class ScheduleHistoryController extends Controller
         }
 
         $items = $entry->items;
+        $rows = ApprovedScheduleHistory::rows($entry);
+        $signatures = app(ArchiveSignatories::class)->resolve($entry, $rows);
         $first = $items->first();
         $sectionIds = $items->map(fn ($item) => data_get($this->snapshotOf($item), 'section_id') ?? data_get($item->snapshot_metadata, 'section_id'))->filter()->unique()->values();
         // Snapshots name their department by code; resolve each code to its logo URL once (never inline).
@@ -119,9 +122,13 @@ class ScheduleHistoryController extends Controller
 
         return response()->json(['data' => [
             ...$this->summary($entry, $items->count(), $sectionIds->count(), $first?->original_schedule_id, $first ? $this->snapshotOf($first) : null, data_get($first?->snapshot_metadata, 'section_name')),
-            'snapshots' => $items->map(function ($item) use ($logoByCode, $versionLogo) {
+            'snapshots' => $items->map(function ($item) use ($logoByCode, $versionLogo, $signatures) {
                 $metadata = $item->snapshot_metadata ?? [];
                 $snapshot = $this->snapshotOf($item);
+                $evidence = $signatures->get($item->id);
+                if ($evidence['status'] === 'recovered_from_approval') {
+                    $snapshot['signatories'] = $evidence['signatories'];
+                }
 
                 return [
                     'id' => $item->id,
@@ -142,12 +149,16 @@ class ScheduleHistoryController extends Controller
                     'department_code' => $metadata['department_code'] ?? null,
                     'department_logo' => $logoByCode->get($metadata['department_code'] ?? '') ?? $versionLogo,
                     'snapshot' => $snapshot,
+                    'signatories_provenance' => [
+                        'status' => $evidence['status'],
+                        'source_history_version_id' => $evidence['source_history_version_id'],
+                    ],
                 ];
             })->values()->all(),
             // Current accounts, used only when the entry has no recorded `signatories`.
             'users' => $users->values()->all(),
             'can_reuse' => $user?->hasCapability('schedule.create') === true
-                && app(ScheduleAuthorizationService::class)->programOperationRowsWritable($request, ApprovedScheduleHistory::rows($entry)->pluck('snapshot')->all(), (int) $entry->department_id),
+                && app(ScheduleAuthorizationService::class)->programOperationRowsWritable($request, $rows->pluck('snapshot')->all(), (int) $entry->department_id),
         ]]);
     }
 
@@ -169,8 +180,8 @@ class ScheduleHistoryController extends Controller
             'section_count' => $sectionCount,
             'schedule_label' => $label,
             'semester_id' => $version->semester_id,
-            'academic_year' => $version->academic_year ?? $version->semesterRecord?->academic_year,
-            'semester' => $version->semester ?? $version->semesterRecord?->semester,
+            'academic_year' => ApprovedScheduleHistory::academicYear($version),
+            'semester' => ApprovedScheduleHistory::term($version),
             'section_id' => data_get($firstSnapshot, 'section_id'),
             'course_id' => data_get($firstSnapshot, 'course_id'),
             'department_id' => $version->department_id,
@@ -218,12 +229,25 @@ class ScheduleHistoryController extends Controller
     /** POST /schedule-history/{version}/reuse: create a new draft schedule in the active semester. */
     public function reuse(int $version, Request $request, ScheduleReuseService $reuse): JsonResponse
     {
+        return $this->reuseResponse($version, $request, $reuse, preview: false);
+    }
+
+    public function previewReuse(int $version, Request $request, ScheduleReuseService $reuse): JsonResponse
+    {
+        return $this->reuseResponse($version, $request, $reuse, preview: true);
+    }
+
+    private function reuseResponse(int $version, Request $request, ScheduleReuseService $reuse, bool $preview): JsonResponse
+    {
         $entry = ApprovedScheduleHistory::find($version, $request->user());
         if ($entry === null) {
             return response()->json(['message' => 'Only VPAA-approved schedules from your department can be reused.'], 404);
         }
 
         try {
+            if ($preview) {
+                return response()->json($reuse->preview($entry, $request))->header('Cache-Control', 'no-store, private');
+            }
             $result = $reuse->reuse($entry, $request);
         } catch (ScheduleReuseRejected $rejected) {
             return response()->json(['message' => $rejected->getMessage(), 'issues' => $rejected->issues()], $rejected->status());

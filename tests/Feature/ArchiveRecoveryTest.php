@@ -4,6 +4,7 @@ namespace Tests\Feature;
 
 use App\Models\AuthenticationAuditLog;
 use App\Models\Departments;
+use App\Models\Designation;
 use App\Models\Faculty;
 use App\Models\Program;
 use App\Models\Rooms;
@@ -20,6 +21,88 @@ use Tests\TestCase;
 class ArchiveRecoveryTest extends TestCase
 {
     use RefreshDatabase;
+
+    public function test_designation_restore_preserves_the_hierarchy_and_existing_holders(): void
+    {
+        $root = Designation::create(['name' => 'Root']);
+        $parent = Designation::create(['name' => 'Parent']);
+        $child = Designation::create(['name' => 'Child', 'parent_id' => $parent->id]);
+        $this->actingAs($this->vpaa)->deleteJson("/api/designations/{$child->id}")->assertOk();
+        $this->patchJson("/api/designations/{$parent->id}", ['parent_id' => $root->id])->assertOk();
+
+        $archiveUrl = "/api/archives/designations/{$child->id}";
+        $this->getJson('/api/archives?type=designations')->assertOk()
+            ->assertJsonPath('data.0.restore.blockers.0.code', 'designation_hierarchy');
+        $this->postJson($archiveUrl.'/restore')->assertUnprocessable()
+            ->assertJsonPath('blockers.0.code', 'designation_hierarchy');
+
+        $this->patchJson("/api/designations/{$parent->id}", ['parent_id' => null])->assertOk();
+        $faculty = Faculty::create([
+            'first_name' => 'Archive', 'last_name' => 'Fixture', 'employment_type' => 'full-time',
+            'department_id' => $this->department->id,
+        ]);
+        $parent->faculties()->attach($faculty->id);
+        $this->getJson($archiveUrl)->assertOk()->assertJsonPath('data.restore.blockers.0.code', 'designation_hierarchy');
+        $this->postJson($archiveUrl.'/restore')->assertUnprocessable();
+        $this->assertSoftDeleted('designations', ['id' => $child->id]);
+        $parent->faculties()->detach($faculty->id);
+        $this->postJson($archiveUrl.'/restore')->assertOk();
+        $this->assertNotSoftDeleted('designations', ['id' => $child->id]);
+    }
+
+    public function test_building_filters_and_details_share_the_same_identity_and_archive_date(): void
+    {
+        $first = Rooms::create(['room_code' => 'HALL-1', 'room_type' => 'lecture', 'building' => 'North   Hall']);
+        $last = Rooms::create([
+            'room_code' => 'HALL-2', 'room_type' => 'lecture', 'building' => ' north hall ', 'department_id' => $this->department->id,
+        ]);
+
+        $this->travelTo(Carbon::parse('2026-11-01 08:00:00'));
+        $this->actingAs($this->vpaa)->deleteJson("/api/rooms/{$first->id}")->assertOk();
+        $this->travelTo(Carbon::parse('2026-11-02 08:00:00'));
+        $this->deleteJson("/api/rooms/{$last->id}")->assertOk();
+
+        $result = $this->getJson('/api/archives?type=buildings&search=HALL-2&department_id='.$this->department->id)
+            ->assertOk()->assertJsonPath('data.0.id', $first->id)->assertJsonPath('counts.buildings', 1);
+        $date = $result->json('data.0.deleted_at');
+        $this->assertStringStartsWith('2026-11-02', $date);
+        $this->getJson('/api/archives?type=buildings&archived_from=2026-11-01&archived_to=2026-11-01')
+            ->assertOk()->assertJsonCount(0, 'data');
+        $this->getJson("/api/archives/buildings/{$last->id}")
+            ->assertOk()->assertJsonPath('data.id', $first->id)
+            ->assertJsonPath('data.deleted_at', $date)->assertJsonPath('data.provenance.archived_at', $date)
+            ->assertJsonPath('data.provenance.recorded', true)->assertJsonCount(2, 'data.linked');
+        $this->postJson("/api/archives/buildings/{$last->id}/restore")->assertOk()
+            ->assertJsonPath('restored.0.id', $first->id);
+        $this->assertNotSoftDeleted('rooms', ['id' => $first->id]);
+        $this->assertNotSoftDeleted('rooms', ['id' => $last->id]);
+    }
+
+    public function test_archive_count_can_skip_hydration_and_facility_checks_are_batched(): void
+    {
+        foreach (range(1, 24) as $index) {
+            $room = Rooms::create(['room_code' => "ROOM-{$index}", 'room_type' => 'lecture', 'building' => "Building {$index}"]);
+            $room->delete();
+        }
+        $params = '?types[]=buildings&types[]=rooms&per_page=50';
+        $this->actingAs($this->vpaa);
+        DB::enableQueryLog();
+        try {
+            DB::flushQueryLog();
+            $this->getJson('/api/archives'.$params.'&count_only=1')->assertOk()
+                ->assertExactJson(['counts' => ['rooms' => 0, 'buildings' => 24], 'total' => 24, 'total_archived' => 24]);
+            $countQueries = count(DB::getQueryLog());
+
+            DB::flushQueryLog();
+            $this->getJson('/api/archives'.$params)->assertOk()->assertJsonCount(24, 'data');
+            $listLog = collect(DB::getQueryLog())->pluck('query')->countBy();
+            $listQueries = $listLog->sum();
+        } finally {
+            DB::disableQueryLog();
+        }
+        $this->assertLessThan($listQueries, $countQueries);
+        $this->assertLessThan(16, $listQueries, $listLog->toJson());
+    }
 
     private User $vpaa;
 
@@ -221,6 +304,69 @@ class ArchiveRecoveryTest extends TestCase
         $this->actingAs($this->vpaa, 'sanctum')
             ->getJson("/api/archives/rooms/{$room->id}")
             ->assertJsonPath('data.provenance.recorded', true)
+            ->assertJsonPath('data.provenance.actor.id', $this->vpaa->id);
+    }
+
+    public function test_restore_and_rearchive_in_the_same_second_keep_distinct_events(): void
+    {
+        $this->travelTo(Carbon::parse('2026-12-03 10:00:00'));
+        $room = Rooms::create(['room_code' => 'REPEAT-1', 'room_type' => 'lecture']);
+        $url = "/api/archives/rooms/{$room->id}";
+        $this->actingAs($this->vpaa)->deleteJson("/api/rooms/{$room->id}")->assertOk();
+        $first = (int) $room->fresh()->archive_audit_log_id;
+        $this->postJson($url.'/restore')->assertOk();
+        $this->assertNull($room->fresh()->archive_audit_log_id);
+        $this->assertSame($first, SchedulingAuditLog::where('action', 'record_restored')->sole()->metadata['archive_audit_log_id']);
+
+        $this->deleteJson("/api/rooms/{$room->id}")->assertOk();
+        $second = (int) $room->fresh()->archive_audit_log_id;
+        $this->assertGreaterThan($first, $second);
+        SchedulingAuditLog::create([
+            'action' => 'record_archived', 'metadata' => ['type' => 'rooms', 'id' => $room->id],
+        ]);
+        $this->getJson($url)->assertOk()->assertJsonPath('data.provenance.event_id', $second)
+            ->assertJsonPath('data.provenance.source', 'linked')
+            ->assertJsonPath('data.provenance.actor.id', $this->vpaa->id);
+    }
+
+    public function test_legacy_provenance_requires_an_unambiguous_exact_event(): void
+    {
+        $room = Rooms::create(['room_code' => 'LEGACY-EXACT', 'room_type' => 'lecture']);
+        $this->travelTo(Carbon::parse('2026-12-03 10:00:00'));
+        $room->deleteQuietly();
+        $attributes = ['action' => 'record_archived', 'metadata' => ['type' => 'rooms', 'id' => $room->id]];
+        $matched = SchedulingAuditLog::create($attributes + ['user_id' => $this->vpaa->id]);
+        SchedulingAuditLog::create($attributes + ['created_at' => now()->addSecond()]);
+        $url = "/api/archives/rooms/{$room->id}";
+        $this->actingAs($this->vpaa)->getJson($url)->assertOk()
+            ->assertJsonPath('data.provenance.source', 'legacy_exact')->assertJsonPath('data.provenance.event_id', $matched->id);
+
+        SchedulingAuditLog::create($attributes);
+        $this->getJson($url)->assertOk()->assertJsonPath('data.provenance.source', 'unavailable')
+            ->assertJsonPath('data.provenance.actor', null);
+    }
+
+    public function test_building_provenance_uses_the_room_archived_last_within_the_same_second(): void
+    {
+        $this->travelTo(Carbon::parse('2026-12-03 10:00:00'));
+        $first = Rooms::create(['room_code' => 'HALL-FIRST', 'room_type' => 'lecture', 'building' => 'Hall']);
+        $second = Rooms::create(['room_code' => 'HALL-SECOND', 'room_type' => 'lecture', 'building' => 'Hall']);
+        $this->actingAs($this->vpaa)->deleteJson("/api/rooms/{$second->id}")->assertOk();
+        $this->deleteJson("/api/rooms/{$first->id}")->assertOk();
+        $this->getJson("/api/archives/buildings/{$first->id}")->assertOk()
+            ->assertJsonPath('data.provenance.event_id', $first->fresh()->archive_audit_log_id)
+            ->assertJsonPath('data.provenance.source', 'linked');
+    }
+
+    public function test_account_archive_links_the_authentication_event(): void
+    {
+        $account = User::factory()->create(['role' => 'dean', 'department_id' => $this->department->id]);
+        $this->actingAs($this->vpaa)->deleteJson("/api/user/{$account->id}")->assertOk();
+        $event = AuthenticationAuditLog::where('event', 'user_archived')->sole();
+        $this->assertSame((int) $event->id, (int) $account->fresh()->archive_audit_log_id);
+        $this->getJson("/api/archives/users/{$account->id}")->assertOk()
+            ->assertJsonPath('data.provenance.event_id', $event->id)
+            ->assertJsonPath('data.provenance.source', 'linked')
             ->assertJsonPath('data.provenance.actor.id', $this->vpaa->id);
     }
 

@@ -116,6 +116,25 @@ class RoomRecoveryTest extends TestCase
         $this->assertTemporarilyOnline($f);
     }
 
+    public function test_closing_a_room_preserves_bookings_in_ended_periods(): void
+    {
+        $f = $this->fixture();
+        $next = Semester::create(['academic_year' => '2027-2028', 'semester' => '1st', 'is_enabled' => true]);
+        $this->actingAs($f['admin'])->patchJson("/api/semesters/{$next->id}/activate")->assertOk();
+        $section = $f['section']->replicate()->fill(['semester_id' => $next->id]);
+        $section->save();
+        $activeBooking = $f['row']->replicate()->fill(['semester_id' => $next->id, 'section_id' => $section->id]);
+        $activeBooking->save();
+
+        $this->close($f);
+
+        $this->assertSame('on-site', $f['row']->refresh()->mode);
+        $this->assertEquals($f['room']->id, $f['row']->room_id);
+        $this->assertTemporarilyOnline(['row' => $activeBooking] + $f);
+        $this->assertDatabaseMissing('room_recovery_cases', ['semester_id' => $f['semester']->id]);
+        $this->assertDatabaseHas('room_recovery_cases', ['semester_id' => $next->id]);
+    }
+
     public function test_vacant_room_closure_requires_reason_and_reopening_still_uses_edit(): void
     {
         $f = $this->fixture();
@@ -287,6 +306,10 @@ class RoomRecoveryTest extends TestCase
 
     public function test_upgrade_returns_unreviewed_requests_to_the_dean_without_changing_schedules(): void
     {
+        if (in_array(DB::connection()->getDriverName(), ['mysql', 'mariadb'], true) && DB::transactionLevel() > 0) {
+            $this->markTestSkipped('Run this migration outside RefreshDatabase on MariaDB, where DDL commits the surrounding transaction.');
+        }
+
         $f = $this->fixture();
         $this->close($f);
         $plan = $this->preview($f);
@@ -768,9 +791,11 @@ class RoomRecoveryTest extends TestCase
         $plan = $this->preview($f);
         $this->assertCount(1, $plan['groups']);
         $stored = RoomRecoveryPlan::findOrFail($plan['plan_id']);
+        $expiresAt = $stored->expires_at;
         $payload = $stored->payload;
         $payload['groups'][0]['after'][0]['day'] = 'Tuesday';
         $stored->update(['payload' => $payload]);
+        $this->assertTrue($stored->fresh()->expires_at->equalTo($expiresAt));
         $this->postJson('/api/room-recovery/plans/'.$plan['plan_id'].'/apply', ['group_keys' => array_column($plan['groups'], 'key')])->assertUnprocessable();
         $this->assertEquals('Monday', $f['row']->fresh()->day);
         $this->assertTemporarilyOnline($f);
@@ -1245,7 +1270,7 @@ class RoomRecoveryTest extends TestCase
         $proposed = collect($plan['groups'][0]['after'])->keyBy('id');
         $this->assertSame('Sunday', $proposed[$f['row']->id]['day']);
         $this->assertSame('Friday', $proposed[$online->id]['day']);
-        $this->assertSame('17:30', $proposed[$online->id]['start_time']);
+        $this->assertSame('17:30', substr($proposed[$online->id]['start_time'], 0, 5));
         $this->assertSame('days:6-4', $proposed[$online->id]['preferred_pattern']);
         $this->assertSame('days:5-4', $f['row']->fresh()->preferred_pattern, 'Preview must not change the saved pattern.');
         $this->approveTransfer($f, $plan)->assertOk();
@@ -1298,6 +1323,7 @@ class RoomRecoveryTest extends TestCase
                 'start_time' => sprintf('%02d:00', $onlineStart), 'end_time' => sprintf('%02d:00', $onlineStart + 2), 'meeting_type' => 'lecture', 'meeting_index' => 2]);
             $ids[] = $labRow->id;
             $onlineIds[] = $online->id;
+            $online = $online->fresh();
             $onlinePlacements[$online->id] = [$online->day, $online->start_time, $online->end_time];
         }
         $this->close($f);

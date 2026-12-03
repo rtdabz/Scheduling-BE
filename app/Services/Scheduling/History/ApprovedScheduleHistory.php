@@ -5,8 +5,10 @@ namespace App\Services\Scheduling\History;
 use App\Models\ScheduleHistoryVersion;
 use App\Models\ScheduleSplit;
 use App\Models\User;
+use App\Services\Scheduling\Support\SchedulingPolicy;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\DB;
 
 /**
  * The history versions that record an officially approved department schedule.
@@ -96,5 +98,55 @@ final class ApprovedScheduleHistory
     public static function term(ScheduleHistoryVersion $version): ?string
     {
         return $version->semester ?? $version->semesterRecord?->semester;
+    }
+
+    /**
+     * Period labels for retained approved classes. An old snapshot for a reused semester ID
+     * is evidence for its own class IDs only. Use its label for an entire semester only
+     * when every retained approved class belongs to that one recorded period.
+     *
+     * @param  list<int>  $semesterIds
+     * @return Collection<int, ScheduleHistoryVersion>
+     */
+    public static function retainedPeriods(array $semesterIds): Collection
+    {
+        if ($semesterIds === []) {
+            return collect();
+        }
+
+        $periodColumns = ['schedule_history_versions.semester_id', 'schedule_history_versions.academic_year', 'schedule_history_versions.semester'];
+        $periods = self::query()
+            ->join('schedule_history_items', 'schedule_history_items.history_version_id', '=', 'schedule_history_versions.id')
+            ->join('schedules', 'schedules.id', '=', 'schedule_history_items.original_schedule_id')
+            ->whereIntegerInRaw('schedule_history_versions.semester_id', $semesterIds)
+            ->whereNotNull('schedule_history_versions.academic_year')
+            ->whereNotNull('schedule_history_versions.semester')
+            ->whereColumn('schedules.semester_id', 'schedule_history_versions.semester_id')
+            ->whereColumn('schedules.department_id', 'schedule_history_versions.department_id')
+            ->whereNull('schedules.deleted_at')
+            ->whereIn('schedules.status', SchedulingPolicy::INSTRUCTOR_ASSIGNED_STATUSES)
+            ->select($periodColumns)
+            ->selectRaw('COUNT(DISTINCT schedules.id) AS recorded_count')
+            ->groupBy($periodColumns)
+            ->get()
+            ->groupBy('semester_id')
+            ->filter(fn (Collection $versions): bool => $versions->count() === 1)
+            ->map(fn (Collection $versions): ScheduleHistoryVersion => $versions->first());
+
+        if ($periods->isEmpty()) {
+            return $periods;
+        }
+
+        $totals = DB::table('schedules')
+            ->whereIntegerInRaw('semester_id', $periods->keys()->map('intval')->all())
+            ->whereNull('deleted_at')
+            ->whereIn('status', SchedulingPolicy::INSTRUCTOR_ASSIGNED_STATUSES)
+            ->groupBy('semester_id')
+            ->selectRaw('semester_id, COUNT(*) AS approved_count')
+            ->pluck('approved_count', 'semester_id');
+
+        return $periods->filter(
+            fn (ScheduleHistoryVersion $version): bool => (int) $version->recorded_count === (int) $totals->get($version->semester_id),
+        );
     }
 }

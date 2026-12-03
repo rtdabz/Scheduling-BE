@@ -71,6 +71,37 @@ class CourseDepartmentIsolationTest extends TestCase
         $this->assertDatabaseMissing('courses', ['course_code' => 'GEC 2']);
     }
 
+    public function test_manual_add_creates_a_program_course_when_the_department_catalog_has_the_code(): void
+    {
+        $legacy = $this->course('PATH FIT 1', $this->it, ['course_name' => 'Existing movement course']);
+        $existingCurriculum = $this->curriculum($this->it);
+        $existingCurriculum->update(['program_id' => Program::where('department_id', $this->it->id)->value('id')]);
+        $existingCurriculum->courses()->attach($legacy, ['year_level' => 1, 'semester' => 1]);
+        $program = Program::create(['department_id' => $this->it->id, 'code' => 'BSCS', 'name' => 'Computer Science']);
+        $curriculum = Curriculum::create([
+            'name' => 'Computer Science', 'code' => 'BSCS-2026', 'department_id' => $this->it->id,
+            'program_id' => $program->id, 'effective_school_year' => '2026-2027', 'status' => 'deactivated',
+        ]);
+        $this->actingAs($this->secretary($this->it)->fresh());
+        $baseUrl = "/api/curriculum/{$curriculum->id}/courses";
+        $placement = ['course_id' => $legacy->id, 'year_level' => 1, 'semester' => 1];
+        $this->postJson("/api/curriculum/{$existingCurriculum->id}/courses", $placement)->assertOk();
+        $this->postJson($baseUrl, $placement)->assertUnprocessable();
+        $this->postJson($baseUrl.'/batch', ['courses' => [$placement]])->assertUnprocessable();
+
+        $this->postJson($baseUrl.'/batch-create', ['courses' => [[
+            'row_id' => 'row-1', 'course_code' => 'PATH FIT 1', 'course_name' => 'Movement Competency Training',
+            'course_category' => 'minor', 'lecture_hours' => 2, 'lab_hours' => 0, 'units' => 2,
+            'year_level' => 1, 'semester' => 1,
+        ]]])->assertOk()->assertJsonPath('results.0.status', 'success')
+            ->assertJsonPath('results.0.course.program_id', $program->id);
+
+        $new = $curriculum->courses()->sole();
+        $this->assertNotSame($legacy->id, $new->id);
+        $this->assertSame($legacy->id, $existingCurriculum->courses()->sole()->id);
+        $this->assertSame('Existing movement course', $legacy->fresh()->course_name);
+    }
+
     public function test_the_vpaa_must_name_the_courses_department(): void
     {
         $this->actingAs($this->vpaa());

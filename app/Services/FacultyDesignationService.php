@@ -88,6 +88,8 @@ class FacultyDesignationService
         $ids = array_values(array_unique(array_map('intval', $ids)));
 
         DB::transaction(function () use ($faculty, $ids): void {
+            DesignationHierarchy::lock();
+            $this->validate($ids, $faculty);
             $faculty->designations()->sync(
                 collect($ids)->mapWithKeys(fn (int $id, int $position): array => [$id => ['position' => $position]])->all(),
             );
@@ -95,7 +97,7 @@ class FacultyDesignationService
             $faculty->forceFill([
                 'deload_units' => $this->deloadFor($ids),
             ])->save();
-        });
+        }, 3);
     }
 
     /**

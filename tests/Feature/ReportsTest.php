@@ -199,6 +199,58 @@ class ReportsTest extends TestCase
         $this->assertSame(collect([$f['faculty']->id, $teachesIt->id])->sort()->values()->all(), $ids);
     }
 
+    public function test_current_reports_keep_an_empty_active_term_separate_from_saved_reports(): void
+    {
+        $f = $this->fixture();
+        $section = $this->section($f, 'IT-1A');
+        $this->schedule($f, $section, ['status' => 'finalized', 'faculty_id' => $f['faculty']->id]);
+        $old = $f['semester'];
+        $next = Semester::create(['academic_year' => '2027-2028', 'semester' => '1st', 'is_enabled' => true]);
+        $url = "/api/reports/departments/{$f['department']->id}";
+        $vpaa = $this->grantCapabilities(User::factory()->create(['role' => 'vpaa']));
+        $this->actingAs($vpaa)->patchJson("/api/semesters/{$next->id}/activate", [
+            'expected_active_semester_id' => $old->id, 'expected_academic_year' => $next->academic_year,
+        ])->assertOk();
+
+        $this->actingAs($f['secretary'])->getJson('/api/reports?semester_id=active')->assertOk()
+            ->assertJsonPath('semester.id', $next->id)
+            ->assertJsonPath('terms.0.id', $old->id)
+            ->assertJsonPath('departments.0.complete_section_count', 0)
+            ->assertJsonPath('departments.0.instructor_count', 0);
+        $this->getJson("$url?semester_id=active")->assertOk()->assertJsonPath('active_semester.id', $next->id)
+            ->assertJsonPath('schedules', []);
+        $this->getJson("$url?semester_id={$old->id}")->assertOk()->assertJsonPath('active_semester.id', $old->id)
+            ->assertJsonPath('schedules.0.section_id', $section->id);
+
+        $next->update(['is_active' => false]);
+        $this->getJson('/api/reports?semester_id=active')->assertOk()
+            ->assertJsonPath('semester', null)->assertJsonPath('departments', [])->assertJsonPath('terms.0.id', $old->id);
+        $this->getJson("$url?semester_id=active")->assertNotFound();
+
+        $this->actingAs($vpaa)->patchJson("/api/semesters/{$old->id}/activate", [
+            'expected_active_semester_id' => null, 'expected_academic_year' => $old->academic_year,
+        ])->assertOk();
+        $this->actingAs($f['secretary'])->getJson("$url?semester_id=active")->assertOk()
+            ->assertJsonPath('active_semester.id', $old->id)->assertJsonPath('schedules.0.section_id', $section->id);
+    }
+
+    public function test_shared_teacher_program_membership_is_based_on_the_report_semester(): void
+    {
+        $f = $this->fixture();
+        $program = Program::create(['department_id' => $f['department']->id, 'code' => 'BSCS', 'name' => 'Computer Science']);
+        $f['faculty']->update(['program_id' => null]);
+        $past = $f;
+        $past['semester'] = Semester::create(['academic_year' => '2025-2026', 'semester' => '1st']);
+        $this->schedule($past, $this->section($past, 'IT-1A'), ['status' => 'finalized', 'faculty_id' => $f['faculty']->id]);
+        $this->schedule($f, $this->section($f, 'CS-1A', $program->id), ['status' => 'finalized', 'faculty_id' => $f['faculty']->id]);
+
+        $this->actingAs($f['secretary'])->getJson('/api/reports?semester_id=active')->assertOk()
+            ->assertJsonPath('departments.0.programs.0.instructor_count', 1)
+            ->assertJsonPath('departments.0.programs.1.instructor_count', 0);
+        $this->getJson("/api/reports/departments/{$f['department']->id}?semester_id={$f['semester']->id}&program_id={$f['program']->id}")
+            ->assertOk()->assertJsonPath('faculties', []);
+    }
+
     public function test_reports_include_every_semester(): void
     {
         $f = $this->fixture();
@@ -407,6 +459,42 @@ class ReportsTest extends TestCase
                 ['day' => 'Monday', 'start_time' => '13:00', 'end_time' => '14:30'],
             ]);
         $this->assertSame(['IT-CLOSED', 'IT-LAB', 'IT101'], collect($response->json('room_summary.rooms'))->pluck('room_code')->all());
+    }
+
+    public function test_owner_room_report_includes_published_borrowers_even_without_an_approved_owner_section(): void
+    {
+        $f = $this->fixture();
+        $owner = Departments::create(['department_name' => 'Business', 'department_code' => 'CBA']);
+        $room = Rooms::create(['room_code' => 'CBA101', 'room_type' => 'lecture', 'status' => 'available', 'department_id' => $owner->id]);
+        $section = Sections::create([
+            'section_name' => 'IT-1A', 'year_level' => '1', 'semester' => '1st', 'status' => 'active',
+            'semester_id' => $f['semester']->id, 'department_id' => $f['department']->id, 'program_id' => $f['program']->id,
+        ]);
+        $previous = Semester::create(['academic_year' => '2025-2026', 'semester' => '1st', 'is_active' => false, 'is_enabled' => true]);
+        $booking = $this->schedule($f, $section, ['room_id' => $room->id, 'status' => 'approved']);
+        $this->schedule($f, $section, ['room_id' => $room->id, 'status' => 'draft']);
+        $this->schedule($f, $section, ['room_id' => $room->id, 'status' => 'approved', 'mode' => 'online']);
+        $previousBooking = $this->schedule($f, $section, ['room_id' => $room->id, 'status' => 'approved', 'semester_id' => $previous->id]);
+        $localBooking = $this->schedule($f, $section, ['status' => 'approved']);
+        $vpaa = $this->grantCapabilities(User::factory()->create(['role' => 'vpaa']));
+
+        $this->actingAs($vpaa);
+        $overview = $this->getJson('/api/reports?semester_id=active')->assertOk();
+        $reportedOwner = collect($overview->json('departments'))->firstWhere('id', $owner->id);
+        $this->assertSame(0, $reportedOwner['complete_section_count']);
+        $this->assertSame(1, $reportedOwner['room_booking_count']);
+        $this->assertContains($previous->id, array_column($overview->json('terms'), 'id'));
+
+        $url = '/api/reports/departments/'.$owner->id;
+        $this->getJson($url.'?semester_id=active')->assertOk()
+            ->assertJsonCount(0, 'sections')->assertJsonCount(0, 'schedules')
+            ->assertJsonCount(1, 'room_summary.bookings')->assertJsonPath('room_summary.bookings.0.id', $booking->id)
+            ->assertJsonPath('room_summary.bookings.0.section.section_name', 'IT-1A');
+        $this->getJson($url.'?semester_id='.$previous->id)->assertOk()
+            ->assertJsonCount(1, 'room_summary.bookings')->assertJsonPath('room_summary.bookings.0.id', $previousBooking->id);
+        $borrowerReport = $this->getJson('/api/reports/departments/'.$f['department']->id.'?semester_id=active')->assertOk()
+            ->assertJsonCount(1, 'room_summary.borrowed_rooms')->assertJsonPath('room_summary.borrowed_rooms.0.id', $room->id);
+        $this->assertSame([$booking->id, $localBooking->id], array_column($borrowerReport->json('room_summary.bookings'), 'id'));
     }
 
     public function test_room_summary_respects_the_program_heads_room_scope(): void

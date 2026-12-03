@@ -54,11 +54,6 @@ final class RoomTypeRule
         $requiredRoomType = SchedulingPolicy::effectiveRoomType($course, $departmentId, $meetingType, $fieldCourseCodes);
         $violation = static fn (string $message): array => ['rule' => 'room_type_match', 'message' => $message];
 
-        if (! SchedulingPolicy::isFieldSchedulingEligible($course)
-            && ($deliveryMode === 'field' || $meetingType === 'field' || $roomType === 'field')) {
-            return $violation(SchedulingPolicy::LABORATORY_FIELD_MESSAGE);
-        }
-
         if ($meetingType === 'laboratory' && SchedulingPolicy::isMajorWithoutLaboratoryUnits($course)) {
             return $violation("Course {$courseCode} has no laboratory units, so it cannot have a laboratory meeting.");
         }

@@ -479,6 +479,9 @@ class CspSolver
             deliveryMode: $deliveryMode,
         );
 
+        if (in_array('field', $deliveryModesByCourseId, true) && ! in_array('field', $requiredRoomTypes, true)) {
+            $requiredRoomTypes[] = 'field';
+        }
         $this->validateRoomTypes($requiredRoomTypes);
 
         $this->roomGrantWindows = $this->grantWindowsForSection($section);
@@ -1496,16 +1499,14 @@ class CspSolver
             if ($this->requirementsRequireFieldDelivery($requirements)) {
                 $courseDeliveryMode = 'field';
             }
-            if ($courseDeliveryMode === 'field' && ! SchedulingPolicy::isFieldSchedulingEligible($course)) {
-                $courseDeliveryMode = 'on-site';
-            }
             $preferredRoomId = $this->requirementPreferredRoomId($requirements);
             if ($preferredRoomId !== null) {
                 $this->preferredRoomIdsByCourseId[(int) $course->id] = $preferredRoomId;
             }
             $lecHours = (int) ($course->lecture_hours ?? 0);
             $labHours = (int) ($course->lab_hours ?? 0);
-            $hasBothComponents = in_array((int) $course->id, $selectedLectureLabCourseIds, true)
+            $hasBothComponents = $courseDeliveryMode !== 'field'
+                && in_array((int) $course->id, $selectedLectureLabCourseIds, true)
                 && $lecHours > 0
                 && $labHours > 0
                 && ! $this->isFieldCourse($course);

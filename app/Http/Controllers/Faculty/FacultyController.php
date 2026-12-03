@@ -7,6 +7,7 @@ use App\Models\Faculty;
 use App\Models\Semester;
 use App\Services\FacultyDesignationService;
 use App\Services\FacultyLoadService;
+use App\Services\Scheduling\History\ApprovedScheduleHistory;
 use App\Services\Scheduling\Support\SchedulingPolicy;
 use App\Services\TeachingHistoryArchive;
 use App\Services\UserFacultyProfileService;
@@ -143,12 +144,11 @@ class FacultyController extends Controller
             ->where('schedules.faculty_id', $faculty->id)
             ->whereIn('schedules.status', SchedulingPolicy::INSTRUCTOR_ASSIGNED_STATUSES)
             ->whereNull('schedules.deleted_at')
-            ->whereNull('semesters.deleted_at')
             ->select([
                 'semesters.id as semester_id',
                 'semesters.academic_year',
                 'semesters.semester',
-                'semesters.is_active',
+                DB::raw('CASE WHEN semesters.deleted_at IS NULL THEN semesters.is_active ELSE 0 END AS is_active'),
                 'schedules.course_id',
                 'schedules.section_id',
                 'courses.course_code',
@@ -159,17 +159,22 @@ class FacultyController extends Controller
             ->distinct()
             ->get();
 
+        $periods = ApprovedScheduleHistory::retainedPeriods($rows->where('is_active', false)
+            ->pluck('semester_id')->map('intval')->unique()->values()->all());
+        foreach ($rows as $row) {
+            if (! $row->is_active && ($period = $periods->get($row->semester_id)) !== null) {
+                $row->academic_year = $period->academic_year;
+                $row->semester = $period->semester;
+            }
+        }
+
         $rows = $rows
-            ->concat($this->archive->rows(
-                [(int) $faculty->id],
-                null,
-                $rows->pluck('semester_id')->map('intval')->unique()->values()->all(),
-            ))
+            ->concat($this->archive->rows([(int) $faculty->id], missingOnly: true))
             ->sort(static fn (object $left, object $right): int => [$right->academic_year, $right->semester, $left->course_code, $left->section_name]
                 <=> [$left->academic_year, $left->semester, $right->course_code, $right->section_name])
             ->values();
 
-        $semesters = $rows->groupBy('semester_id')->map(function ($semesterRows) {
+        $semesters = $rows->groupBy(static fn (object $row): string => "{$row->semester_id}|{$row->academic_year}|{$row->semester}")->map(function ($semesterRows) {
             $first = $semesterRows->first();
 
             return [

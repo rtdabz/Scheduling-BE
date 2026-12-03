@@ -118,6 +118,7 @@ Route::middleware(['auth:sanctum', 'active'])->group(function () {
     Route::middleware('capability:schedule.view')->get('/schedule-history/{version}', [ScheduleHistoryController::class, 'show'])->whereNumber('version');
     Route::middleware(['capability:schedule.view', 'throttle:30,1'])->get('/schedule-history/{version}/export', [ScheduleHistoryController::class, 'export'])->whereNumber('version');
     Route::middleware(['capability:schedule.create', 'throttle:10,1'])->post('/schedule-history/{version}/reuse', [ScheduleHistoryController::class, 'reuse'])->whereNumber('version');
+    Route::middleware(['capability:schedule.create', 'throttle:30,1'])->post('/schedule-history/{version}/reuse/preview', [ScheduleHistoryController::class, 'previewReuse'])->whereNumber('version');
     Route::middleware('capability:schedule.view')->get('room-recovery', [RoomRecoveryController::class, 'index']);
     Route::middleware('capability:schedule.view')->get('room-recovery/transfers', [RoomRecoveryController::class, 'transfers']);
     Route::middleware(['capability:schedule.update', 'throttle:10,1'])->group(function () {
@@ -156,6 +157,8 @@ Route::middleware(['auth:sanctum', 'active'])->group(function () {
 
         Route::get('schedule-submissions/{submission}/snapshot', [DepartmentScheduleController::class, 'submissionSnapshot'])
             ->whereNumber('submission');
+        Route::get('schedule-submissions/{submission}/review-package', [DepartmentScheduleController::class, 'submissionReviewPackage'])
+            ->middleware('capability:schedule.approve_dean,schedule.approve_vpaa')->whereNumber('submission');
         Route::get('schedule-submissions/{submission}/changes', [DepartmentScheduleController::class, 'submissionChanges'])
             ->whereNumber('submission');
         Route::get('schedule-submissions/{submission}/revision-diff', [DepartmentScheduleController::class, 'submissionRevisionDiff'])

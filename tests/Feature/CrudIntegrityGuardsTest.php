@@ -8,6 +8,7 @@ use App\Models\Departments;
 use App\Models\Program;
 use App\Models\Rooms;
 use App\Models\Schedule;
+use App\Models\SchedulingAuditLog;
 use App\Models\Sections;
 use App\Models\Semester;
 use App\Models\User;
@@ -16,8 +17,8 @@ use Illuminate\Support\Facades\DB;
 use Tests\TestCase;
 
 /**
- * Edits and deletions that used to route around a rule enforced elsewhere:
- * a section taking its submitted classes with it, a course leaving a curriculum
+ * Edits and deletions that can affect related records:
+ * a section and its submitted classes, a course leaving a curriculum
  * its cohorts are still timetabled on, and a restore bringing back a record
  * under an archived parent or into an occupied role slot.
  */
@@ -25,7 +26,7 @@ class CrudIntegrityGuardsTest extends TestCase
 {
     use RefreshDatabase;
 
-    public function test_a_section_with_submitted_classes_cannot_be_deleted(): void
+    public function test_a_section_with_legacy_submitted_classes_can_be_deleted_and_audited(): void
     {
         $fixture = $this->fixture();
         $section = $this->section($fixture);
@@ -33,10 +34,15 @@ class CrudIntegrityGuardsTest extends TestCase
 
         $this->actingAs($fixture['secretary'])
             ->deleteJson("/api/sections/{$section->id}")
-            ->assertStatus(422);
+            ->assertOk();
 
-        $this->assertDatabaseHas('sections', ['id' => $section->id]);
-        $this->assertDatabaseHas('schedules', ['id' => $schedule->id]);
+        $this->assertDatabaseMissing('sections', ['id' => $section->id]);
+        $this->assertDatabaseMissing('schedules', ['id' => $schedule->id]);
+        $audit = SchedulingAuditLog::where('action', 'revision_section_deleted')->sole();
+        $this->assertNull($audit->schedule_submission_id);
+        $this->assertSame($fixture['secretary']->id, $audit->user_id);
+        $this->assertSame($section->id, $audit->metadata['section']['id']);
+        $this->assertSame('submitted', $audit->historyVersion->items()->sole()->before_snapshot['status']);
     }
 
     public function test_a_section_with_only_draft_classes_can_still_be_deleted(): void

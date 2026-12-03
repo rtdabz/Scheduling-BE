@@ -5,16 +5,21 @@ namespace App\Models;
 use App\Services\CourseTeachingAssignments;
 use Illuminate\Database\Eloquent\Model;
 use App\Services\Scheduling\Support\SchedulingPolicy;
-use Illuminate\Database\Eloquent\SoftDeletes;
+use App\Models\Concerns\RecordsArchive;
 use Illuminate\Support\Facades\DB;
 
 class Course extends Model
 {
-    use SoftDeletes;
+    use RecordsArchive;
 
     protected $table = 'courses';
 
-    protected $hidden = ['teachingAssignments'];
+    protected $hidden = ['teachingAssignments', 'code_program_scope', 'split_from_course_id'];
+
+    public function replicate(?array $except = null)
+    {
+        return parent::replicate([...($except ?? []), 'code_program_scope', 'split_from_course_id']);
+    }
 
     /** A retained semester's view must never write into the active projection. */
     protected ?int $teachingSemesterContext = null;
@@ -100,6 +105,12 @@ class Course extends Model
                 SchedulingPolicy::clearFieldCourseCache();
             }
         });
+    }
+
+    public function scopeForCurriculumCatalog($query, int $departmentId, ?int $programId)
+    {
+        return $query->where('courses.department_id', $departmentId)
+            ->where('courses.program_id', $programId);
     }
 
     /**

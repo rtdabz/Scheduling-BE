@@ -148,7 +148,7 @@ class ScheduleResetTest extends TestCase
         $url = "/api/departments/{$f['department']->id}/submit-schedules";
         $selection = ['section_ids' => [$f['section']->id, $otherSection->id]];
         $this->actingAs($f['user'])->postJson($url, $selection)->assertOk();
-        $this->actingAs($dean)->postJson("/api/departments/{$f['department']->id}/return-by-dean", [
+        $this->actingAs($dean)->postJson("/api/departments/{$f['department']->id}/return-by-dean", $this->scheduleReviewPayload(ScheduleSubmission::query()->latest('id')->firstOrFail()->id, 'dean') + [
             'rejection_reason' => 'Correct the first section.',
         ])->assertOk();
         $returned = ScheduleSubmission::query()->latest('id')->firstOrFail();

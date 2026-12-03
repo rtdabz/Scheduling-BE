@@ -41,10 +41,11 @@ class ScheduleGenerationPreflightService
                 $issues[] = $this->courseIssue('course_assigned_to_another_program', ProgramCourseVisibility::ASSIGNED_ELSEWHERE, $section, $course, 'Remove this course from the source program selection.');
             }
         }
+        $integratedIds = array_map('intval', $options['selected_split_session_course_ids'] ?? []);
         foreach ($courses as $course) {
             $mode = $options['delivery_modes_by_course_id'][$course->id] ?? $options['mode'] ?? 'on-site';
-            if ($mode === 'field' && ! SchedulingPolicy::isFieldSchedulingEligible($course)) {
-                $issues[] = $this->courseIssue('room_type_match', SchedulingPolicy::LABORATORY_FIELD_MESSAGE, $section, $course, 'Choose on-site delivery with a laboratory room or Room TBA.');
+            if ($mode === 'field' && in_array((int) $course->id, $integratedIds, true)) {
+                $issues[] = $this->courseIssue('hybrid_mode', 'Choose Regular configuration for Field delivery.', $section, $course, 'Switch the course to Regular or choose an on-site laboratory room.');
             }
         }
         if ($issues !== []) {

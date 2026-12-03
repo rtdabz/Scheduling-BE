@@ -9,6 +9,7 @@ use App\Models\InstitutionSetting;
 use App\Models\Program;
 use App\Models\Rooms;
 use App\Models\Schedule;
+use App\Models\ScheduleHistoryItem;
 use App\Models\ScheduleHistoryVersion;
 use App\Models\ScheduleSubmission;
 use App\Models\Sections;
@@ -74,8 +75,8 @@ class ScheduleSignatoryHistoryTest extends TestCase
     public function test_an_approved_schedule_keeps_its_officials_after_they_are_replaced_or_renamed(): void
     {
         $submissionId = $this->submit();
-        $this->actingAs($this->dean)->postJson($this->url('approve-by-dean'), ['schedule_submission_id' => $submissionId])->assertOk();
-        $this->actingAs($this->vpaa)->postJson($this->url('approve-by-vpaa'), ['schedule_submission_id' => $submissionId])->assertOk();
+        $this->actingAs($this->dean)->postJson($this->url('approve-by-dean'), $this->scheduleReviewPayload($submissionId, 'dean'))->assertOk();
+        $this->actingAs($this->vpaa)->postJson($this->url('approve-by-vpaa'), $this->scheduleReviewPayload($submissionId, 'vpaa'))->assertOk();
 
         $this->replaceAllOfficials();
 
@@ -99,8 +100,8 @@ class ScheduleSignatoryHistoryTest extends TestCase
     public function test_reports_and_load_sheets_print_the_recorded_officials_after_they_change(): void
     {
         $submissionId = $this->submit();
-        $this->actingAs($this->dean)->postJson($this->url('approve-by-dean'), ['schedule_submission_id' => $submissionId])->assertOk();
-        $this->actingAs($this->vpaa)->postJson($this->url('approve-by-vpaa'), ['schedule_submission_id' => $submissionId])->assertOk();
+        $this->actingAs($this->dean)->postJson($this->url('approve-by-dean'), $this->scheduleReviewPayload($submissionId, 'dean'))->assertOk();
+        $this->actingAs($this->vpaa)->postJson($this->url('approve-by-vpaa'), $this->scheduleReviewPayload($submissionId, 'vpaa'))->assertOk();
         $faculty = Faculty::create(['first_name' => 'Assigned', 'last_name' => 'Instructor', 'department_id' => $this->department->id,
             'employment_type' => 'full-time', 'status' => 'active']);
         Schedule::query()->update(['faculty_id' => $faculty->id, 'faculty_assignment_done' => true, 'status' => 'finalized']);
@@ -128,8 +129,8 @@ class ScheduleSignatoryHistoryTest extends TestCase
     public function test_a_returned_schedule_keeps_the_dean_who_returned_it(): void
     {
         $submissionId = $this->submit();
-        $this->actingAs($this->dean)->postJson($this->url('return-by-dean'), [
-            'schedule_submission_id' => $submissionId, 'rejection_reason' => 'Fix Monday.',
+        $this->actingAs($this->dean)->postJson($this->url('return-by-dean'), $this->scheduleReviewPayload($submissionId, 'dean') + [
+            'rejection_reason' => 'Fix Monday.',
         ])->assertOk();
 
         $this->replaceAllOfficials();
@@ -146,8 +147,8 @@ class ScheduleSignatoryHistoryTest extends TestCase
     public function test_a_finalized_semester_snapshot_preserves_the_original_signatories_after_officials_change(): void
     {
         $submissionId = $this->submit();
-        $this->actingAs($this->dean)->postJson($this->url('approve-by-dean'), ['schedule_submission_id' => $submissionId])->assertOk();
-        $this->actingAs($this->vpaa)->postJson($this->url('approve-by-vpaa'), ['schedule_submission_id' => $submissionId])->assertOk();
+        $this->actingAs($this->dean)->postJson($this->url('approve-by-dean'), $this->scheduleReviewPayload($submissionId, 'dean'))->assertOk();
+        $this->actingAs($this->vpaa)->postJson($this->url('approve-by-vpaa'), $this->scheduleReviewPayload($submissionId, 'vpaa'))->assertOk();
         $recorded = ScheduleSubmission::findOrFail($submissionId)->signatories;
         $faculty = Faculty::create(['first_name' => 'Assigned', 'last_name' => 'Instructor', 'department_id' => $this->department->id,
             'employment_type' => 'full-time', 'status' => 'active']);
@@ -202,6 +203,57 @@ class ScheduleSignatoryHistoryTest extends TestCase
         $this->assertNull($snapshots[$legacy->id]['snapshot']['signatories']);
     }
 
+    public function test_legacy_snapshot_recovers_only_verifiable_approval_signatories(): void
+    {
+        $section = $this->section;
+        $course = Schedule::query()->sole()->course_id;
+        $signature = ['reviewed' => ['name' => 'Recorded Dean', 'acted_at' => now()->subMinute()->toIso8601String()], 'frozen' => true];
+        $attributes = [
+            'semester_id' => $this->semester->id, 'department_id' => $this->department->id,
+            'academic_year' => $this->semester->academic_year, 'semester' => $this->semester->semester,
+        ];
+        $class = ['section_id' => $section->id, 'course_id' => $course];
+        $approval = ScheduleHistoryVersion::create($attributes + [
+            'source' => 'department_workflow', 'action' => 'schedule_approved_by_vpaa', 'signatories' => $signature,
+        ]);
+        foreach ([100, 101, 102, 103] as $id) {
+            ScheduleHistoryItem::create([
+                'history_version_id' => $approval->id, 'original_schedule_id' => $id, 'after_snapshot' => $class,
+            ]);
+        }
+        $unsignedApproval = ScheduleHistoryVersion::create($attributes + [
+            'source' => 'department_workflow', 'action' => 'schedule_approved_by_vpaa',
+        ]);
+        ScheduleHistoryItem::create([
+            'history_version_id' => $unsignedApproval->id, 'original_schedule_id' => 103, 'after_snapshot' => $class,
+        ]);
+        $archive = ScheduleHistoryVersion::create($attributes + ['source' => 'semester_change', 'action' => 'schedule_semester_archived']);
+        $items = [
+            100 => $class,
+            101 => array_replace($class, ['course_id' => $course + 999]),
+            102 => $class + ['signatories' => null],
+            103 => $class,
+        ];
+        foreach ($items as $id => $snapshot) {
+            ScheduleHistoryItem::create([
+                'history_version_id' => $archive->id, 'original_schedule_id' => $id, 'after_snapshot' => $snapshot,
+            ]);
+        }
+
+        $url = "/api/schedule-history/{$archive->id}";
+        $this->actingAs($this->vpaa)->getJson($url)->assertOk()
+            ->assertJsonPath('data.snapshots.0.snapshot.signatories', $signature)
+            ->assertJsonPath('data.snapshots.0.signatories_provenance.source_history_version_id', $approval->id)
+            ->assertJsonPath('data.snapshots.1.signatories_provenance.status', 'unavailable')
+            ->assertJsonPath('data.snapshots.2.signatories_provenance.status', 'unavailable')
+            ->assertJsonPath('data.snapshots.3.signatories_provenance.status', 'unavailable');
+        $this->getJson($url.'/export')->assertOk()
+            ->assertJsonPath('approval.section_signatories.0.signatories', $signature)
+            ->assertJsonPath('approval.section_signatories.0.status', 'recovered_from_approval')
+            ->assertJsonPath('approval.section_signatories.1.status', 'unavailable');
+        $this->assertSame($items, $archive->items()->orderBy('id')->get()->pluck('after_snapshot', 'original_schedule_id')->all());
+    }
+
     public function test_an_official_replaced_before_acting_is_succeeded_by_the_new_one(): void
     {
         $submissionId = $this->submit();
@@ -211,7 +263,7 @@ class ScheduleSignatoryHistoryTest extends TestCase
         $payload = $this->actingAs($newDean)->getJson('/api/initial-data?approval_queue=1')->assertOk();
         $this->assertSame('Nadia Dean', $payload->json("schedule_signatories.{$submissionId}.reviewed.name"));
 
-        $this->postJson($this->url('approve-by-dean'), ['schedule_submission_id' => $submissionId])->assertOk();
+        $this->postJson($this->url('approve-by-dean'), $this->scheduleReviewPayload($submissionId, 'dean'))->assertOk();
         $newDean->update(['name' => 'Nadia Renamed']);
 
         $this->assertSame('Nadia Dean', ScheduleSubmission::find($submissionId)->signatories['reviewed']['name']);
@@ -220,7 +272,7 @@ class ScheduleSignatoryHistoryTest extends TestCase
     public function test_a_recalled_and_resubmitted_schedule_records_each_revision_separately(): void
     {
         $firstId = $this->submit();
-        $this->actingAs($this->dean)->postJson($this->url('approve-by-dean'), ['schedule_submission_id' => $firstId])->assertOk();
+        $this->actingAs($this->dean)->postJson($this->url('approve-by-dean'), $this->scheduleReviewPayload($firstId, 'dean'))->assertOk();
         $this->actingAs($this->grantCapabilities($this->programHead))
             ->postJson($this->url('withdraw-submission'), ['section_ids' => [$this->section->id]])->assertOk();
 
@@ -279,7 +331,7 @@ class ScheduleSignatoryHistoryTest extends TestCase
     {
         $submissionId = $this->submit();
         $this->dean->update(['is_active' => false]);
-        $this->actingAs($this->vpaa)->postJson($this->url('approve-by-dean'), ['schedule_submission_id' => $submissionId])->assertOk();
+        $this->actingAs($this->vpaa)->postJson($this->url('approve-by-dean'), $this->scheduleReviewPayload($submissionId, 'dean'))->assertOk();
         $recorded = ScheduleSubmission::findOrFail($submissionId)->signatories;
         $this->assertSame('Not recorded', $recorded['reviewed']['name']);
         $this->assertNull($recorded['reviewed']['user_id']);
@@ -291,7 +343,7 @@ class ScheduleSignatoryHistoryTest extends TestCase
     public function test_completed_dean_slot_cannot_be_changed_while_awaiting_vpaa(): void
     {
         $id = $this->submit();
-        $this->actingAs($this->dean)->postJson($this->url('approve-by-dean'), ['schedule_submission_id' => $id])->assertOk();
+        $this->actingAs($this->dean)->postJson($this->url('approve-by-dean'), $this->scheduleReviewPayload($id, 'dean'))->assertOk();
         $recorded = ScheduleSubmission::findOrFail($id)->signatories;
         $this->assertFalse($recorded['frozen']);
         $altered = $recorded;

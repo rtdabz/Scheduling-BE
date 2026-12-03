@@ -28,6 +28,27 @@ class ScheduleApprovalCacheInvalidationTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_pending_department_badges_exclude_outgoing_meetings(): void
+    {
+        ['department' => $department, 'schedule' => $schedule] = $this->fixture('submitted');
+        $dean = $this->grantCapabilities(User::factory()->create(['role' => 'dean', 'department_id' => $department->id]), ['schedule.view']);
+        $vpaa = $this->grantCapabilities(User::factory()->create(['role' => 'vpaa']), ['schedule.view']);
+        $url = '/api/schedules/pending-department-count';
+        $this->actingAs($dean)->getJson($url)->assertOk()->assertJsonPath('count', 1);
+        $schedule->update(['status' => 'approved_by_dean']);
+        $this->actingAs($vpaa)->getJson($url)->assertOk()->assertJsonPath('count', 1);
+        $next = Semester::create(['academic_year' => '2027-2028', 'semester' => '1st', 'is_enabled' => true]);
+        $this->patchJson("/api/semesters/{$next->id}/activate")->assertOk();
+        $this->getJson($url)->assertOk()->assertJsonPath('count', 0);
+        $schedule->update(['status' => 'submitted']);
+        $this->actingAs($dean)->getJson($url)->assertOk()->assertJsonPath('count', 0);
+
+        $next->update(['is_active' => false]);
+        $this->getJson($url)->assertOk()->assertJsonPath('count', 0);
+        $this->getJson('/api/schedules?semester_id=active')->assertOk()->assertExactJson([]);
+        $this->getJson('/api/schedules?semester_id=0')->assertUnprocessable();
+    }
+
     public function test_dean_approval_is_visible_in_the_next_initial_data_read(): void
     {
         ['department' => $department, 'section' => $section, 'schedule' => $schedule] = $this->fixture('submitted');
@@ -42,7 +63,7 @@ class ScheduleApprovalCacheInvalidationTest extends TestCase
             ->assertJsonPath('schedule_submissions.0.status', 'pending_dean');
 
         $this->actingAs($dean)
-            ->postJson("/api/departments/{$department->id}/approve-by-dean")
+            ->postJson("/api/departments/{$department->id}/approve-by-dean", $this->scheduleReviewPayload($submission->id, 'dean'))
             ->assertOk();
 
         $this->actingAs($dean)->getJson('/api/initial-data')->assertOk()
@@ -56,7 +77,7 @@ class ScheduleApprovalCacheInvalidationTest extends TestCase
     public function test_vpaa_approval_is_visible_in_the_next_initial_data_read(): void
     {
         ['department' => $department, 'section' => $section] = $this->fixture('approved_by_dean');
-        $this->submission($department, $section, 'pending_vpaa');
+        $submission = $this->submission($department, $section, 'pending_vpaa');
         $vpaa = $this->grantCapabilities(
             User::factory()->create(['role' => 'vpaa', 'department_id' => null]),
             ['schedule.view', 'schedule.approve_vpaa'],
@@ -66,7 +87,7 @@ class ScheduleApprovalCacheInvalidationTest extends TestCase
             ->assertJsonPath('schedule_submissions.0.status', 'pending_vpaa');
 
         $this->actingAs($vpaa)
-            ->postJson("/api/departments/{$department->id}/approve-by-vpaa")
+            ->postJson("/api/departments/{$department->id}/approve-by-vpaa", $this->scheduleReviewPayload($submission->id, 'vpaa'))
             ->assertOk();
 
         $this->actingAs($vpaa)->getJson('/api/initial-data')->assertOk()
@@ -77,7 +98,7 @@ class ScheduleApprovalCacheInvalidationTest extends TestCase
     public function test_a_dean_return_is_visible_in_the_next_initial_data_read(): void
     {
         ['department' => $department, 'section' => $section] = $this->fixture('submitted');
-        $this->submission($department, $section, 'pending_dean');
+        $submission = $this->submission($department, $section, 'pending_dean');
         $dean = $this->grantCapabilities(
             User::factory()->create(['role' => 'dean', 'department_id' => $department->id]),
             ['schedule.view', 'schedule.approve_dean'],
@@ -87,7 +108,7 @@ class ScheduleApprovalCacheInvalidationTest extends TestCase
             ->assertJsonPath('schedule_submissions.0.status', 'pending_dean');
 
         $this->actingAs($dean)
-            ->postJson("/api/departments/{$department->id}/return-by-dean", [
+            ->postJson("/api/departments/{$department->id}/return-by-dean", $this->scheduleReviewPayload($submission->id, 'dean') + [
                 'rejection_reason' => 'Two classes overlap on Monday.',
             ])
             ->assertOk();

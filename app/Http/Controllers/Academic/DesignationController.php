@@ -6,11 +6,13 @@ use App\Http\Controllers\Controller;
 use App\Http\Requests\Designation\StoreDesignationRequest;
 use App\Http\Requests\Designation\UpdateDesignationRequest;
 use App\Models\Designation;
+use App\Services\DesignationHierarchy;
 use App\Services\FacultyDesignationService;
 use App\Support\ApiCache;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
 
 class DesignationController extends Controller
 {
@@ -62,11 +64,19 @@ class DesignationController extends Controller
     public function store(StoreDesignationRequest $request): JsonResponse
     {
         $payload = $this->normalize($request->validated());
-        if ($refusal = $this->refuseParent($payload['parent_id'] ?? null)) {
-            return $refusal;
-        }
+        $designation = DB::transaction(function () use ($payload) {
+            DesignationHierarchy::lock();
+            $parentId = $payload['parent_id'] ?? null;
+            if ($refusal = $this->refuseParent($parentId)) {
+                return $refusal;
+            }
+            $this->ensureSiblingNameAvailable($payload['name'], $parentId);
 
-        $designation = Designation::create($payload);
+            return Designation::create($payload);
+        }, 3);
+        if ($designation instanceof JsonResponse) {
+            return $designation;
+        }
         $this->flush();
 
         return response()->json([
@@ -77,35 +87,60 @@ class DesignationController extends Controller
 
     public function update(UpdateDesignationRequest $request, Designation $designation): JsonResponse
     {
-        $payload = $this->normalize($request->validated(), $designation);
-        if (array_key_exists('parent_id', $payload)
-            && ($refusal = $this->refuseParent($payload['parent_id'], $designation))) {
-            return $refusal;
-        }
+        $validated = $request->validated();
+        $result = DB::transaction(function () use ($designation, $validated) {
+            DesignationHierarchy::lock();
+            $designation = Designation::query()->findOrFail($designation->id);
+            $payload = $this->normalize($validated, $designation);
+            if (array_key_exists('parent_id', $payload)
+                && ($refusal = $this->refuseParent($payload['parent_id'], $designation))) {
+                return $refusal;
+            }
+            if (array_key_exists('name', $payload) || array_key_exists('parent_id', $payload)) {
+                $parentId = array_key_exists('parent_id', $payload) ? $payload['parent_id'] : $designation->parent_id;
+                $this->ensureSiblingNameAvailable($payload['name'] ?? $designation->name, $parentId, (int) $designation->id);
+            }
 
-        $deloadChanged = array_key_exists('deload_units', $payload)
-            && (int) $payload['deload_units'] !== (int) $designation->deload_units;
-
-        $holdersUpdated = 0;
-
-        DB::transaction(function () use ($designation, $payload, $deloadChanged, &$holdersUpdated): void {
+            $deloadChanged = array_key_exists('deload_units', $payload)
+                && (int) $payload['deload_units'] !== (int) $designation->deload_units;
             $designation->update($payload);
 
-            if ($deloadChanged) {
-                $holdersUpdated = $this->holdings->refreshHolders($designation);
-            }
-        });
+            return $deloadChanged ? $this->holdings->refreshHolders($designation) : 0;
+        }, 3);
+        if ($result instanceof JsonResponse) {
+            return $result;
+        }
 
         $this->flush();
 
         return response()->json([
             'message' => 'Designation updated successfully.',
-            'holders_updated' => $holdersUpdated,
+            'holders_updated' => $result,
             'data' => $designation->fresh()->load('parent:id,name')->loadCount(['faculties', 'children']),
         ]);
     }
 
     public function destroy(Designation $designation): JsonResponse
+    {
+        $blocked = DB::transaction(function () use ($designation): ?JsonResponse {
+            DesignationHierarchy::lock();
+            $designation = Designation::query()->findOrFail($designation->id);
+            if ($blocked = $this->archiveRefusal($designation)) {
+                return $blocked;
+            }
+            $designation->delete();
+
+            return null;
+        }, 3);
+        if ($blocked !== null) {
+            return $blocked;
+        }
+        $this->flush();
+
+        return response()->json(['message' => 'Designation archived successfully.']);
+    }
+
+    private function archiveRefusal(Designation $designation): ?JsonResponse
     {
         $holders = $designation->faculties()->count();
 
@@ -126,10 +161,7 @@ class DesignationController extends Controller
             ], 409);
         }
 
-        DB::transaction(fn () => $designation->delete());
-        $this->flush();
-
-        return response()->json(['message' => 'Designation archived successfully.']);
+        return null;
     }
 
     private function refuseParent(?int $parentId, ?Designation $designation = null): ?JsonResponse
@@ -138,30 +170,20 @@ class DesignationController extends Controller
             return null;
         }
 
-        $refuse = static fn (string $message): JsonResponse => response()->json([
+        $parent = Designation::query()->withCount('faculties')->find($parentId);
+        $message = DesignationHierarchy::parentProblem($parentId, $parent, $designation?->loadCount('children'));
+
+        return $message === null ? null : response()->json([
             'message' => $message,
             'errors' => ['parent_id' => [$message]],
         ], 422);
+    }
 
-        if ($designation !== null && $parentId === (int) $designation->id) {
-            return $refuse('A designation cannot sit under itself.');
+    private function ensureSiblingNameAvailable(string $name, ?int $parentId, ?int $ignoreId = null): void
+    {
+        if (Designation::query()->withSiblingName($name, $parentId, $ignoreId)->exists()) {
+            throw ValidationException::withMessages(['name' => 'This designation is already added.']);
         }
-
-        $parent = Designation::query()->withCount('faculties')->find($parentId);
-        if ($parent === null) {
-            return $refuse('The parent designation no longer exists.');
-        }
-        if ($parent->parent_id !== null) {
-            return $refuse("{$parent->name} is itself a sub-designation. Sub-designations go one level deep.");
-        }
-        if ($designation !== null && $designation->children()->exists()) {
-            return $refuse("{$designation->name} has sub-designations of its own, so it cannot become one.");
-        }
-        if ($parent->faculties_count > 0 && ! $parent->children()->exists()) {
-            return $refuse("{$parent->name} is held by {$parent->faculties_count} instructor(s). Clear it from them before adding sub-designations under it.");
-        }
-
-        return null;
     }
 
     /**

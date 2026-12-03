@@ -1015,6 +1015,17 @@ final class SchedulingPolicy
         return max(0, intdiv($minutes, self::SLOT_MINUTES));
     }
 
+    public static function timeGrid(): array
+    {
+        return [
+            'opening_time' => substr(self::openingTime(), 0, 5),
+            'closing_time' => substr(self::closingTime(), 0, 5),
+            'field_end_time' => substr(self::fieldDayEndTime(), 0, 5),
+            'slot_minutes' => self::SLOT_MINUTES,
+            'slot_count' => self::totalSlots(),
+        ];
+    }
+
     public static function normalizeTime(string $time): string
     {
         return strlen($time) === 5 ? $time.':00' : $time;
@@ -1499,7 +1510,7 @@ final class SchedulingPolicy
         return isset(self::fieldCourseCodeMap($departmentId)[$code]);
     }
 
-    public const LABORATORY_FIELD_MESSAGE = 'Courses with laboratory requirements cannot use Field placement. Choose a laboratory room or Room TBA.';
+    public const LABORATORY_FIELD_MESSAGE = 'Courses with laboratory requirements must retain their laboratory room requirement. Choose Field when configuring a Regular class.';
 
     public static function isFieldSchedulingEligible(Course|array $course): bool
     {

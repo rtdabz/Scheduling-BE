@@ -40,17 +40,21 @@ final class ActorIdentity
 
     public static function authentication(AuthenticationAuditLog $log): ?array
     {
-        $metadata = $log->metadata ?? [];
+        return self::authenticationFrom($log->metadata ?? [], $log->event, $log->actor_user_id);
+    }
+
+    public static function authenticationFrom(array $metadata, string $event, ?int $actorId): ?array
+    {
         if (array_key_exists('_actor', $metadata)) {
-            return self::recorded($metadata, $log->actor_user_id);
+            return self::recorded($metadata, $actorId);
         }
         $subject = $metadata['_subject'] ?? null;
         // Legacy subjects establish actors only for self-actions, never administrative actions.
-        if (is_array($subject) && in_array($log->event, self::SELF_EVENTS, true)
-            && ($log->actor_user_id === null || (int) $log->actor_user_id === (int) ($subject['id'] ?? 0))) {
+        if (is_array($subject) && in_array($event, self::SELF_EVENTS, true)
+            && ($actorId === null || $actorId === (int) ($subject['id'] ?? 0))) {
             return $subject + ['provenance' => 'recorded_subject'];
         }
 
-        return self::recorded($metadata, $log->actor_user_id);
+        return self::recorded($metadata, $actorId);
     }
 }

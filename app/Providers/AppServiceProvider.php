@@ -18,7 +18,6 @@ use App\Services\Scheduling\Recommendations\RecommendationEngine;
 use App\Services\Scheduling\Recommendations\RecommendationSource;
 use App\Services\Scheduling\Support\SchedulingPolicy;
 use App\Services\Scheduling\Support\SchedulingQueryCounter;
-use App\Support\ArchiveAuditRecorder;
 use App\Support\LiveUpdateRecorder;
 use App\Support\LiveUpdates;
 use Illuminate\Http\Middleware\TrustProxies;
@@ -68,7 +67,6 @@ class AppServiceProvider extends ServiceProvider
         }
 
         LiveUpdateRecorder::register($this->app);
-        ArchiveAuditRecorder::register();
 
         Event::listen(JobProcessing::class, static function (): void {
             SchedulingPolicy::clearFieldCourseCache();

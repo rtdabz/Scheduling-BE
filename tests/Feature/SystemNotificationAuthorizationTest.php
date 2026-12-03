@@ -323,21 +323,26 @@ class SystemNotificationAuthorizationTest extends TestCase
         $office->update(['role' => $officeRole]);
         $scheduler = $this->users['program_head'];
         $base = "/api/departments/{$this->department->id}";
-        $this->actingAs($scheduler)->postJson("{$base}/submit-schedules")->assertOk();
+        $submissionId = $this->actingAs($scheduler)->postJson("{$base}/submit-schedules")->assertOk()->json('schedule_submission_id');
         $this->assertRecipients('schedule_submitted', ['secretary', 'program_head', 'dean']);
-        $this->actingAs($this->users['dean'])->postJson("{$base}/return-by-dean", ['rejection_reason' => 'Move the class'])->assertOk();
+        $this->actingAs($this->users['dean'])->postJson("{$base}/return-by-dean", $this->scheduleReviewPayload($submissionId, 'dean') + ['rejection_reason' => 'Move the class'])->assertOk();
+        $this->artisan('queue:work database --once')->assertSuccessful();
         $this->assertRecipients('schedule_returned_by_dean', ['secretary', 'program_head', 'dean']);
         $this->actingAs($scheduler)->patchJson("/api/schedules/{$this->schedule->id}", ['day' => 'Tuesday'])->assertOk();
-        $this->actingAs($scheduler)->postJson("{$base}/submit-schedules")->assertOk();
+        $submissionId = $this->actingAs($scheduler)->postJson("{$base}/submit-schedules")->assertOk()->json('schedule_submission_id');
         $this->assertSame(2, SystemNotification::where('user_id', $this->users['dean']->id)->where('type', 'schedule_submitted')->count());
-        $this->actingAs($this->users['dean'])->postJson("{$base}/approve-by-dean")->assertOk();
+        $this->actingAs($this->users['dean'])->postJson("{$base}/approve-by-dean", $this->scheduleReviewPayload($submissionId, 'dean'))->assertOk();
+        $this->artisan('queue:work database --once')->assertSuccessful();
         $this->assertRecipients('schedule_approved_by_dean', ['secretary', 'program_head', 'dean', 'vpaa']);
-        $this->actingAs($this->users['vpaa'])->postJson("{$base}/return-by-vpaa", ['rejection_reason' => 'Move again'])->assertOk();
+        $this->actingAs($this->users['vpaa'])->postJson("{$base}/return-by-vpaa", $this->scheduleReviewPayload($submissionId, 'vpaa') + ['rejection_reason' => 'Move again'])->assertOk();
+        $this->artisan('queue:work database --once')->assertSuccessful();
         $this->assertRecipients('schedule_returned_by_vpaa', ['secretary', 'program_head', 'dean', 'vpaa']);
         $this->actingAs($scheduler)->patchJson("/api/schedules/{$this->schedule->id}", ['day' => 'Wednesday'])->assertOk();
-        $this->actingAs($scheduler)->postJson("{$base}/submit-schedules")->assertOk();
-        $this->actingAs($this->users['dean'])->postJson("{$base}/approve-by-dean")->assertOk();
-        $this->actingAs($this->users['vpaa'])->postJson("{$base}/approve-by-vpaa")->assertOk();
+        $submissionId = $this->actingAs($scheduler)->postJson("{$base}/submit-schedules")->assertOk()->json('schedule_submission_id');
+        $this->actingAs($this->users['dean'])->postJson("{$base}/approve-by-dean", $this->scheduleReviewPayload($submissionId, 'dean'))->assertOk();
+        $this->actingAs($this->users['vpaa'])->postJson("{$base}/approve-by-vpaa", $this->scheduleReviewPayload($submissionId, 'vpaa'))->assertOk();
+        $this->artisan('queue:work database --once')->assertSuccessful();
+        $this->artisan('queue:work database --once')->assertSuccessful();
         $this->assertRecipients('schedule_approved_by_vpaa', ['secretary', 'program_head', 'dean', 'vpaa']);
     }
 

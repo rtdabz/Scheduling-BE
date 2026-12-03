@@ -85,7 +85,7 @@ class ScheduleHistoryReuseTest extends TestCase
         $before = $version->items()->first()->toArray();
 
         $response = $this->actingAs($this->ctx['secretary'], 'sanctum')
-            ->postJson("/api/schedule-history/{$version->id}/reuse")
+            ->postJson("/api/schedule-history/{$version->id}/reuse", ['expected_active_semester_id' => $this->ctx['active']->id])
             ->assertCreated()
             ->assertJsonPath('section_count', 1);
 
@@ -106,6 +106,69 @@ class ScheduleHistoryReuseTest extends TestCase
         $this->assertSame(1, ScheduleHistoryVersion::query()->whereKey($version->id)->count());
         $this->assertTrue(SchedulingAuditLog::query()->where('action', 'schedule_created')
             ->where('metadata->reused_history_version_id', $version->id)->exists());
+    }
+
+    public function test_reuse_previews_and_revalidates_a_replacement_for_an_archived_room(): void
+    {
+        $url = "/api/schedule-history/{$this->ctx['version']->id}/reuse";
+        $itemId = $this->ctx['version']->items()->sole()->id;
+        $original = $this->ctx['room'];
+        $original->delete();
+        $replacement = Rooms::create([
+            'room_code' => 'IT-202', 'room_type' => 'lecture', 'status' => 'available', 'department_id' => $this->ctx['department']->id,
+        ]);
+        $payload = ['expected_active_semester_id' => $this->ctx['active']->id];
+        $this->actingAs($this->ctx['secretary'])->postJson($url.'/preview', $payload)
+            ->assertUnprocessable()->assertJsonPath('issues.0.code', 'room_archived')
+            ->assertJsonPath('issues.0.history_item_id', $itemId)->assertJsonPath('issues.0.room_id', $original->id);
+        $this->postJson($url.'/preview', $payload + ['room_replacements' => [
+            ['history_item_id' => $itemId, 'room_id' => 999999],
+        ]])->assertUnprocessable()->assertJsonPath('issues.0.code', 'room_missing');
+        $this->postJson($url.'/preview', $payload + ['room_replacements' => [
+            ['history_item_id' => $itemId + 1, 'room_id' => $replacement->id],
+        ]])->assertUnprocessable()->assertJsonPath('issues.0.code', 'invalid_room_replacement');
+
+        $payload['room_replacements'] = [['history_item_id' => $itemId, 'room_id' => $replacement->id]];
+        $this->postJson($url.'/preview', $payload)->assertOk()->assertJsonPath('schedule_count', 1)
+            ->assertJsonPath('room_replacements.0.room_code', 'IT-202');
+        $this->assertDatabaseCount('schedules', 0);
+        $this->assertDatabaseMissing('scheduling_audit_logs', ['action' => 'schedule_created']);
+
+        $replacement->update(['status' => 'not available']);
+        $this->postJson($url, $payload)->assertUnprocessable()->assertJsonPath('issues.0.code', 'room_unavailable');
+        $this->assertDatabaseCount('schedules', 0);
+
+        $replacement->update(['status' => 'available']);
+        $this->postJson($url, $payload)->assertCreated()->assertJsonPath('schedules.0.room_id', $replacement->id);
+        $this->assertSame($original->id, (int) $this->ctx['version']->items()->sole()->after_snapshot['room_id']);
+    }
+
+    public function test_reuse_requires_the_confirmed_destination_even_when_both_periods_have_the_same_semester(): void
+    {
+        $next = Semester::create(['academic_year' => '2027-2028', 'semester' => '1st', 'is_active' => true, 'is_enabled' => true]);
+        $url = "/api/schedule-history/{$this->ctx['version']->id}/reuse";
+
+        $this->actingAs($this->ctx['secretary'], 'sanctum')->postJson($url)
+            ->assertUnprocessable()->assertJsonValidationErrors('expected_active_semester_id');
+        $this->postReuse()->assertConflict()->assertJsonPath('issues.0.check', 'semester');
+        $this->assertDatabaseMissing('schedules', ['semester_id' => $next->id]);
+        $this->assertDatabaseCount('schedules', 0);
+    }
+
+    public function test_reuse_resolves_a_separated_course_by_program_without_changing_history(): void
+    {
+        ['course' => $original, 'curriculum' => $curriculum, 'program' => $program, 'department' => $department, 'version' => $version] = $this->ctx;
+        $other = Program::create(['department_id' => $department->id, 'code' => 'BSCS', 'name' => 'Computer Science']);
+        $original->update(['program_id' => $other->id]);
+        $replacement = $original->replicate()->forceFill(['program_id' => $program->id, 'split_from_course_id' => $original->id]);
+        $replacement->save();
+        DB::table('curriculum_course')->where('curriculum_id', $curriculum->id)
+            ->where('course_id', $original->id)->update(['course_id' => $replacement->id]);
+        $oldSnapshot = $version->items()->firstOrFail()->after_snapshot;
+
+        $this->postReuse()->assertCreated();
+        $this->assertSame($replacement->id, Schedule::query()->sole()->course_id);
+        $this->assertSame($oldSnapshot, $version->items()->firstOrFail()->after_snapshot);
     }
 
     public static function officeRoles(): array
@@ -144,18 +207,18 @@ class ScheduleHistoryReuseTest extends TestCase
         $snapshot = $this->ctx['version']->items()->first()->after_snapshot;
         $snapshot['section_id'] = $this->ctx['activeSection']->id;
         $version = $this->recordOwnershipHistory([$snapshot]);
-        $this->actingAs($this->ctx['secretary']->fresh(), 'sanctum')->postJson("/api/schedule-history/{$version->id}/reuse")
+        $this->actingAs($this->ctx['secretary']->fresh(), 'sanctum')->postJson("/api/schedule-history/{$version->id}/reuse", ['expected_active_semester_id' => $this->ctx['active']->id])
             ->assertForbidden()->assertJsonPath('issues.0.check', 'program');
         // The recorded curriculum still identifies the old owner when a legacy snapshot lacks program_id.
         unset($snapshot['program_id']);
         $legacyVersion = $this->recordOwnershipHistory([$snapshot]);
-        $this->actingAs($this->ctx['secretary']->fresh(), 'sanctum')->postJson("/api/schedule-history/{$legacyVersion->id}/reuse")
+        $this->actingAs($this->ctx['secretary']->fresh(), 'sanctum')->postJson("/api/schedule-history/{$legacyVersion->id}/reuse", ['expected_active_semester_id' => $this->ctx['active']->id])
             ->assertForbidden()->assertJsonPath('issues.0.check', 'program');
         // Likewise, a recorded unheaded program cannot hide current section curriculum ownership.
         $this->ctx['activeSection']->update(['program_id' => null]);
         $snapshot['program_id'] = $other->id;
         $currentVersion = $this->recordOwnershipHistory([$snapshot]);
-        $this->actingAs($this->ctx['secretary']->fresh(), 'sanctum')->postJson("/api/schedule-history/{$currentVersion->id}/reuse")
+        $this->actingAs($this->ctx['secretary']->fresh(), 'sanctum')->postJson("/api/schedule-history/{$currentVersion->id}/reuse", ['expected_active_semester_id' => $this->ctx['active']->id])
             ->assertForbidden()->assertJsonPath('issues.0.check', 'program');
         $this->assertSame(0, Schedule::count());
     }
@@ -167,7 +230,7 @@ class ScheduleHistoryReuseTest extends TestCase
         $snapshot = $this->ctx['version']->items()->first()->after_snapshot;
         unset($snapshot['program_id']);
         $version = $this->recordOwnershipHistory([$snapshot]);
-        $this->actingAs($this->ctx['secretary'], 'sanctum')->postJson("/api/schedule-history/{$version->id}/reuse")->assertForbidden();
+        $this->actingAs($this->ctx['secretary'], 'sanctum')->postJson("/api/schedule-history/{$version->id}/reuse", ['expected_active_semester_id' => $this->ctx['active']->id])->assertForbidden();
         $this->assertSame(0, Schedule::count());
     }
 
@@ -179,7 +242,7 @@ class ScheduleHistoryReuseTest extends TestCase
         $headed = $this->ctx['version']->items()->first()->after_snapshot;
         $unheaded = array_replace($headed, ['section_id' => $section->id, 'program_id' => $other->id]);
         $version = $this->recordOwnershipHistory([$unheaded, $headed]);
-        $this->actingAs($this->ctx['secretary'], 'sanctum')->postJson("/api/schedule-history/{$version->id}/reuse")->assertForbidden();
+        $this->actingAs($this->ctx['secretary'], 'sanctum')->postJson("/api/schedule-history/{$version->id}/reuse", ['expected_active_semester_id' => $this->ctx['active']->id])->assertForbidden();
         $this->assertSame(0, Schedule::count());
     }
 
@@ -194,11 +257,11 @@ class ScheduleHistoryReuseTest extends TestCase
         $legacy = $this->ctx['version']->items()->first()->after_snapshot;
         unset($legacy['program_id'], $legacy['curriculum_id']);
         $legacyVersion = $this->recordOwnershipHistory([$legacy]);
-        $this->actingAs($this->ctx['secretary']->fresh(), 'sanctum')->postJson("/api/schedule-history/{$legacyVersion->id}/reuse")->assertForbidden();
+        $this->actingAs($this->ctx['secretary']->fresh(), 'sanctum')->postJson("/api/schedule-history/{$legacyVersion->id}/reuse", ['expected_active_semester_id' => $this->ctx['active']->id])->assertForbidden();
         $this->assertSame(0, Schedule::count());
 
         $this->ctx['course']->delete();
-        $this->actingAs($this->ctx['secretary']->fresh(), 'sanctum')->postJson("/api/schedule-history/{$legacyVersion->id}/reuse")->assertForbidden();
+        $this->actingAs($this->ctx['secretary']->fresh(), 'sanctum')->postJson("/api/schedule-history/{$legacyVersion->id}/reuse", ['expected_active_semester_id' => $this->ctx['active']->id])->assertForbidden();
         $this->ctx['course']->restore();
 
         $curriculum = Curriculum::create(['name' => 'B curriculum', 'code' => 'B-CURRICULUM', 'department_id' => $this->ctx['department']->id, 'program_id' => $other->id, 'effective_school_year' => '2026-2027', 'status' => 'active']);
@@ -206,14 +269,14 @@ class ScheduleHistoryReuseTest extends TestCase
         $section = Sections::create(['section_name' => 'B 1A', 'year_level' => '1', 'semester' => '1st', 'department_id' => $this->ctx['department']->id, 'program_id' => $other->id, 'curriculum_id' => $curriculum->id, 'semester_id' => $this->ctx['active']->id, 'status' => 'active']);
         $explicit = array_replace($legacy, ['section_id' => $section->id, 'program_id' => $other->id, 'curriculum_id' => $curriculum->id, 'day' => 'Tuesday']);
         $version = $this->recordOwnershipHistory([$explicit]);
-        $this->actingAs($this->ctx['secretary']->fresh(), 'sanctum')->postJson("/api/schedule-history/{$version->id}/reuse")->assertCreated();
+        $this->actingAs($this->ctx['secretary']->fresh(), 'sanctum')->postJson("/api/schedule-history/{$version->id}/reuse", ['expected_active_semester_id' => $this->ctx['active']->id])->assertCreated();
         $head->delete();
-        $this->actingAs($this->ctx['secretary']->fresh(), 'sanctum')->postJson("/api/schedule-history/{$legacyVersion->id}/reuse")->assertCreated();
+        $this->actingAs($this->ctx['secretary']->fresh(), 'sanctum')->postJson("/api/schedule-history/{$legacyVersion->id}/reuse", ['expected_active_semester_id' => $this->ctx['active']->id])->assertCreated();
     }
 
     private function postReuse(): TestResponse
     {
-        return $this->actingAs($this->ctx['secretary']->fresh(), 'sanctum')->postJson("/api/schedule-history/{$this->ctx['version']->id}/reuse");
+        return $this->actingAs($this->ctx['secretary']->fresh(), 'sanctum')->postJson("/api/schedule-history/{$this->ctx['version']->id}/reuse", ['expected_active_semester_id' => $this->ctx['active']->id]);
     }
 
     private function recordOwnershipHistory(array $snapshots): ScheduleHistoryVersion
@@ -229,10 +292,10 @@ class ScheduleHistoryReuseTest extends TestCase
     public function test_a_different_academic_year_is_allowed_but_a_different_term_is_not(): void
     {
         Semester::query()->whereKey($this->ctx['active']->id)->update(['is_active' => false]);
-        Semester::create(['academic_year' => '2026-2027', 'semester' => '2nd', 'is_active' => true, 'is_enabled' => true]);
+        $next = Semester::create(['academic_year' => '2026-2027', 'semester' => '2nd', 'is_active' => true, 'is_enabled' => true]);
 
         $this->actingAs($this->ctx['secretary'], 'sanctum')
-            ->postJson("/api/schedule-history/{$this->ctx['version']->id}/reuse")
+            ->postJson("/api/schedule-history/{$this->ctx['version']->id}/reuse", ['expected_active_semester_id' => $next->id])
             ->assertUnprocessable()
             ->assertJsonPath('issues.0.check', 'semester');
         $this->assertSame(0, Schedule::query()->count());
@@ -247,7 +310,7 @@ class ScheduleHistoryReuseTest extends TestCase
         $before = $this->ctx['version']->items()->get()->toArray();
 
         $response = $this->actingAs($this->ctx['secretary'], 'sanctum')
-            ->postJson("/api/schedule-history/{$this->ctx['version']->id}/reuse")
+            ->postJson("/api/schedule-history/{$this->ctx['version']->id}/reuse", ['expected_active_semester_id' => $this->ctx['active']->id])
             ->assertCreated()
             ->assertJsonPath('section_count', 1);
 
@@ -281,7 +344,7 @@ class ScheduleHistoryReuseTest extends TestCase
         ]);
 
         $response = $this->actingAs($this->ctx['secretary'], 'sanctum')
-            ->postJson("/api/schedule-history/{$this->ctx['version']->id}/reuse");
+            ->postJson("/api/schedule-history/{$this->ctx['version']->id}/reuse", ['expected_active_semester_id' => $this->ctx['active']->id]);
         $this->assertSame(201, $response->status(), $response->getContent());
 
         $rows = Schedule::query()->whereKey($response->json('schedule_ids'))->orderBy('id')->get();
@@ -301,7 +364,7 @@ class ScheduleHistoryReuseTest extends TestCase
         $auditCount = SchedulingAuditLog::query()->count();
 
         $response = $this->actingAs($this->ctx['secretary'], 'sanctum')
-            ->postJson("/api/schedule-history/{$this->ctx['version']->id}/reuse")
+            ->postJson("/api/schedule-history/{$this->ctx['version']->id}/reuse", ['expected_active_semester_id' => $this->ctx['active']->id])
             ->assertUnprocessable()
             ->assertJsonPath('issues.0.check', 'snapshot');
 
@@ -322,7 +385,7 @@ class ScheduleHistoryReuseTest extends TestCase
         ], explicitNulls: true);
 
         $this->actingAs($this->ctx['secretary'], 'sanctum')
-            ->postJson("/api/schedule-history/{$this->ctx['version']->id}/reuse")
+            ->postJson("/api/schedule-history/{$this->ctx['version']->id}/reuse", ['expected_active_semester_id' => $this->ctx['active']->id])
             ->assertUnprocessable();
 
         $this->assertSame(0, Schedule::withTrashed()->count());
@@ -337,7 +400,7 @@ class ScheduleHistoryReuseTest extends TestCase
         ], legacy: false);
 
         $response = $this->actingAs($this->ctx['secretary'], 'sanctum')
-            ->postJson("/api/schedule-history/{$this->ctx['version']->id}/reuse")
+            ->postJson("/api/schedule-history/{$this->ctx['version']->id}/reuse", ['expected_active_semester_id' => $this->ctx['active']->id])
             ->assertCreated();
 
         $rows = Schedule::query()->whereKey($response->json('schedule_ids'))->orderBy('id')->get();
@@ -350,7 +413,7 @@ class ScheduleHistoryReuseTest extends TestCase
         $this->ctx['activeSection']->delete();
 
         $this->actingAs($this->ctx['secretary'], 'sanctum')
-            ->postJson("/api/schedule-history/{$this->ctx['version']->id}/reuse")
+            ->postJson("/api/schedule-history/{$this->ctx['version']->id}/reuse", ['expected_active_semester_id' => $this->ctx['active']->id])
             ->assertUnprocessable()
             ->assertJsonPath('issues.0.check', 'sections');
         $this->assertSame(0, Schedule::query()->count());
@@ -362,7 +425,7 @@ class ScheduleHistoryReuseTest extends TestCase
         $this->ctx['activeSection']->update(['curriculum_id' => $other->id]);
 
         $response = $this->actingAs($this->ctx['secretary'], 'sanctum')
-            ->postJson("/api/schedule-history/{$this->ctx['version']->id}/reuse")
+            ->postJson("/api/schedule-history/{$this->ctx['version']->id}/reuse", ['expected_active_semester_id' => $this->ctx['active']->id])
             ->assertUnprocessable()
             ->assertJsonPath('issues.0.check', 'curriculum');
         $this->assertStringContainsString('BSIT-2024', $response->json('issues.0.message'));
@@ -374,7 +437,7 @@ class ScheduleHistoryReuseTest extends TestCase
         $this->ctx['room']->update(['status' => 'not available']);
 
         $response = $this->actingAs($this->ctx['secretary'], 'sanctum')
-            ->postJson("/api/schedule-history/{$this->ctx['version']->id}/reuse")
+            ->postJson("/api/schedule-history/{$this->ctx['version']->id}/reuse", ['expected_active_semester_id' => $this->ctx['active']->id])
             ->assertUnprocessable();
         $this->assertSame(['facilities'], collect($response->json('issues'))->pluck('check')->unique()->values()->all());
         $this->assertSame(0, Schedule::query()->count());
@@ -386,7 +449,7 @@ class ScheduleHistoryReuseTest extends TestCase
         $this->ctx['faculty']->update(['status' => 'inactive']);
 
         $response = $this->actingAs($this->ctx['secretary'], 'sanctum')
-            ->postJson("/api/schedule-history/{$this->ctx['version']->id}/reuse")
+            ->postJson("/api/schedule-history/{$this->ctx['version']->id}/reuse", ['expected_active_semester_id' => $this->ctx['active']->id])
             ->assertCreated();
         $this->assertSame([null], Schedule::query()->whereKey($response->json('schedule_ids'))->pluck('faculty_id')->all());
     }
@@ -405,7 +468,7 @@ class ScheduleHistoryReuseTest extends TestCase
         ]);
 
         $response = $this->actingAs($this->ctx['secretary'], 'sanctum')
-            ->postJson("/api/schedule-history/{$this->ctx['version']->id}/reuse")
+            ->postJson("/api/schedule-history/{$this->ctx['version']->id}/reuse", ['expected_active_semester_id' => $this->ctx['active']->id])
             ->assertUnprocessable();
         $this->assertContains('conflicts', collect($response->json('issues'))->pluck('check')->all());
         $this->assertSame([(int) $existing->id], Schedule::query()->pluck('id')->map('intval')->all());
@@ -413,9 +476,9 @@ class ScheduleHistoryReuseTest extends TestCase
 
     public function test_reuse_never_duplicates_a_class_the_section_already_has(): void
     {
-        $this->actingAs($this->ctx['secretary'], 'sanctum')->postJson("/api/schedule-history/{$this->ctx['version']->id}/reuse")->assertCreated();
+        $this->actingAs($this->ctx['secretary'], 'sanctum')->postJson("/api/schedule-history/{$this->ctx['version']->id}/reuse", ['expected_active_semester_id' => $this->ctx['active']->id])->assertCreated();
 
-        $this->postJson("/api/schedule-history/{$this->ctx['version']->id}/reuse")
+        $this->postJson("/api/schedule-history/{$this->ctx['version']->id}/reuse", ['expected_active_semester_id' => $this->ctx['active']->id])
             ->assertUnprocessable()
             ->assertJsonPath('issues.0.check', 'conflicts')
             ->assertJsonPath('issues.0.code', 'already_scheduled')
@@ -429,19 +492,19 @@ class ScheduleHistoryReuseTest extends TestCase
     {
         $dean = ScheduleHistoryVersion::create(['semester_id' => $this->ctx['past']->id, 'department_id' => $this->ctx['department']->id, 'action' => 'schedule_approved_by_dean', 'source' => 'department_workflow']);
 
-        $this->actingAs($this->ctx['secretary'], 'sanctum')->postJson("/api/schedule-history/{$dean->id}/reuse")->assertNotFound();
+        $this->actingAs($this->ctx['secretary'], 'sanctum')->postJson("/api/schedule-history/{$dean->id}/reuse", ['expected_active_semester_id' => $this->ctx['active']->id])->assertNotFound();
         $this->getJson("/api/schedule-history/{$dean->id}/export")->assertNotFound();
     }
 
     public function test_reuse_is_limited_to_schedule_builders_of_the_same_department(): void
     {
         $version = $this->ctx['version'];
-        $this->actingAs($this->ctx['vpaa'], 'sanctum')->postJson("/api/schedule-history/{$version->id}/reuse")->assertForbidden();
+        $this->actingAs($this->ctx['vpaa'], 'sanctum')->postJson("/api/schedule-history/{$version->id}/reuse", ['expected_active_semester_id' => $this->ctx['active']->id])->assertForbidden();
 
         $otherDepartment = Departments::create(['department_name' => 'Education', 'department_code' => 'CED']);
         Program::create(['department_id' => $otherDepartment->id, 'code' => 'BSED', 'name' => 'Education']);
         $outsider = $this->grantCapabilities(User::factory()->create(['role' => 'secretary', 'department_id' => $otherDepartment->id]));
-        $this->actingAs($outsider, 'sanctum')->postJson("/api/schedule-history/{$version->id}/reuse")->assertNotFound();
+        $this->actingAs($outsider, 'sanctum')->postJson("/api/schedule-history/{$version->id}/reuse", ['expected_active_semester_id' => $this->ctx['active']->id])->assertNotFound();
         $this->assertSame(0, Schedule::query()->count());
     }
 

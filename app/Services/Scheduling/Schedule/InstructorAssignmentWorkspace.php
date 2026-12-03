@@ -15,6 +15,7 @@ final class InstructorAssignmentWorkspace
     public function __construct(
         private readonly ProgramCourseVisibility $visibility,
         private readonly CrossDepartmentApprovalGate $approval,
+        private readonly ScheduleAuthorizationService $authorization,
     ) {}
 
     /** @return Builder<Schedule> */
@@ -70,5 +71,27 @@ final class InstructorAssignmentWorkspace
         return $rows->filter(fn (Schedule $row): bool => in_array($row->status, SchedulingPolicy::INSTRUCTOR_ASSIGNABLE_STATUSES, true)
             && ! $row->hasAssignedInstructor())
             ->unique(InstructorAssignmentMeetings::classKey(...))->count();
+    }
+
+    /** Booked slots for conflict previews, using the same read scope as the timetable. */
+    public function facultyBookings(Request $request, int $semesterId, int $departmentId, array $facultyIds): Collection
+    {
+        if ($facultyIds === []) {
+            return collect();
+        }
+
+        return $this->authorization->scopeReadableSchedules(Schedule::query(), $request)
+            ->where('semester_id', $semesterId)
+            ->whereIntegerInRaw('faculty_id', $facultyIds)
+            ->where(fn ($visible) => $visible->where('department_id', '!=', $departmentId)
+                ->orWhere('faculty_assignment_done', true)
+                ->orWhereNot(fn ($private) => $private->delegatedAwayFromOwner()))
+            ->with(['course:id,course_code', 'section:id,section_name'])
+            ->latest()->orderByDesc('id')
+            ->get([
+                'id', 'semester_id', 'department_id', 'section_id', 'course_id', 'faculty_id',
+                'day', 'start_time', 'end_time', 'preferred_pattern', 'room_id', 'status',
+            ])
+            ->each(fn (Schedule $row) => $row->makeHidden('split'));
     }
 }

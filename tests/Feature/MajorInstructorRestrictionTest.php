@@ -104,6 +104,7 @@ class MajorInstructorRestrictionTest extends TestCase
         $violations = $this->validate($fixture, $fixture['minor'], $fixture['ownInstructor']);
 
         $this->assertSame([], $violations);
+        $this->assertSame([], $this->validate($fixture, $fixture['minor'], $fixture['otherProgramInstructor']));
     }
 
     public function test_a_shared_minor_accepts_an_instructor_from_another_department(): void
@@ -118,7 +119,7 @@ class MajorInstructorRestrictionTest extends TestCase
         $this->assertSame([], $violations);
     }
 
-    public function test_a_minor_course_never_keeps_a_program(): void
+    public function test_a_minor_can_have_an_explicit_owning_program(): void
     {
         $fixture = $this->fixture();
         $secretary = $this->grantCapabilities(User::factory()->create([
@@ -126,20 +127,29 @@ class MajorInstructorRestrictionTest extends TestCase
             'department_id' => $fixture['department']->id,
         ]));
 
-        // The restriction is for majors only, so a minor is not program-bound even
-        // when a program is sent for it.
         $this->actingAs($secretary)
             ->patchJson("/api/courses/{$fixture['minor']->id}", ['program_id' => $fixture['program']->id])
-            ->assertOk();
+            ->assertOk()
+            ->assertJsonPath('program_id', $fixture['program']->id);
 
-        $this->assertNull($fixture['minor']->refresh()->program_id);
+        $this->assertSame($fixture['program']->id, $fixture['minor']->refresh()->program_id);
+    }
 
-        // Turning a major into a minor drops the program it was tied to.
+    public function test_reclassifying_a_major_as_minor_defaults_to_the_department_catalog(): void
+    {
+        $fixture = $this->fixture();
+        $secretary = $this->grantCapabilities(User::factory()->create([
+            'role' => 'secretary',
+            'department_id' => $fixture['department']->id,
+        ]));
+
         $fixture['major']->update(['program_id' => $fixture['program']->id]);
 
         $this->actingAs($secretary)
             ->patchJson("/api/courses/{$fixture['major']->id}", ['course_category' => 'minor'])
-            ->assertOk();
+            ->assertOk()
+            ->assertJsonPath('course_category', 'minor')
+            ->assertJsonPath('program_id', null);
 
         $this->assertNull($fixture['major']->refresh()->program_id);
     }

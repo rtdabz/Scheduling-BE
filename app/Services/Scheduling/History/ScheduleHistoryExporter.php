@@ -56,7 +56,7 @@ final class ScheduleHistoryExporter
         })->sortBy('name')->values();
 
         $first = $rows->first();
-        $approval = $this->approval($version, $sections->keys()->all());
+        $approval = $this->approval($version, $rows);
 
         return [
             'schema' => self::SCHEMA,
@@ -166,13 +166,14 @@ final class ScheduleHistoryExporter
     }
 
     /** @return array<string, mixed> */
-    private function approval(ScheduleHistoryVersion $version, array $sectionIds): array
+    private function approval(ScheduleHistoryVersion $version, Collection $rows): array
     {
         $submissionId = $version->action === ApprovedScheduleHistory::VPAA_APPROVED
             ? SchedulingAuditLog::query()->where('history_version_id', $version->id)->value('schedule_submission_id')
             : null;
         $submission = $submissionId !== null ? ScheduleSubmission::query()->find($submissionId) : null;
         $approver = $version->action === ApprovedScheduleHistory::VPAA_APPROVED ? $version->recorded_actor : null;
+        $signatures = app(ArchiveSignatories::class)->resolve($version, $rows);
 
         return [
             'status' => 'approved_by_vpaa',
@@ -181,10 +182,10 @@ final class ScheduleHistoryExporter
             'schedule_submission_id' => $submission === null ? null : (int) $submission->id,
             'revision_number' => $submission?->revision_number === null ? null : (int) $submission->revision_number,
             'signatories' => $version->signatories,
-            'section_signatories' => ApprovedScheduleHistory::rows($version)->map(fn (array $row) => [
+            'section_signatories' => $rows->map(fn (array $row) => [
                 'section_id' => $row['snapshot']['section_id'] ?? null,
-                'signatories' => $row['snapshot']['signatories'] ?? $version->signatories,
-            ])->unique('section_id')->values()->all(),
+                ...$signatures->get($row['item_id']),
+            ])->unique(fn (array $evidence): string => json_encode($evidence, JSON_THROW_ON_ERROR))->values()->all(),
         ];
     }
 

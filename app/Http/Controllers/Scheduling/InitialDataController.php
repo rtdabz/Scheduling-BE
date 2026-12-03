@@ -83,6 +83,7 @@ class InitialDataController extends Controller
                 ? null
                 : (int) $user?->department_id,
             'program_id' => $user?->role === 'program_head' ? (int) ($user?->program_id ?? 0) : null,
+            'program_timetable' => $request->query('schedule_scope') === 'program',
             'approval_queue' => $this->authorization->visibleScheduleStatuses($request),
             'per_page' => min(max((int) $request->query('per_page', 0), 0), 500),
             'schedule_limit' => min(max((int) $request->query('schedule_limit', 500), 1), 2000),
@@ -428,13 +429,18 @@ class InitialDataController extends Controller
         // One scope for every list of meetings this payload carries, so the full rows, the selected
         // section's rows and the conflict occupancy always agree on what the viewer may see.
         $visibleStatuses = $this->authorization->visibleScheduleStatuses($request);
+        $timetableProgramId = $request->query('schedule_scope') === 'program' ? $facultyProgramId : null;
         $scheduleScope = fn (): Builder => Schedule::query()
             ->when($departmentId !== null, fn (Builder $query) => $query->where(
                 fn (Builder $scope) => $scope
                     ->where('department_id', $departmentId)
                     ->orWhere(fn (Builder $delegated) => $delegated->delegatedTo($departmentId)),
             ))
-            ->tap(fn (Builder $query) => $this->authorization->scopeSchedulesToProgram($query, $request))
+            ->when(
+                $timetableProgramId !== null,
+                fn (Builder $query) => $query->whereHas('section', fn (Builder $section) => $section->where('program_id', $timetableProgramId)),
+                fn (Builder $query) => $this->authorization->scopeSchedulesToProgram($query, $request),
+            )
             ->when($activeSemesterId !== null, fn (Builder $query) => $query->where('semester_id', $activeSemesterId),
                 fn (Builder $query) => $query->whereRaw('1 = 0'))
             ->when($visibleStatuses !== null, fn (Builder $query) => $query->whereIn('status', $visibleStatuses));
@@ -583,7 +589,7 @@ class InitialDataController extends Controller
         });
 
         $departments = ! $wants('departments') ? collect() : Departments::query()
-            ->withCount(['rooms', 'sections', 'faculties', 'programs'])
+            ->withCount([...Departments::directoryCounts($activeSemesterId), 'programs'])
             ->with(['users' => fn ($query) => $query
                 ->where('role', 'dean')->where('is_active', true)
                 ->select('id', 'name', 'department_id')])
@@ -593,13 +599,7 @@ class InitialDataController extends Controller
 
         $payload = [
             'active_semester' => $activeSemester,
-            'time_grid' => [
-                'opening_time' => substr(SchedulingPolicy::openingTime(), 0, 5),
-                'closing_time' => substr(SchedulingPolicy::closingTime(), 0, 5),
-                'field_end_time' => substr(SchedulingPolicy::fieldDayEndTime(), 0, 5),
-                'slot_minutes' => SchedulingPolicy::SLOT_MINUTES,
-                'slot_count' => SchedulingPolicy::totalSlots(),
-            ],
+            'time_grid' => SchedulingPolicy::timeGrid(),
             'rooms' => self::withoutNestedLogos($rooms, 'department'),
             'courses' => self::withoutNestedLogos($courses, 'department', 'teachingDepartment'),
             'faculties' => $wants('faculties')

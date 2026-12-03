@@ -12,12 +12,14 @@ use App\Models\Schedule;
 use App\Models\Sections;
 use App\Models\Semester;
 use App\Models\User;
+use App\Services\Curriculum\SeparateProgramCourseRecords;
 use App\Services\Scheduling\Generation\GenerationCourseSelection;
 use App\Services\Scheduling\Schedule\DelegatedCourseSchedules;
 use App\Services\Scheduling\Schedule\ProgramCourseVisibility;
 use App\Support\ApiCache;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\TestCase;
 
@@ -364,6 +366,101 @@ class ProgramDelegatedCourseVisibilityTest extends TestCase
         $message = app(DelegatedCourseSchedules::class)->refusal($f['handed']->id, $f['department']->id, $f['semester']->id, $f['target']->id);
         $this->assertNull($message, 'A different receiving-program section is not a duplicate of the retained source class.');
         $this->assertNull(app(DelegatedCourseSchedules::class)->refusal($f['plain']->id, $f['department']->id, $f['semester']->id, $f['source']->id));
+    }
+
+    public function test_sociology_path_fit_record_is_separate_from_the_bscd_handoff(): void
+    {
+        $f = $this->fixture();
+        $education = Departments::create(['department_name' => 'Education', 'department_code' => 'COED']);
+        $bped = Program::create(['department_id' => $education->id, 'code' => 'BPED', 'name' => 'Physical Education']);
+        $this->grantCapabilities(User::factory()->create([
+            'role' => 'program_head', 'department_id' => $education->id, 'program_id' => $bped->id,
+        ]));
+        $original = $f['plain']->replicate()->fill([
+            'course_code' => 'PATH-FIT 1',
+            'program_id' => null,
+            'teaching_department_id' => $education->id,
+            'teaching_program_id' => $bped->id,
+            'teaching_source_program_id' => $f['target']->id,
+        ]);
+        $original->save();
+        $sociology = Curriculum::where('program_id', $f['source']->id)->firstOrFail();
+        $bscd = Curriculum::where('program_id', $f['target']->id)->firstOrFail();
+        foreach ([$sociology, $bscd] as $curriculum) {
+            $curriculum->courses()->attach($original, ['year_level' => 1, 'semester' => 1, 'lecture_minutes' => 180]);
+        }
+        $bscdSection = Sections::where('program_id', $f['target']->id)->firstOrFail();
+        $meeting = $f['row']->replicate()->fill([
+            'section_id' => $bscdSection->id, 'program_id' => $f['target']->id, 'course_id' => $original->id,
+        ]);
+        $meeting->save();
+        $assignment = $original->teachingAssignments()->firstOrFail()->getAttributes();
+
+        $migration = require database_path('migrations/2026_12_03_100001_separate_sociology_path_fit_1.php');
+        $migration->up();
+        $migration->up();
+
+        $course = $sociology->courses()->where('course_code', 'PATH-FIT 1')->firstOrFail();
+        $this->assertNotSame($original->id, $course->id);
+        $this->assertSame($f['source']->id, $course->program_id);
+        $this->assertSame(180, (int) $course->pivot->lecture_minutes);
+        $this->assertNull($course->teaching_program_id);
+        $this->assertSame($original->id, $bscd->courses()->where('course_code', 'PATH-FIT 1')->value('courses.id'));
+        $this->assertSame($f['target']->id, $original->fresh()->program_id);
+        $this->assertSame($original->id, $meeting->fresh()->course_id);
+        $this->assertSame($assignment, $original->teachingAssignments()->firstOrFail()->getAttributes());
+        $this->assertSame(2, DB::table('courses')->where('course_code', 'PATH-FIT 1')->count());
+
+        $data = $this->actingAs($f['sourceHead'])->getJson('/api/initial-data')->assertOk();
+        $this->assertSame([$course->id], collect($data->json('courses'))->where('course_code', 'PATH-FIT 1')->pluck('id')->all());
+        $courses = $this->getJson('/api/courses?curriculum_id='.$sociology->id)->assertOk();
+        $this->assertSame([$course->id], collect($courses->json())->where('course_code', 'PATH-FIT 1')->pluck('id')->all());
+        $this->assertContains($course->id, app(GenerationCourseSelection::class)->resolveCourseIds($f['sourceSection'], null));
+        $this->assertContains($original->id, $this->hidden($f['targetHead']));
+
+        $this->postJson('/api/curriculum/'.$sociology->id.'/courses', [
+            'course_id' => $original->id, 'year_level' => 1, 'semester' => 1,
+        ])->assertUnprocessable();
+        $this->putJson('/api/courses/'.$course->id, ['course_name' => 'Movement Competency Training'])
+            ->assertOk()->assertJsonPath('program_id', $f['source']->id);
+    }
+
+    public function test_bulk_separation_preserves_saved_work_and_restores_selectability_for_the_other_program(): void
+    {
+        $f = $this->fixture();
+        $course = $f['handed'];
+        $course->update(['program_id' => null]);
+        $otherCurriculum = Curriculum::where('program_id', $f['target']->id)->firstOrFail();
+        $otherCurriculum->courses()->attach($course, ['year_level' => 1, 'semester' => 1, 'lecture_minutes' => 150]);
+        $otherSection = Sections::where('curriculum_id', $otherCurriculum->id)->firstOrFail();
+        $otherMeeting = $f['row']->replicate()->fill(['section_id' => $otherSection->id, 'program_id' => $f['target']->id]);
+        $otherMeeting->save();
+        $draft = \App\Models\ScheduleGenerationDraft::create([
+            'user_id' => $f['targetHead']->id, 'department_id' => $f['department']->id, 'semester_id' => $f['semester']->id,
+            'revision' => 3, 'payload' => [
+                'configs' => [$otherSection->id => [
+                    'courseIds' => [(string) $course->id],
+                    'modesByCourseId' => [$course->id => 'online'],
+                ]],
+            ],
+        ]);
+
+        $separation = app(SeparateProgramCourseRecords::class);
+        $separation->run();
+        $separation->run();
+
+        $separate = $otherCurriculum->courses()->where('course_code', $course->course_code)->firstOrFail();
+        $this->assertNotEquals($course->id, $separate->id);
+        $this->assertSame($course->id, $separate->split_from_course_id);
+        $this->assertSame(150, (int) $separate->pivot->lecture_minutes);
+        $this->assertSame($separate->id, $otherMeeting->fresh()->course_id);
+        $this->assertSame($course->id, $f['row']->fresh()->course_id);
+        $this->assertSame($f['target']->id, $course->fresh()->teaching_program_id);
+        $this->assertNull($separate->teaching_program_id);
+        $this->assertContains($separate->id, app(GenerationCourseSelection::class)->resolveCourseIds($otherSection, null));
+        $this->assertSame([
+            'courseIds' => [(string) $separate->id], 'modesByCourseId' => [$separate->id => 'online'],
+        ], $draft->fresh()->payload['configs'][$otherSection->id]);
     }
 
     public function test_director_accounts_follow_the_source_office_visibility_rule(): void

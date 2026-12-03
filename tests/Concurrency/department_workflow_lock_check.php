@@ -6,7 +6,7 @@
  * Runs ONLY against an isolated scratch database (LOCKCHECK_DATABASE, default wicars_lock_verify, MySQL
  * root@127.0.0.1); refuses to run if the connection points anywhere else. Not part of the PHPUnit suite:
  * SQLite ignores FOR UPDATE, so this drives the real controller from separate PHP processes while this
- * process holds the department row lock, and checks the serial outcome. Each scenario builds its own
+ * process holds the workflow locks, and checks the serial outcome. Each scenario builds its own
  * department, so scenarios never share state. Set LOCKCHECK_TRACE=1 to include worker SQL traces.
  *
  *   php tests/Concurrency/department_workflow_lock_check.php setup                 # create + migrate the scratch database
@@ -137,13 +137,12 @@ function waitForLockWaiters(int $count, array $handles = []): array
 {
     $deadline = microtime(true) + 40;
     while (microtime(true) < $deadline) {
-        // MariaDB 10.4 waits on a primary-key FOR UPDATE during the optimizer's const-row read ("Statistics"),
-        // before the transaction is listed as LOCK WAIT, so read the blocked statements from the process list.
+        // Observe the semester lock, which workflow requests acquire before the department lock.
         $ids = array_values(array_filter(array_map(fn ($h) => is_file($h[2]) ? (int) file_get_contents($h[2]) : 0, $handles)));
         $blocked = $ids === [] ? [] : DB::select(
             'select id, state, time, info from information_schema.processlist
              where id in ('.implode(',', $ids).") and command in ('Query', 'Execute')
-               and info like '%from `departments`%for update%'",
+               and info like '%from `semesters`%for update%'",
         );
         if (count($blocked) >= $count) {
             return array_map(fn ($row) => "thread {$row->id} [{$row->state}]: {$row->info}", $blocked);
@@ -218,6 +217,20 @@ function submission(array $f, array $included, string $status, array $withdrawn 
 
 function spec(array $f, string $role, string $method, array $payload = [], ?string $label = null): array
 {
+    if (isset($payload['schedule_submission_id']) && ! isset($payload['review_token'])) {
+        $stage = str_ends_with($method, 'Vpaa') ? 'vpaa' : 'dean';
+        $user = User::query()->findOrFail($f['users'][$role]);
+        $request = Request::create('/api/x', 'GET', ['stage' => $stage]);
+        $request->setUserResolver(fn () => $user);
+        $submission = ScheduleSubmission::findOrFail($payload['schedule_submission_id']);
+        $response = app(DepartmentScheduleController::class)->submissionReviewPackage($request, $submission);
+        if ($response->getStatusCode() !== 200) {
+            throw new RuntimeException('Could not read the review package: '.$response->getContent());
+        }
+        $payload['review_token'] = $response->getData(true)['data']['review_token'];
+        $payload['expected_active_semester_id'] = $f['semester'];
+    }
+
     return ['user' => $f['users'][$role], 'department' => $f['department'], 'method' => $method, 'payload' => $payload, 'label' => $label ?? "{$role}:{$method}"];
 }
 
@@ -235,10 +248,11 @@ function state(array $f): array
     ];
 }
 
-/** Hold the department lock in this process, start $workers, wait until they block, run $whileHeld, then commit. */
+/** Hold both workflow locks, run $whileHeld once the workers are blocked, then commit. */
 function underHeldLock(array $f, array $workers, ?Closure $whileHeld = null, bool $staggered = false): array
 {
     DB::beginTransaction();
+    Semester::lockPeriods();
     Departments::query()->whereKey($f['department'])->lockForUpdate()->value('id');
     $handles = [];
     $locks = [];
@@ -283,7 +297,7 @@ $scenarios = [
             });
             $after = state($f);
             $worker = $run['workers'][0];
-            check("{$case}: old review blocked on the department row", in_array(true, array_map(fn ($l) => str_contains($l, 'from `departments`'), $run['waited_on']), true), $failures);
+            check("{$case}: old review blocked on the semester lock", in_array(true, array_map(fn ($l) => str_contains($l, 'from `semesters`'), $run['waited_on']), true), $failures);
             check("{$case}: held recall/resubmit succeeded", array_unique(array_column($run['held'], 'status')) === [200], $failures);
             check("{$case}: old review got 409 submission_stage_changed", $worker['status'] === 409 && ($worker['body']['error_code'] ?? null) === 'submission_stage_changed', $failures);
             check("{$case}: section A still at the new revision's stage", $after['meetings']['A'] === ($role === 'dean' ? 'submitted' : 'approved_by_dean'), $failures);

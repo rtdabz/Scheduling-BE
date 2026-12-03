@@ -75,6 +75,28 @@ class ScheduleConflictResolutionTest extends TestCase
         $this->assertNotNull($live->fresh(), 'Only the archived row was removed.');
     }
 
+    public function test_a_conflict_move_cannot_update_the_outgoing_semester(): void
+    {
+        $fixture = $this->fixture();
+        $left = $this->schedule($fixture);
+        $right = $this->schedule($fixture, [
+            'course_id' => $fixture['otherCourse']->id,
+            'room_id' => $fixture['otherRoom']->id,
+        ]);
+        $before = $right->refresh()->getAttributes();
+        Semester::create(['academic_year' => '2027-2028', 'semester' => '1st', 'is_active' => true]);
+
+        $this->actingAs($fixture['user'])->postJson("/api/conflicts/section_conflict:{$left->id}:{$right->id}/resolve", [
+            'action' => 'move_schedule',
+            'schedule_id' => $right->id,
+            'day' => 'Monday',
+            'start_time' => '10:00',
+            'end_time' => '11:00',
+        ])->assertConflict();
+
+        $this->assertEquals($before, $right->refresh()->getAttributes());
+    }
+
     public function test_moving_a_class_resolves_the_conflict_and_records_history_and_an_audit_entry(): void
     {
         $fixture = $this->fixture();

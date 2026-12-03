@@ -2,18 +2,24 @@
 
 namespace App\Http\Controllers\Academic;
 
+use App\Exceptions\ScheduleConflictException;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\Section\BatchStoreSectionsRequest;
 use App\Http\Requests\Section\StoreSectionRequest;
 use App\Http\Requests\Section\UpdateSectionRequest;
 use App\Models\Curriculum;
+use App\Models\Departments;
 use App\Models\Program;
+use App\Models\ScheduleSplit;
+use App\Models\ScheduleSubmission;
 use App\Models\Sections;
 use App\Models\Semester;
+use App\Services\Scheduling\Lock\SchedulingScopeLock;
 use App\Services\Scheduling\Schedule\ScheduleAuthorizationService;
 use App\Services\Scheduling\Submission\RevisionChangeRecorder;
 use App\Services\Scheduling\Support\SchedulingPolicy;
 use App\Support\ApiCache;
+use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Exceptions\HttpResponseException;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
@@ -30,16 +36,22 @@ class SectionsController extends Controller
     public function __construct(
         private readonly ScheduleAuthorizationService $authorization,
         private readonly RevisionChangeRecorder $revisionChanges,
+        private readonly SchedulingScopeLock $scheduleWriteLock,
     ) {}
 
     public function index(Request $request)
     {
+        $validated = $request->validate(['semester_id' => 'sometimes|required|integer|exists:semesters,id']);
+        $semesterId = $validated['semester_id'] ?? null;
         $departmentId = $this->authorization->departmentScope($request);
         $programId = $this->authorization->programScope($request);
         $sections = Cache::remember(
-            ApiCache::compositeKey('sections.index', ['departments.index', 'curriculum.index', 'semesters.index'], ['department_id' => $departmentId, 'program_id' => $programId]),
+            ApiCache::compositeKey('sections.index', ['departments.index', 'curriculum.index', 'semesters.index'], [
+                'department_id' => $departmentId, 'program_id' => $programId, 'semester_id' => $semesterId,
+            ]),
             ApiCache::LOOKUP_TTL_SECONDS,
             fn () => Sections::with(['department:id,department_name,department_code', 'program', 'academicSemester', 'curriculum'])
+                 ->when($semesterId !== null, fn ($query) => $query->where('semester_id', $semesterId))
                 ->when($departmentId !== null, fn ($query) => $query->where('department_id', $departmentId))
                 ->when($programId !== null, fn ($query) => $query->where('program_id', $programId))
                 ->latest()
@@ -61,7 +73,7 @@ class SectionsController extends Controller
     private function lockActiveSemester(?int $expected): Semester
     {
         $active = Semester::lockPeriods()->where('is_active', true);
-        abort_unless($active->count() === 1, 422, 'Activate one academic semester before creating sections.');
+        abort_unless($active->count() === 1, 422, 'Activate one academic semester before changing sections.');
 
         $semester = $active->first();
         abort_if($expected !== null && $expected !== (int) $semester->id, 409,
@@ -202,8 +214,11 @@ class SectionsController extends Controller
     public function update(UpdateSectionRequest $request, Sections $section)
     {
         $response = DB::transaction(function () use ($request, $section) {
+            $expected = $request->validated('expected_active_semester_id') ?? $section->semester_id;
+            $active = $this->lockActiveSemester((int) $expected);
             $section = Sections::whereKey($section->id)->lockForUpdate()->firstOrFail();
             $validated = $request->validated();
+            unset($validated['expected_active_semester_id']);
 
             if (! $this->authorization->payloadBelongsToDepartment($request, (int) $section->department_id)) {
                 return response()->json(['message' => 'You can only manage sections for your department.'], 403);
@@ -218,9 +233,13 @@ class SectionsController extends Controller
                 return $this->headManagedResponse();
             }
 
+            abort_unless((int) $section->semester_id === (int) $active->id, 409,
+                'The active semester changed. Refresh Sections and review the new semester before saving.');
+            abort_if(isset($validated['semester_id']) && (int) $validated['semester_id'] !== (int) $active->id, 422,
+                'A section cannot be moved to another academic semester.');
             unset($validated['semester']);
             if (isset($validated['semester_id'])) {
-                $validated['semester'] = Semester::query()->whereKey($validated['semester_id'])->value('semester');
+                $validated['semester'] = $active->semester;
             }
 
             $changesStructure = collect(self::STRUCTURAL_FIELDS)->contains(
@@ -294,7 +313,7 @@ class SectionsController extends Controller
             'year_level' => SchedulingPolicy::allowedYearLevelsRule('required'),
             'curriculum_id' => 'required|integer|exists:curriculum,id',
             'section_ids' => 'sometimes|array|min:1',
-            'section_ids.*' => 'integer|exists:sections,id',
+            'section_ids.*' => 'integer|distinct|exists:sections,id',
         ]);
 
         if (! $this->authorization->payloadBelongsToDepartment($request, (int) $validated['department_id'])) {
@@ -334,6 +353,8 @@ class SectionsController extends Controller
         if ($sections->contains(fn (Sections $section): bool => in_array((int) $section->program_id, $headManaged, true))) {
             return $this->headManagedResponse();
         }
+        abort_if(isset($validated['section_ids']) && $sections->count() !== count($validated['section_ids']), 422,
+            'Every selected section must belong to the reviewed academic semester and year level.');
 
         if ($curriculum->program_id !== null) {
             $mismatched = $sections->filter(
@@ -351,9 +372,19 @@ class SectionsController extends Controller
             }
         }
 
-        DB::transaction(function () use ($sections, $curriculum): void {
+        DB::transaction(function () use ($sections, $curriculum, $validated): void {
+            $active = $this->lockActiveSemester((int) $validated['semester_id']);
+            $reviewedSections = $sections->keyBy('id');
             $freshSections = Sections::whereIn('id', $sections->pluck('id'))
+                ->where('semester_id', $active->id)
+                ->where('department_id', $validated['department_id'])
+                ->where('year_level', $validated['year_level'])
+                ->where('status', 'active')
                 ->orderBy('id')->lockForUpdate()->get();
+            abort_if($freshSections->count() !== $sections->count() || $freshSections->contains(
+                fn (Sections $section): bool => $section->program_id !== $reviewedSections->get($section->id)->program_id,
+            ), 409,
+                'The selected sections changed. Refresh Sections before assigning the curriculum.');
 
             // Hold existing schedule rows while checking workflow status and
             // applying the curriculum change.
@@ -397,6 +428,41 @@ class SectionsController extends Controller
 
     public function destroy(Request $request, Sections $section)
     {
+        $validated = $request->validate(['expected_active_semester_id' => 'sometimes|required|integer|min:1']);
+        try {
+            $response = $this->scheduleWriteLock->execute([(int) $section->semester_id], fn () => DB::transaction(
+                fn () => $this->deleteSection($request, $section, $validated),
+                3,
+            ));
+        } catch (ScheduleConflictException $exception) {
+            return response()->json($exception->payload(), 422);
+        }
+        if (! $response->isSuccessful()) {
+            return $response;
+        }
+        ApiCache::forgetGroups([
+            'sections.index',
+            'sections.by_semester',
+            'sections.by_department',
+            'departments.index',
+            'schedules.index',
+            'faculty.index',
+            'instructor_assignments.index',
+            'rooms.index',
+            'initial.data',
+            'initial.data.schedule_submissions',
+        ]);
+
+        return $response;
+    }
+
+    private function deleteSection(Request $request, Sections $section, array $validated): JsonResponse
+    {
+        $active = $this->lockActiveSemester((int) ($validated['expected_active_semester_id'] ?? $section->semester_id));
+        $departmentId = (int) $section->department_id;
+        // Use the same lock order as submission, recall and approval.
+        Departments::query()->whereKey($departmentId)->lockForUpdate()->value('id');
+        $section = Sections::whereKey($section->id)->lockForUpdate()->firstOrFail();
         if (! $this->authorization->payloadBelongsToDepartment($request, (int) $section->department_id)) {
             return response()->json(['message' => 'You can only manage sections for your department.'], 403);
         }
@@ -407,22 +473,33 @@ class SectionsController extends Controller
             return $this->headManagedResponse();
         }
 
-        if ($section->hasLockedSchedules()) {
-            return response()->json(['message' => self::LOCKED_SECTION_MESSAGE], 422);
+        abort_unless((int) $section->semester_id === (int) $active->id, 409,
+            'The active semester changed. Refresh Sections and review the new semester before saving.');
+        abort_unless((int) $section->department_id === $departmentId, 409,
+            'The section changed. Refresh Sections before deleting.');
+        if ($section->schedules()->onlyTrashed()->exists()
+            || ScheduleSplit::onlyTrashed()->whereIn('schedule_id', $section->schedules()->select('schedules.id'))->exists()) {
+            return response()->json([
+                'message' => 'This section contains archived classes or meeting splits that must be preserved.',
+                'code' => 'legacy_archive_dependency',
+            ], 422);
         }
 
-        DB::transaction(function () use ($request, $section): void {
-            $this->revisionChanges->recordSectionDeleted($section, $request->user()?->id);
-            $section->delete();
-        });
-        ApiCache::forgetGroups([
-            'sections.index',
-            'sections.by_semester',
-            'sections.by_department',
-            'departments.index',
-            'schedules.index',
-            'initial.data',
-        ]);
+        $submissions = ScheduleSubmission::query()
+            ->whereHas('sections', fn ($query) => $query->whereKey($section->id))
+            ->orderByDesc('revision_number')->orderByDesc('id')
+            ->get();
+        $this->revisionChanges->recordSectionDeleted($section, $submissions, $request->user()?->id);
+
+        // The foreign keys remove live meetings, split rows, section rules and submission membership.
+        abort_unless($section->delete(), 409, 'The section could not be deleted. Refresh Sections and try again.');
+
+        // The submission counts and decision fields describe the original package. Close only
+        // pending reviews that have no section left to review after the cascade.
+        ScheduleSubmission::query()->whereKey($submissions->modelKeys())
+            ->whereIn('status', ['pending_dean', 'pending_vpaa'])
+            ->whereDoesntHave('sections', fn ($query) => $query->where('schedule_submission_sections.state', 'included'))
+            ->update(['status' => 'cancelled']);
 
         return response()->json(['message' => 'Section deleted successfully']);
     }

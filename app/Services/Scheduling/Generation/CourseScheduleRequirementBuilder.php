@@ -21,7 +21,8 @@ class CourseScheduleRequirementBuilder implements ScheduleRequirementBuilder
             $courseId = (int) $course->id;
             $mode = (string) ($deliveryModes[$courseId] ?? $deliveryModes[(string) $courseId] ?? $defaultMode);
             $isLaboratory = SchedulingPolicy::isLaboratoryCourse($course);
-            $hasLectureAndLaboratory = in_array($courseId, $splitIds, true)
+            $hasLectureAndLaboratory = $mode !== 'field'
+                && in_array($courseId, $splitIds, true)
                 && SchedulingPolicy::hasLectureAndLaboratoryComponents($course, (int) $section->department_id);
 
             $preferredRoomId = CourseSetupOverrides::preferredRoomId($options, $courseId);
@@ -56,8 +57,7 @@ class CourseScheduleRequirementBuilder implements ScheduleRequirementBuilder
 
             $componentType = match (true) {
                 $mode === 'online' => 'online',
-                SchedulingPolicy::isFieldSchedulingEligible($course)
-                    && (SchedulingPolicy::isFieldCourse($course, (int) $section->department_id) || $mode === 'field') => 'field',
+                $mode === 'field' || SchedulingPolicy::isFieldCourse($course, (int) $section->department_id) => 'field',
                 $isLaboratory => 'laboratory',
                 default => 'lecture',
             };

@@ -116,6 +116,22 @@ class GrantedCapabilityAccessTest extends TestCase
             ->assertForbidden();
     }
 
+    public function test_departmentless_vpaa_keeps_roster_access_but_cannot_list_department_assignments(): void
+    {
+        $vpaa = $this->grantCapabilities(User::factory()->create(['role' => 'vpaa', 'department_id' => null]), [
+            'schedule.view', 'schedule.assign_instructor', 'schedule.assign_instructor_cross_department',
+        ]);
+        Sanctum::actingAs($vpaa);
+
+        foreach (['/api/instructor-assignments', '/api/course-teaching-assignments'] as $endpoint) {
+            $this->getJson($endpoint)->assertUnprocessable()
+                ->assertJsonPath('message', 'Your account must belong to a department.');
+        }
+        $faculty = $this->instructor();
+        $this->putJson("/api/faculties/{$faculty->id}", ['first_name' => 'Roster'])
+            ->assertOk()->assertJsonPath('first_name', 'Roster');
+    }
+
     public function test_only_the_vpaa_may_edit_roster_identity_fields(): void
     {
         $faculty = $this->instructor();

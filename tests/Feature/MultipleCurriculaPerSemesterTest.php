@@ -162,6 +162,32 @@ class MultipleCurriculaPerSemesterTest extends TestCase
         );
     }
 
+    public function test_assigning_a_curriculum_cannot_change_an_outgoing_section(): void
+    {
+        $fixture = $this->fixture();
+        $before = $fixture['year2']->curriculum_id;
+        $next = Semester::create(['academic_year' => '2027-2028', 'semester' => '1st', 'is_active' => true]);
+        $newSection = $fixture['year2']->replicate()->fill(['semester_id' => $next->id]);
+        $newSection->save();
+
+        $payload = [
+            'department_id' => $fixture['department']->id,
+            'year_level' => 2,
+            'curriculum_id' => $fixture['new']->id,
+        ];
+        $this->actingAs($fixture['secretary'])->postJson('/api/sections/assign-curriculum', $payload + [
+            'semester_id' => $fixture['semester']->id,
+            'section_ids' => [$fixture['year2']->id],
+        ])->assertConflict();
+        $this->postJson('/api/sections/assign-curriculum', $payload + [
+            'semester_id' => $next->id,
+            'section_ids' => [$fixture['year2']->id, $newSection->id],
+        ])->assertUnprocessable();
+
+        $this->assertSame($before, $fixture['year2']->refresh()->curriculum_id);
+        $this->assertSame($before, $newSection->refresh()->curriculum_id);
+    }
+
     public function test_bulk_curriculum_assignment_rejects_the_whole_batch_when_a_section_is_locked(): void
     {
         $fixture = $this->fixture();

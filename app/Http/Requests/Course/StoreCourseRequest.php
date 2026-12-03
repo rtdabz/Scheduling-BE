@@ -33,9 +33,7 @@ class StoreCourseRequest extends CourseRequest
             ...$rules,
             'course_code' => [
                 ...$rules['course_code'],
-                Rule::unique('courses', 'course_code')->where(
-                    fn ($query) => $query->where('department_id', $this->input('department_id')),
-                ),
+                $this->uniqueCourseCode($this->input('department_id'), $this->input('program_id')),
             ],
             'course_category' => ['sometimes', ...$rules['course_category']],
             'room_type_required' => 'required|in:lecture,laboratory,field,online',

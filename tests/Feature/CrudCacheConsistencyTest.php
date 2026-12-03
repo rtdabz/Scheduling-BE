@@ -100,15 +100,17 @@ class CrudCacheConsistencyTest extends TestCase
         }
     }
 
-    public function test_availability_write_announces_assignment_refresh_to_other_clients(): void
+    public function test_availability_write_announces_only_a_faculty_refresh_to_other_clients(): void
     {
         app(LiveUpdates::class)->flush();
         config(['broadcasting.default' => 'pusher']);
         Event::fake([LiveDataChanged::class]);
-        $this->putJson('/api/faculties/'.$this->f['faculty']->id.'/availabilities', ['availabilities' => []])->assertOk();
+        $this->putJson('/api/faculties/'.$this->f['faculty']->id.'/availabilities', [
+            'availabilities' => [['day_index' => 0, 'start_time' => '08:00', 'end_time' => '11:00']],
+        ])->assertOk();
         app(LiveUpdates::class)->flush('123.456');
         Event::assertDispatched(LiveDataChanged::class,
-            fn ($event) => in_array('assignments', $event->topics, true));
+            fn ($event) => $event->topics === ['faculty']);
     }
 
     public function test_course_units_refresh_faculty_load_and_assignment_payload(): void
@@ -125,6 +127,7 @@ class CrudCacheConsistencyTest extends TestCase
 
     public function test_course_archive_and_restore_refresh_curriculum_course_counts(): void
     {
+        $this->patchJson('/api/curriculum/'.$this->f['curriculum']->id.'/status', ['status' => 'deactivated'])->assertOk();
         $this->getJson('/api/curriculum')->assertOk()->assertJsonPath('0.courses_count', 1);
         $this->deleteJson('/api/courses/'.$this->f['course']->id)->assertOk();
         $this->getJson('/api/curriculum')->assertOk()->assertJsonPath('0.courses_count', 0);

@@ -25,7 +25,7 @@ class FacultyLoadService
     {
         $faculties = $programId === null
             ? $this->faculties($departmentId, null)
-            : $this->programReportFaculties($departmentId, $programId);
+            : $this->programReportFaculties($departmentId, $programId, $semesterId);
         $byFaculty = $this->assignmentRows($semesterId, $faculties->pluck('id')->all())->groupBy('faculty_id');
 
         return $faculties->each(function (Faculty $faculty) use ($byFaculty): void {
@@ -33,9 +33,9 @@ class FacultyLoadService
         });
     }
 
-    private function programReportFaculties(?int $departmentId, int $programId): Collection
+    private function programReportFaculties(?int $departmentId, int $programId, ?int $semesterId): Collection
     {
-        $teaching = $this->programTeachers([$programId])[$programId] ?? [];
+        $teaching = $this->programTeachers([$programId], $semesterId)[$programId] ?? [];
 
         return Faculty::query()
             ->with(['department', 'program', 'availabilities', 'user', 'designations.parent'])
@@ -52,7 +52,7 @@ class FacultyLoadService
      * @param  array<int, int>  $programIds
      * @return array<int, array<int, int>>
      */
-    public function programTeachers(array $programIds): array
+    public function programTeachers(array $programIds, ?int $semesterId): array
     {
         if ($programIds === []) {
             return [];
@@ -60,10 +60,12 @@ class FacultyLoadService
 
         return DB::table('schedules')
             ->join('sections', 'schedules.section_id', '=', 'sections.id')
+            ->whereColumn('sections.semester_id', 'schedules.semester_id')
             ->whereNull('schedules.deleted_at')
             ->whereIn('schedules.status', SchedulingPolicy::INSTRUCTOR_ASSIGNED_STATUSES)
             ->whereNotNull('schedules.faculty_id')
             ->whereIn('sections.program_id', $programIds)
+            ->when($semesterId !== null, fn ($query) => $query->where('schedules.semester_id', $semesterId))
             ->distinct()
             ->get(['sections.program_id', 'schedules.faculty_id'])
             ->groupBy('program_id')
@@ -109,8 +111,13 @@ class FacultyLoadService
 
         $byFaculty = $rows->groupBy('faculty_id');
 
-        return $faculties->each(function (Faculty $faculty) use ($byFaculty): void {
-            $this->applyRows($faculty, $byFaculty->get($faculty->id, collect()));
+        return $faculties->each(function (Faculty $faculty) use ($byFaculty, $includeHeld): void {
+            $rows = $byFaculty->get($faculty->id, collect());
+            $this->applyRows($faculty, $rows);
+            if ($includeHeld) {
+                $approved = $rows->whereIn('status', SchedulingPolicy::INSTRUCTOR_ASSIGNED_STATUSES);
+                $faculty->setAttribute('approved_assigned_units', $this->assignedUnits($approved));
+            }
         });
     }
 
@@ -196,6 +203,7 @@ class FacultyLoadService
                 'schedules.faculty_id',
                 'schedules.section_id',
                 'schedules.course_id',
+                'schedules.status',
                 'courses.units',
                 'courses.course_code',
                 'courses.course_name',
@@ -210,10 +218,6 @@ class FacultyLoadService
      */
     private function applyRows(Faculty $faculty, \Illuminate\Support\Collection $rows): void
     {
-        $assignedUnits = $rows
-            ->unique(fn ($row) => "{$row->section_id}:{$row->course_id}")
-            ->sum('units');
-
         $assignedCourses = $rows
             ->unique('course_id')
             ->map(fn ($row) => [
@@ -225,7 +229,7 @@ class FacultyLoadService
             ])
             ->values();
 
-        $faculty->setAttribute('assigned_units', (int) $assignedUnits);
+        $faculty->setAttribute('assigned_units', $this->assignedUnits($rows));
         $faculty->setAttribute('assigned_courses', $assignedCourses);
         $faculty->setAttribute('assigned_subjects', $assignedCourses);
         $faculty->setAttribute('assigned_classes', $rows
@@ -240,5 +244,10 @@ class FacultyLoadService
         $faculty->setAttribute('required_units', SchedulingPolicy::facultyRequiredUnits($faculty));
         $faculty->setAttribute('unit_ceiling', SchedulingPolicy::facultyUnitCeiling($faculty));
         $faculty->append(Faculty::AVAILABILITY_APPENDS);
+    }
+
+    private function assignedUnits(\Illuminate\Support\Collection $rows): int
+    {
+        return (int) $rows->unique(fn ($row) => "{$row->section_id}:{$row->course_id}")->sum('units');
     }
 }

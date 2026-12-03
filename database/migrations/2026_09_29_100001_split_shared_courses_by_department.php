@@ -88,7 +88,7 @@ return new class extends Migration
             return $existing;
         }
 
-        $row = collect((array) $course)->except(['id', 'shared_course_code'])->all();
+        $row = collect((array) $course)->except(['id', 'shared_course_code', 'code_program_scope', 'split_from_course_id'])->all();
         $row['department_id'] = $departmentId;
         $row['created_at'] = now();
         $row['updated_at'] = now();

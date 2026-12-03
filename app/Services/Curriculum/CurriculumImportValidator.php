@@ -152,7 +152,7 @@ final class CurriculumImportValidator
         }
 
         $catalog = Course::withTrashed()
-            ->where('department_id', $department->id)
+            ->forCurriculumCatalog((int) $department->id, $metadata['program_id'])
             ->get()
             ->groupBy(fn (Course $course): string => CurriculumImportSettings::normalizeCode($course->course_code));
 
@@ -437,7 +437,7 @@ final class CurriculumImportValidator
 
         $live = $matches->first(fn (Course $course): bool => ! $course->trashed());
         if ($live === null) {
-            $issues->add(self::SEVERITY_ERROR, 'catalog_archived', 'catalog_archived:'.$id, sprintf('%s matches an archived course in your department. Ask the VPAA to restore it from Archives, or use a different code.', $label), $id, 'code');
+            $issues->add(self::SEVERITY_ERROR, 'catalog_archived', 'catalog_archived:'.$id, sprintf('%s matches an archived course in this catalog. Ask the VPAA to restore it from Archives, or use a different code.', $label), $id, 'code');
 
             return ['action' => 'blocked', 'course_id' => (int) $matches->first()->id, 'course' => null];
         }

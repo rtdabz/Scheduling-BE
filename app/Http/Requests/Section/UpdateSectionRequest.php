@@ -24,6 +24,7 @@ class UpdateSectionRequest extends FormRequest
         $departmentId = $this->input('department_id', $this->section()->department_id);
 
         return [
+            'expected_active_semester_id' => 'sometimes|required|integer|min:1',
             'section_name' => 'sometimes|string|max:255',
             'year_level' => SchedulingPolicy::allowedYearLevelsRule('sometimes'),
             'semester' => SchedulingPolicy::allowedSemestersRule('sometimes'),

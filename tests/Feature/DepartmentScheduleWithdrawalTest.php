@@ -12,6 +12,7 @@ use App\Models\Rooms;
 use App\Models\Schedule;
 use App\Models\ScheduleHistoryItem;
 use App\Models\ScheduleHistoryVersion;
+use App\Models\ScheduleSplit;
 use App\Models\ScheduleSubmission;
 use App\Models\SchedulingAuditLog;
 use App\Models\Sections;
@@ -69,10 +70,10 @@ class DepartmentScheduleWithdrawalTest extends TestCase
         $selection = ['section_ids' => [$section->id]];
         $this->actingAs($secretary)->postJson($submitUrl, $selection)->assertOk();
         if ($byVpaa) {
-            $this->actingAs($dean)->postJson("/api/departments/{$department->id}/approve-by-dean")->assertOk();
+            $this->actingAs($dean)->postJson("/api/departments/{$department->id}/approve-by-dean", $this->scheduleReviewPayload(ScheduleSubmission::query()->latest('id')->firstOrFail()->id, 'dean'))->assertOk();
         }
         $this->actingAs($byVpaa ? $vpaa : $dean)
-            ->postJson("/api/departments/{$department->id}/return-by-".($byVpaa ? 'vpaa' : 'dean'), ['rejection_reason' => 'Correct the timetable.'])
+            ->postJson("/api/departments/{$department->id}/return-by-".($byVpaa ? 'vpaa' : 'dean'), $this->scheduleReviewPayload(ScheduleSubmission::query()->latest('id')->firstOrFail()->id, $byVpaa ? 'vpaa' : 'dean') + ['rejection_reason' => 'Correct the timetable.'])
             ->assertOk();
         $returnedSubmission = ScheduleSubmission::query()->latest('id')->firstOrFail();
         $this->assertSectionStatus($secretary, $section, 'rejected', 'initial');
@@ -107,8 +108,8 @@ class DepartmentScheduleWithdrawalTest extends TestCase
         $this->assertSame($returnedSubmission->id, $revised->parent_submission_id);
         $this->assertSame('pending_dean', $revised->status);
         $this->assertSame($byVpaa ? 'rejected_by_vpaa' : 'rejected_by_dean', $returnedSubmission->refresh()->status);
-        $this->actingAs($dean)->postJson("/api/departments/{$department->id}/approve-by-dean")->assertOk();
-        $this->actingAs($vpaa)->postJson("/api/departments/{$department->id}/approve-by-vpaa")->assertOk();
+        $this->actingAs($dean)->postJson("/api/departments/{$department->id}/approve-by-dean", $this->scheduleReviewPayload(ScheduleSubmission::query()->latest('id')->firstOrFail()->id, 'dean'))->assertOk();
+        $this->actingAs($vpaa)->postJson("/api/departments/{$department->id}/approve-by-vpaa", $this->scheduleReviewPayload(ScheduleSubmission::query()->latest('id')->firstOrFail()->id, 'vpaa'))->assertOk();
         $approved = Schedule::query()->where('section_id', $section->id)->firstOrFail();
         $this->assertSame('faculty_assignment', $approved->status);
         $this->actingAs($secretary)->patchJson("/api/schedules/{$approved->id}", ['day' => 'Friday'])->assertStatus(422);
@@ -128,10 +129,10 @@ class DepartmentScheduleWithdrawalTest extends TestCase
         $selection = ['section_ids' => [$firstSection->id, $secondSection->id]];
         $this->actingAs($secretary)->postJson($submitUrl, $selection)->assertOk();
         if ($byVpaa) {
-            $this->actingAs($dean)->postJson("/api/departments/{$department->id}/approve-by-dean")->assertOk();
+            $this->actingAs($dean)->postJson("/api/departments/{$department->id}/approve-by-dean", $this->scheduleReviewPayload(ScheduleSubmission::query()->latest('id')->firstOrFail()->id, 'dean'))->assertOk();
         }
         $this->actingAs($byVpaa ? $vpaa : $dean)
-            ->postJson("/api/departments/{$department->id}/return-by-".($byVpaa ? 'vpaa' : 'dean'), [
+            ->postJson("/api/departments/{$department->id}/return-by-".($byVpaa ? 'vpaa' : 'dean'), $this->scheduleReviewPayload(ScheduleSubmission::query()->latest('id')->firstOrFail()->id, $byVpaa ? 'vpaa' : 'dean') + [
                 'rejection_reason' => 'Move only BSIT 1A to Thursday; BSIT 1B can keep its timetable.',
             ])->assertOk();
         $returned = ScheduleSubmission::query()->latest('id')->firstOrFail();
@@ -167,9 +168,9 @@ class DepartmentScheduleWithdrawalTest extends TestCase
             ->assertOk()->assertJsonPath('data.schedules.0.day', 'Monday');
 
         // Both sections go through the complete approval chain again, including the retained timetable.
-        $this->actingAs($vpaa)->postJson("/api/departments/{$department->id}/approve-by-vpaa")->assertStatus(422);
-        $this->actingAs($dean)->postJson("/api/departments/{$department->id}/approve-by-dean")->assertOk();
-        $this->actingAs($vpaa)->postJson("/api/departments/{$department->id}/approve-by-vpaa")->assertOk();
+        $this->actingAs($vpaa)->getJson('/api/schedule-submissions/'.ScheduleSubmission::query()->latest('id')->firstOrFail()->id.'/review-package?stage=vpaa')->assertConflict();
+        $this->actingAs($dean)->postJson("/api/departments/{$department->id}/approve-by-dean", $this->scheduleReviewPayload(ScheduleSubmission::query()->latest('id')->firstOrFail()->id, 'dean'))->assertOk();
+        $this->actingAs($vpaa)->postJson("/api/departments/{$department->id}/approve-by-vpaa", $this->scheduleReviewPayload(ScheduleSubmission::query()->latest('id')->firstOrFail()->id, 'vpaa'))->assertOk();
         $this->assertSame('faculty_assignment', $second->refresh()->status);
         $this->assertSame($unchanged, $second->only(array_keys($unchanged)));
     }
@@ -297,6 +298,28 @@ class DepartmentScheduleWithdrawalTest extends TestCase
             'reassignment' => ['reassignment'],
             'finalized' => ['finalized'],
         ];
+    }
+
+    public function test_vpaa_section_read_resolves_legacy_and_partially_recalled_approvals(): void
+    {
+        [$department, $semester, $room, $course, $legacy, $included] = $this->fixture();
+        $vpaa = $this->grantCapabilities(User::factory()->create(['role' => 'vpaa']));
+        $recalled = $included->replicate();
+        $recalled->section_name = 'RECALLED-ONLY';
+        $recalled->save();
+        $submission = $this->submission($department, $semester, [$included, $recalled], 'partially_withdrawn');
+        $submission->sections()->updateExistingPivot($recalled->id, ['state' => 'withdrawn']);
+        $this->schedule($department, $semester, $room, $course, $legacy, ['status' => 'finalized']);
+        $this->schedule($department, $semester, $room, $course, $included, ['status' => 'faculty_assignment']);
+        $this->schedule($department, $semester, $room, $course, $recalled, ['status' => 'revision']);
+
+        $rows = collect($this->actingAs($vpaa)->getJson('/api/initial-data?include=sections&schedule_limit=1')
+            ->assertOk()->json('sections'))->keyBy('id');
+        $this->assertSame('vpaa_approved', $rows[$legacy->id]['submission_status']);
+        $this->assertNull($rows[$legacy->id]['submission_revision_number']);
+        $this->assertSame('vpaa_approved', $rows[$included->id]['submission_status']);
+        $this->assertSame($submission->revision_number, $rows[$included->id]['submission_revision_number']);
+        $this->assertSame('recalled', $rows[$recalled->id]['submission_status']);
     }
 
     /**
@@ -490,13 +513,13 @@ class DepartmentScheduleWithdrawalTest extends TestCase
         $this->assertSame('finalized', $finalized->refresh()->status);
 
         $this->actingAs($dean)
-            ->postJson("/api/departments/{$department->id}/approve-by-dean")
+            ->postJson("/api/departments/{$department->id}/approve-by-dean", $this->scheduleReviewPayload(ScheduleSubmission::query()->latest('id')->firstOrFail()->id, 'dean'))
             ->assertOk();
         $this->assertSame('approved_by_dean', $schedule->refresh()->status);
         $this->assertSame('finalized', $finalized->refresh()->status);
 
         $this->actingAs($vpaa)
-            ->postJson("/api/departments/{$department->id}/approve-by-vpaa")
+            ->postJson("/api/departments/{$department->id}/approve-by-vpaa", $this->scheduleReviewPayload(ScheduleSubmission::query()->latest('id')->firstOrFail()->id, 'vpaa'))
             ->assertOk();
         $this->assertSame('faculty_assignment', $schedule->refresh()->status);
         $this->assertSame('finalized', $finalized->refresh()->status);
@@ -658,7 +681,7 @@ class DepartmentScheduleWithdrawalTest extends TestCase
         $this->assertNotNull($first->snapshot_version_id);
 
         $this->actingAs($dean)
-            ->postJson("/api/departments/{$department->id}/return-by-dean", ['rejection_reason' => 'Move it.'])
+            ->postJson("/api/departments/{$department->id}/return-by-dean", $this->scheduleReviewPayload(ScheduleSubmission::query()->latest('id')->firstOrFail()->id, 'dean') + ['rejection_reason' => 'Move it.'])
             ->assertOk();
 
         // Reset clears only the working copy.
@@ -746,7 +769,7 @@ class DepartmentScheduleWithdrawalTest extends TestCase
         $this->assertSectionStatus($secretary, $firstSection, 'submitted', 'initial');
 
         $this->actingAs($dean)
-            ->postJson("/api/departments/{$department->id}/return-by-dean", ['rejection_reason' => 'Move it.'])
+            ->postJson("/api/departments/{$department->id}/return-by-dean", $this->scheduleReviewPayload(ScheduleSubmission::query()->latest('id')->firstOrFail()->id, 'dean') + ['rejection_reason' => 'Move it.'])
             ->assertOk();
         $this->assertSectionStatus($secretary, $firstSection, 'rejected', 'initial');
 
@@ -824,7 +847,7 @@ class DepartmentScheduleWithdrawalTest extends TestCase
             ->postJson("/api/departments/{$department->id}/submit-schedules", ['section_ids' => [$firstSection->id]])
             ->assertOk();
         $this->actingAs($dean)
-            ->postJson("/api/departments/{$department->id}/return-by-dean", ['rejection_reason' => 'Move Monday.'])
+            ->postJson("/api/departments/{$department->id}/return-by-dean", $this->scheduleReviewPayload(ScheduleSubmission::query()->latest('id')->firstOrFail()->id, 'dean') + ['rejection_reason' => 'Move Monday.'])
             ->assertOk();
 
         $moved->refresh()->update(['day' => 'Wednesday', 'status' => 'completed']);
@@ -966,6 +989,111 @@ class DepartmentScheduleWithdrawalTest extends TestCase
         $this->assertSame('BSIT 1A', $entry['changes'][0]['before']['section']['section_name']);
     }
 
+    public function test_deleting_an_approved_section_removes_live_assignments_and_preserves_approval_history(): void
+    {
+        [$department, $semester, $room, $course, $section, $remaining] = $this->fixture();
+        $secretary = $this->grantCapabilities(User::factory()->create(['role' => $this->officeRole, 'department_id' => $department->id]));
+        $dean = $this->grantCapabilities(User::factory()->create(['role' => 'dean', 'department_id' => $department->id]));
+        $vpaa = $this->grantCapabilities(User::factory()->create(['role' => 'vpaa']));
+        $instructor = $this->instructor($department);
+        $schedule = $this->schedule($department, $semester, $room, $course, $section, ['faculty_id' => $instructor->id]);
+        $split = ScheduleSplit::create([
+            'schedule_id' => $schedule->id, 'split_group_id' => 'approved-meeting', 'meeting_type' => 'lecture', 'meeting_index' => 1,
+        ]);
+        $ruleId = DB::table('department_course_rules')->insertGetId([
+            'department_id' => $department->id, 'course_id' => $course->id, 'section_id' => $section->id,
+        ]);
+        $otherSchedule = $this->schedule($department, $semester, $room, $course, $remaining, ['day' => 'Tuesday']);
+        $endpoint = "/api/departments/{$department->id}";
+        $id = $this->actingAs($secretary)->postJson("{$endpoint}/submit-schedules", ['section_ids' => [$section->id, $remaining->id]])
+            ->assertOk()->json('schedule_submission_id');
+        $this->actingAs($dean)->postJson("{$endpoint}/approve-by-dean", $this->scheduleReviewPayload($id, 'dean'))->assertOk();
+        $this->actingAs($vpaa)->postJson("{$endpoint}/approve-by-vpaa", $this->scheduleReviewPayload($id, 'vpaa'))->assertOk();
+        $original = ScheduleSubmission::findOrFail($id)->getAttributes();
+        $approval = SchedulingAuditLog::where('action', 'schedule_approved_by_vpaa')->sole();
+        $retainedMeeting = $otherSchedule->refresh()->getAttributes();
+
+        $initialData = '/api/initial-data?include=sections,schedules,schedule_submissions';
+        $this->actingAs($secretary)->postJson('/api/sections', [
+            'section_name' => 'BSIT 1C', 'year_level' => '1',
+            'department_id' => $department->id, 'program_id' => $section->program_id,
+        ])->assertCreated();
+        $this->actingAs($secretary)->getJson($initialData)->assertOk()->assertJsonCount(2, 'schedules');
+        $this->deleteJson("/api/sections/{$section->id}")->assertOk();
+        $this->assertDatabaseMissing('sections', ['id' => $section->id]);
+        $this->assertDatabaseMissing('schedules', ['id' => $schedule->id]);
+        $this->assertDatabaseMissing('schedule_splits', ['id' => $split->id]);
+        $this->assertDatabaseMissing('department_course_rules', ['id' => $ruleId]);
+        $this->assertDatabaseHas('courses', ['id' => $course->id]);
+        $this->assertDatabaseHas('faculties', ['id' => $instructor->id]);
+        $this->assertDatabaseHas('rooms', ['id' => $room->id]);
+        $this->assertSame($retainedMeeting, $otherSchedule->refresh()->getAttributes());
+        $this->assertSame($original, ScheduleSubmission::findOrFail($id)->getAttributes());
+        $this->assertDatabaseMissing('scheduling_audit_logs', ['action' => 'schedule_withdrawn']);
+        $this->getJson($initialData)->assertOk()
+            ->assertJsonCount(1, 'schedules')->assertJsonPath('schedules.0.id', $otherSchedule->id)
+            ->assertJsonCount(1, 'schedule_submissions.0.sections')
+            ->assertJsonPath('schedule_submissions.0.sections.0.id', $remaining->id);
+        $this->getJson("/api/schedule-submissions/{$id}/snapshot")->assertOk()->assertJsonCount(2, 'data.schedules');
+        $this->getJson("/api/schedule-submissions/{$id}/changes")->assertOk()
+            ->assertJsonPath('data.0.changes.0.before.faculty_id', $instructor->id)
+            ->assertJsonPath('data.0.changes.0.before.room_id', $room->id)
+            ->assertJsonPath('data.0.changes.0.before.split_group_id', 'approved-meeting');
+
+        $this->deleteJson("/api/sections/{$remaining->id}")->assertOk();
+        $this->assertSame('approved', ScheduleSubmission::findOrFail($id)->status);
+        $this->actingAs($vpaa)->getJson("/api/schedule-history/{$approval->history_version_id}")
+            ->assertOk()->assertJsonPath('data.schedule_count', 2);
+    }
+
+    public function test_deleting_one_pending_section_clears_its_conflicts_and_allows_the_rest_to_be_approved(): void
+    {
+        [$department, $semester, $room, $course, $section, $remaining] = $this->fixture();
+        $secretary = $this->grantCapabilities(User::factory()->create(['role' => $this->officeRole, 'department_id' => $department->id]));
+        $dean = $this->grantCapabilities(User::factory()->create(['role' => 'dean', 'department_id' => $department->id]));
+        $schedule = $this->schedule($department, $semester, $room, $course, $section);
+        $other = $this->schedule($department, $semester, $room, $course, $remaining, ['day' => 'Tuesday']);
+        $endpoint = "/api/departments/{$department->id}";
+        $id = $this->actingAs($secretary)->postJson("{$endpoint}/submit-schedules", ['section_ids' => [$section->id, $remaining->id]])
+            ->assertOk()->json('schedule_submission_id');
+
+        $schedule->update(['day' => 'Tuesday']);
+        $this->getJson('/api/conflicts')->assertOk()->assertJsonCount(1, 'conflicts');
+        $this->deleteJson("/api/sections/{$section->id}")->assertOk();
+        $this->getJson('/api/conflicts')->assertOk()->assertJsonCount(0, 'conflicts');
+        $this->assertSame('pending_dean', ScheduleSubmission::findOrFail($id)->status);
+        $this->assertSame('submitted', $other->refresh()->status);
+        $this->actingAs($dean)->postJson("{$endpoint}/approve-by-dean", $this->scheduleReviewPayload($id, 'dean'))
+            ->assertOk()->assertJsonPath('schedules_updated', 1);
+        $this->assertSame('approved_by_dean', $other->refresh()->status);
+    }
+
+    public function test_deleting_the_last_section_pending_vpaa_review_closes_the_review_and_keeps_the_dean_decision(): void
+    {
+        [$department, $semester, $room, $course, $section, $unused] = $this->fixture();
+        $unused->delete();
+        $secretary = $this->grantCapabilities(User::factory()->create(['role' => $this->officeRole, 'department_id' => $department->id]));
+        $dean = $this->grantCapabilities(User::factory()->create(['role' => 'dean', 'department_id' => $department->id]));
+        $vpaa = $this->grantCapabilities(User::factory()->create(['role' => 'vpaa']));
+        $this->schedule($department, $semester, $room, $course, $section);
+        $endpoint = "/api/departments/{$department->id}";
+        $id = $this->actingAs($secretary)->postJson("{$endpoint}/submit-schedules", ['section_ids' => [$section->id]])
+            ->assertOk()->json('schedule_submission_id');
+        $this->actingAs($dean)->postJson("{$endpoint}/approve-by-dean", $this->scheduleReviewPayload($id, 'dean'))->assertOk();
+        $target = $this->actingAs($vpaa)->scheduleReviewPayload($id, 'vpaa');
+        $before = ScheduleSubmission::findOrFail($id);
+
+        $this->actingAs($secretary)->deleteJson("/api/sections/{$section->id}")->assertOk();
+        $submission = $before->fresh();
+        $this->assertSame('cancelled', $submission->status);
+        $this->assertSame($before->only(['dean_reviewed_by', 'signatories', 'actor_snapshots']),
+            $submission->only(['dean_reviewed_by', 'signatories', 'actor_snapshots']));
+        $this->assertEquals($before->dean_reviewed_at, $submission->dean_reviewed_at);
+        $this->assertNull($submission->withdrawn_at);
+        $this->getJson("/api/schedule-submissions/{$id}/snapshot")->assertOk()->assertJsonCount(1, 'data.schedules');
+        $this->actingAs($vpaa)->postJson("{$endpoint}/approve-by-vpaa", $target)->assertUnprocessable();
+    }
+
     public function test_drafting_a_never_submitted_section_records_no_revision_history(): void
     {
         [$department, $semester, $room, $course, $section, $secondSection] = $this->fixture();
@@ -991,7 +1119,7 @@ class DepartmentScheduleWithdrawalTest extends TestCase
             ->postJson("/api/departments/{$department->id}/submit-schedules", ['section_ids' => [$section->id]])
             ->assertOk();
         $this->actingAs($dean)
-            ->postJson("/api/departments/{$department->id}/return-by-dean", ['rejection_reason' => 'Move it.'])
+            ->postJson("/api/departments/{$department->id}/return-by-dean", $this->scheduleReviewPayload(ScheduleSubmission::query()->latest('id')->firstOrFail()->id, 'dean') + ['rejection_reason' => 'Move it.'])
             ->assertOk();
 
         return [$department, $semester, $room, $course, $section, $secretary, $schedule->refresh(), ScheduleSubmission::query()->latest('id')->firstOrFail()];

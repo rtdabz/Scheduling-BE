@@ -8,6 +8,8 @@ use App\Models\CurriculumClassificationRule;
 use App\Models\CurriculumImport;
 use App\Models\Departments;
 use App\Models\Program;
+use App\Models\Sections;
+use App\Models\Semester;
 use App\Models\User;
 use App\Services\Curriculum\CurriculumImportService;
 use App\Services\Curriculum\CurriculumImportSettings;
@@ -445,6 +447,7 @@ class CurriculumImportTest extends TestCase
         $existing = Course::create([
             'course_code' => 'GEC 1', 'course_name' => 'understanding  the SELF', 'lecture_hours' => 3, 'lab_hours' => 0, 'units' => 3,
             'course_category' => 'minor', 'year_level' => '1', 'semester' => '1st', 'department_id' => $this->department->id,
+            'program_id' => $this->program->id,
         ]);
         $payload = $this->reviewedFixture();
         $index = fn (string $code): int => collect($payload['rows'])->search(fn (array $row): bool => $row['code'] === $code);
@@ -479,6 +482,7 @@ class CurriculumImportTest extends TestCase
         $existing = Course::create([
             'course_code' => 'GEC 1', 'course_name' => 'Understanding the Self', 'lecture_hours' => 3, 'lab_hours' => 0, 'units' => 3,
             'course_category' => 'minor', 'year_level' => '1', 'semester' => '1st', 'department_id' => $this->department->id,
+            'program_id' => $this->program->id,
         ]);
         $payload = $this->commitPayload($this->withoutErrors($this->reviewedFixture()));
         $existing->update(['course_name' => 'Self and Society']);
@@ -515,6 +519,7 @@ class CurriculumImportTest extends TestCase
         Course::create([
             'course_code' => 'GEC 1', 'course_name' => 'Understanding the Self', 'lecture_hours' => 3, 'lab_hours' => 0,
             'units' => 3, 'course_category' => 'minor', 'year_level' => '1', 'semester' => '1st', 'department_id' => $this->department->id,
+            'program_id' => $this->program->id,
         ]);
 
         $this->actingAs($this->secretary)->postJson('/api/curriculum-imports', $payload)->assertStatus(409);
@@ -546,8 +551,11 @@ class CurriculumImportTest extends TestCase
             'course_category' => 'minor', 'year_level' => '1', 'semester' => '2nd', 'department_id' => $this->department->id,
         ]);
 
-        $issues = collect($this->validateDraft($this->reviewedFixture())->json('issues'));
-        $rows = collect($this->validateDraft($this->reviewedFixture())->json('rows'))->keyBy('code');
+        $payload = $this->reviewedFixture();
+        $payload['metadata']['program_id'] = null;
+        $validation = $this->validateDraft($payload);
+        $issues = collect($validation->json('issues'));
+        $rows = collect($validation->json('rows'))->keyBy('code');
         $this->assertSame('reuse', $rows['GEC 1']['catalog']['action']);
         $this->assertSame($existing->id, $rows['GEC 1']['catalog']['course_id']);
         $this->assertSame('blocked', $rows['GEC 2']['catalog']['action']);
@@ -555,6 +563,58 @@ class CurriculumImportTest extends TestCase
 
         $this->assertSame([2, 1, 3], [(int) $conflict->fresh()->lecture_hours, (int) $conflict->fresh()->lab_hours, (int) $conflict->fresh()->units]);
         $this->assertSame($teaching->id, (int) $existing->fresh()->teaching_department_id);
+    }
+
+    public function test_new_program_import_is_independent_of_a_legacy_course_handoff(): void
+    {
+        $this->tccRules();
+        $source = Program::create(['department_id' => $this->department->id, 'code' => 'BSCS', 'name' => 'Computer Science']);
+        $education = Departments::create(['department_name' => 'Education', 'department_code' => 'COED']);
+        $receiver = Program::create(['department_id' => $education->id, 'code' => 'BPED', 'name' => 'Physical Education']);
+        $semester = Semester::create(['academic_year' => '2026-2027', 'semester' => '1st', 'is_active' => true, 'is_enabled' => true]);
+        $legacyCurriculum = Curriculum::create([
+            'name' => 'Existing Computer Science Curriculum', 'code' => 'LEGACY-BSCS', 'department_id' => $this->department->id,
+            'program_id' => $source->id, 'effective_school_year' => '2026-2027', 'status' => 'active',
+        ]);
+        $legacy = Course::create([
+            'course_code' => 'PATH FIT 1', 'course_name' => 'Movement Competency Training',
+            'lecture_hours' => 2, 'lab_hours' => 0, 'units' => 2, 'course_category' => 'minor',
+            'year_level' => '1', 'semester' => '1st', 'department_id' => $this->department->id,
+            'teaching_department_id' => $education->id, 'teaching_program_id' => $receiver->id,
+            'teaching_source_program_id' => $source->id,
+        ]);
+        $legacyCurriculum->courses()->attach($legacy, ['year_level' => 1, 'semester' => 1]);
+
+        $payload = $this->fixture();
+        $payload['rows'] = [collect($payload['rows'])->firstWhere('code', 'PATH FIT 1')];
+        $payload['groups'] = [];
+        $payload['notes'] = [];
+        $result = $this->actingAs($this->secretary)->postJson('/api/curriculum-imports', $this->commitPayload($payload))
+            ->assertCreated()->assertJsonPath('created_count', 1)->assertJsonPath('reused_count', 0);
+        $curriculum = Curriculum::findOrFail($result->json('curriculum.id'));
+        $newCourse = $curriculum->courses()->sole();
+        $this->assertNotSame($legacy->id, $newCourse->id);
+        $this->assertSame($this->program->id, $newCourse->program_id);
+        $this->assertSame('PATH FIT 1', $newCourse->course_code);
+        $this->assertFalse($newCourse->teachingAssignments()->exists());
+        $this->assertSame($legacy->id, $legacyCurriculum->courses()->sole()->id);
+        $this->assertSame($receiver->id, $legacy->forSemester($semester->id)->teaching_program_id);
+        $this->validateDraft($payload)->assertJsonPath('rows.0.catalog.course_id', $newCourse->id);
+
+        $curriculum->update(['status' => 'active']);
+        Sections::create([
+            'section_name' => 'BSIT 1A', 'year_level' => '1', 'semester' => '1st', 'department_id' => $this->department->id,
+            'program_id' => $this->program->id, 'curriculum_id' => $curriculum->id, 'semester_id' => $semester->id, 'status' => 'active',
+        ]);
+        foreach ([$source, $receiver] as $program) {
+            User::factory()->create(['role' => 'program_head', 'department_id' => $program->department_id, 'program_id' => $program->id]);
+        }
+        $head = $this->grantCapabilities(User::factory()->create([
+            'role' => 'program_head', 'department_id' => $this->department->id, 'program_id' => $this->program->id,
+        ]));
+        $data = $this->actingAs($head)->getJson('/api/initial-data?include=courses,sections')->assertOk();
+        $this->assertSame([$newCourse->id], collect($data->json('courses'))->where('course_code', 'PATH FIT 1')->pluck('id')->all());
+        $this->getJson('/api/courses?curriculum_id='.$curriculum->id)->assertOk()->assertJsonPath('0.id', $newCourse->id);
     }
 
     public function test_classification_prefers_exact_codes_then_the_longest_literal_prefix(): void

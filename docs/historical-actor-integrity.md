@@ -74,6 +74,10 @@ Do not reset or reseed the database, restore an old backup over active records, 
 
 ## Wider follow-up
 
+New soft archives store the audit event ID on the archived row. Account archives link their authentication event. Other master records link their scheduling audit event. Restore clears the current link and records the referenced archive event in its own audit entry. For older rows, the detail endpoint requires one exact record-and-time match with no later restore evidence. Actor names still require an event-time snapshot.
+
+Schedule History and JSON export can recover omitted legacy signature blocks from the latest preceding VPAA approval for the same recorded timetable row, section, course, department and semester. A conflicting recorded period, inconsistent signature date, or explicit null in the semester snapshot leaves the evidence unavailable. Recovered signatures identify the source history version, and the original audit events and snapshots stay append-only.
+
 The [system-wide follow-up ledger](system-wide-actor-integrity-follow-up-2026-11-14.md) records additional fixes in reports, teaching history, queued generation, archive transactions, import confirmations and frontend mapping/printing/caches. Local rollout now includes seven integrity migrations and 24 native guards, with original-column fingerprints preserved across 14 tables.
 
 Generation/recovery/import origins capture prospective actor snapshots. Their original actor IDs and snapshots cannot be replaced, including legacy nulls. Import confirmations and record JSON cannot be edited or deleted; parent FKs restrict cascading loss. Ordinary generation status/result updates, recovery metadata updates and insertion-time import summary completion remain allowed. Runtime table grants already cover these existing tables; no schema privileges are required.

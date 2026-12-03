@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use App\Jobs\DeliverSystemNotifications;
 use App\Models\Course;
 use App\Models\Departments;
 use App\Models\Program;
@@ -12,9 +13,13 @@ use App\Models\User;
 use App\Services\Scheduling\Schedule\InstructorAssignmentMeetings;
 use App\Services\Scheduling\Support\SchedulingPolicy;
 use Illuminate\Database\Eloquent\Collection as ScheduleCollection;
+use Illuminate\Queue\DatabaseQueue;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Str;
+use LogicException;
 
 class SystemNotificationService
 {
@@ -35,11 +40,49 @@ class SystemNotificationService
         array $metadata = [],
         ?array $programIds = null,
     ): void {
-        $metadata['audience_roles'] = User::withDepartmentOffice($roles);
-        $metadata['event_id'] ??= (string) Str::uuid();
-        $metadata = SystemNotificationAudience::metadata($type, $departmentId, $metadata, $programIds);
+        $metadata = $this->roleMetadata($roles, $type, $departmentId, $metadata, $programIds);
         $users = $this->usersForRoles($roles, $departmentId, $metadata['program_ids']);
         $this->createForUsers($users, $type, $title, $message, $actor, $departmentId, $semesterId, $remarks, $metadata);
+    }
+
+    /** Persist the delivery job in the same transaction as the workflow decision. */
+    public function queueDecisionNotice(
+        array $roles,
+        string $type,
+        string $title,
+        string $message,
+        User $actor,
+        int $departmentId,
+        int $semesterId,
+        ?string $remarks,
+        array $metadata,
+    ): void {
+        $queue = Queue::connection('database');
+        if (! $queue instanceof DatabaseQueue || $queue->getDatabase() !== DB::connection() || DB::transactionLevel() === 0) {
+            throw new LogicException('Schedule decisions and their notification jobs must use the same database transaction.');
+        }
+
+        $metadata = $this->roleMetadata($roles, $type, $departmentId, $metadata, null);
+        $users = $this->usersForRoles($roles, $departmentId, $metadata['program_ids']);
+        $queue->push((new DeliverSystemNotifications([[
+            'user_ids' => $users->modelKeys(),
+            'type' => $type,
+            'title' => $title,
+            'message' => $message,
+            'actor_id' => (int) $actor->id,
+            'department_id' => $departmentId,
+            'semester_id' => $semesterId,
+            'remarks' => $remarks,
+            'metadata' => $metadata,
+        ]]))->beforeCommit());
+    }
+
+    private function roleMetadata(array $roles, string $type, ?int $departmentId, array $metadata, ?array $programIds): array
+    {
+        $metadata['audience_roles'] = User::withDepartmentOffice($roles);
+        $metadata['event_id'] ??= (string) Str::uuid();
+
+        return SystemNotificationAudience::metadata($type, $departmentId, $metadata, $programIds);
     }
 
     /**

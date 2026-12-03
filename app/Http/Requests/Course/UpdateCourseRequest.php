@@ -13,6 +13,7 @@ class UpdateCourseRequest extends CourseRequest
     {
         return $authorization->payloadBelongsToDepartment($this, (int) $this->course()->department_id)
             && ! $authorization->rejectsRequestedDepartment($this, $this->input('department_id'))
+            && $authorization->curriculumBelongsToProgram($this, $this->course()->program_id)
             ? Response::allow()
             : Response::deny('You can only manage courses for your department.');
     }
@@ -26,10 +27,9 @@ class UpdateCourseRequest extends CourseRequest
         if (! array_key_exists('department_id', $data) && $course->department_id !== null) {
             $data['department_id'] = $course->department_id;
         }
-        // Validate the retained program against the resulting department. Minors
-        // have their program cleared by the controller instead.
-        if (! array_key_exists('program_id', $data) && ($data['course_category'] ?? $course->course_category) === 'major') {
-            $data['program_id'] = $course->program_id;
+        $data['program_id'] = $this->targetProgramId();
+        if (($data['department_id'] ?? null) != $course->department_id || $data['program_id'] != $course->program_id) {
+            $data['course_code'] ??= $course->course_code;
         }
 
         return $data;
@@ -47,9 +47,7 @@ class UpdateCourseRequest extends CourseRequest
             ...$rules,
             'course_code' => [
                 ...$rules['course_code'],
-                Rule::unique('courses', 'course_code')
-                    ->ignore($course->id)
-                    ->where(fn ($query) => $query->where('department_id', $departmentId)),
+                $this->uniqueCourseCode($departmentId, $this->targetProgramId())->ignore($course->id),
             ],
             'room_type_required' => 'sometimes|required|in:lecture,laboratory,field,online',
             'year_level' => 'sometimes|required|in:1,2,3,4',
@@ -58,6 +56,16 @@ class UpdateCourseRequest extends CourseRequest
             'program_id' => $this->programRule($departmentId),
             'status' => 'nullable|in:active,inactive',
         ];
+    }
+
+    private function targetProgramId(): mixed
+    {
+        $course = $this->course();
+        $default = $course->course_category === 'major' && $this->input('course_category') === 'minor'
+            ? null
+            : $course->program_id;
+
+        return $this->input('program_id', $default);
     }
 
     private function course(): Course

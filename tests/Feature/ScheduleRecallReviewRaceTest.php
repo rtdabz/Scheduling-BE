@@ -133,27 +133,44 @@ class ScheduleRecallReviewRaceTest extends TestCase
         $this->assertSame('partially_withdrawn', $old->refresh()->status);
     }
 
-    /** A request that omits the submission ID stays on the revision it resolved; it never retargets the newer one. */
-    public function test_a_review_without_a_submission_id_stays_on_the_revision_it_resolved(): void
+    public function test_a_review_without_a_target_cannot_pick_a_pending_revision(): void
     {
         $this->fixture(['A' => 'submitted', 'C' => 'submitted']);
-        $old = $this->submission(['A', 'C'], 'pending_dean');
-        $this->beforeNextTransaction(function (): void {
-            $this->recall(['A'])->assertOk();
-            $this->submit()->assertOk();
-            $this->actingAs($this->dean);
-        });
+        $submission = $this->submission(['A', 'C'], 'pending_dean');
 
         $this->review('dean', 'approve', null)
-            ->assertStatus(409)
-            ->assertJsonPath('error_code', 'submission_stage_changed');
+            ->assertUnprocessable()->assertJsonValidationErrors('schedule_submission_id');
 
-        $new = $this->latestSubmission();
-        $this->assertSame('pending_dean', $new->status);
+        $this->assertSame('pending_dean', $submission->refresh()->status);
         $this->assertSame('submitted', $this->meetingStatus('A'));
         $this->assertSame('submitted', $this->meetingStatus('C'));
-        $this->assertSame('partially_withdrawn', $old->refresh()->status);
-        $this->assertNull($new->dean_reviewed_by);
+    }
+
+    #[DataProvider('reviewActions')]
+    public function test_activation_during_review_prevents_decisions_for_the_outgoing_period(string $stage, string $action, string $status): void
+    {
+        $this->fixture(['A' => $status]);
+        $submission = $this->submission(['A'], "pending_{$stage}");
+        $next = Semester::create(['academic_year' => '2027-2028', 'semester' => '1st', 'is_enabled' => true]);
+
+        $this->beforeNextTransaction(fn () => $next->update(['is_active' => true]));
+
+        $this->review($stage, $action, $submission->id)->assertConflict();
+        $this->assertSame("pending_{$stage}", $submission->refresh()->status);
+        $this->assertSame($status, $this->meetingStatus('A'));
+    }
+
+    public function test_activation_during_recall_preserves_the_outgoing_submission(): void
+    {
+        $this->fixture(['A' => 'submitted']);
+        $submission = $this->submission(['A'], 'pending_dean');
+        $next = Semester::create(['academic_year' => '2027-2028', 'semester' => '1st', 'is_enabled' => true]);
+
+        $this->beforeNextTransaction(fn () => $next->update(['is_active' => true]));
+
+        $this->recall(['A'])->assertConflict();
+        $this->assertSame('pending_dean', $submission->refresh()->status);
+        $this->assertSame('submitted', $this->meetingStatus('A'));
     }
 
     #[DataProvider('reviewActions')]
@@ -161,12 +178,32 @@ class ScheduleRecallReviewRaceTest extends TestCase
     {
         $this->fixture(['A' => $meetingStatus]);
         $submission = $this->submission(['A'], $stage === 'dean' ? 'pending_dean' : 'pending_vpaa');
+        $reviewer = $stage === 'dean' ? $this->dean : $this->vpaa;
+        $reviewed = $this->actingAs($reviewer)->scheduleReviewPayload($submission->id, $stage);
         $this->recall(['A'])->assertOk();
 
-        $this->review($stage, $action, $submission->id)->assertStatus(422);
+        $this->review($stage, $action, $submission->id, $reviewer, $reviewed)->assertStatus(422);
 
         $this->assertSame('revision', $this->meetingStatus('A'));
         $this->assertSame('withdrawn', $submission->refresh()->status);
+    }
+
+    #[DataProvider('reviewActions')]
+    public function test_a_partial_recall_after_the_package_was_opened_requires_a_new_review(string $stage, string $action, string $meetingStatus): void
+    {
+        $this->fixture(['A' => $meetingStatus, 'C' => $meetingStatus]);
+        $submission = $this->submission(['A', 'C'], "pending_{$stage}");
+        $reviewer = $stage === 'dean' ? $this->dean : $this->vpaa;
+        $reviewed = $this->actingAs($reviewer)->scheduleReviewPayload($submission->id, $stage);
+        $this->recall(['A'])->assertOk();
+
+        $this->review($stage, $action, $submission->id, $reviewer, $reviewed)
+            ->assertConflict()->assertJsonPath('error_code', 'submission_stage_changed');
+        $this->assertSame($meetingStatus, $this->meetingStatus('C'));
+        $this->assertSame('revision', $this->meetingStatus('A'));
+
+        $this->review($stage, $action, $submission->id, $reviewer)
+            ->assertOk()->assertJsonPath('schedules_updated', 1);
     }
 
     #[DataProvider('reviewActions')]
@@ -387,15 +424,16 @@ class ScheduleRecallReviewRaceTest extends TestCase
         });
     }
 
-    private function review(string $stage, string $action, ?int $submissionId, ?User $reviewer = null)
+    private function review(string $stage, string $action, ?int $submissionId, ?User $reviewer = null, ?array $reviewed = null)
     {
         $reviewer ??= $stage === 'dean' ? $this->dean : $this->vpaa;
-        $payload = array_filter([
-            'schedule_submission_id' => $submissionId,
-            'rejection_reason' => $action === 'return' ? 'Revise the package.' : null,
-        ], static fn ($value): bool => $value !== null);
+        $this->actingAs($reviewer);
+        $payload = $reviewed ?? ($submissionId === null ? [] : $this->scheduleReviewPayload($submissionId, $stage));
+        if ($action === 'return') {
+            $payload['rejection_reason'] = 'Revise the package.';
+        }
 
-        return $this->actingAs($reviewer)->postJson(
+        return $this->postJson(
             "/api/departments/{$this->department->id}/{$action}-by-{$stage}",
             $payload,
         );

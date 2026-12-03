@@ -46,11 +46,11 @@ final class ResolveScheduleConflict
 
     /**
      * @param  array<string, mixed>  $action  validated payload: action, schedule_id, the action's fields, reason
-     * @param  (callable(int): void)|null  $guardInstructorChange  runs under the schedule lock and transaction
+     * @param  (callable(int): void)|null  $guardActivePeriod  runs under the schedule lock and transaction
      * @return array<string, mixed>
      * @throws ConflictResolutionException|ScheduleConflictException
      */
-    public function resolve(string $conflictId, array $action, ?int $actorUserId = null, ?callable $guardInstructorChange = null): array
+    public function resolve(string $conflictId, array $action, ?int $actorUserId = null, ?callable $guardActivePeriod = null): array
     {
         $name = (string) ($action['action'] ?? '');
         if (! in_array($name, self::ACTIONS, true)) {
@@ -137,15 +137,15 @@ final class ResolveScheduleConflict
                 'changes' => $changes,
                 'source' => ($action['source'] ?? null) === 'recommendation' ? 'recommendation' : 'manual',
             ], $reason, $actorUserId, 'conflict_resolved');
-        }, $guardInstructorChange);
+        }, $guardActivePeriod);
     }
 
     /**
      * @param  callable(ScheduleConflictCase, list<ScheduleConflictCase>): array<string, mixed>  $apply
-     * @param  (callable(int): void)|null  $guardInstructorChange
+     * @param  (callable(int): void)|null  $guardActivePeriod
      * @return array<string, mixed>
      */
-    private function inScope(string $conflictId, callable $apply, ?callable $guardInstructorChange): array
+    private function inScope(string $conflictId, callable $apply, ?callable $guardActivePeriod): array
     {
         $parsed = ScheduleConflictCase::parseId($conflictId);
         if ($parsed === null) {
@@ -160,10 +160,10 @@ final class ResolveScheduleConflict
             throw new ConflictResolutionException('This conflict no longer exists.', 404);
         }
 
-        $result = $this->lock->execute([$semesterId], function () use ($conflictId, $semesterId, $apply, $guardInstructorChange): array {
-            return DB::transaction(function () use ($conflictId, $semesterId, $apply, $guardInstructorChange): array {
-                if ($guardInstructorChange !== null) {
-                    $guardInstructorChange($semesterId);
+        $result = $this->lock->execute([$semesterId], function () use ($conflictId, $semesterId, $apply, $guardActivePeriod): array {
+            return DB::transaction(function () use ($conflictId, $semesterId, $apply, $guardActivePeriod): array {
+                if ($guardActivePeriod !== null) {
+                    $guardActivePeriod($semesterId);
                 }
                 $before = $this->scanner->scan($semesterId);
                 $case = $this->find($before, $conflictId);

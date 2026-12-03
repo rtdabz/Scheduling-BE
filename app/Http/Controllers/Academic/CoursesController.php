@@ -7,7 +7,7 @@ use App\Http\Requests\Course\StoreCourseRequest;
 use App\Http\Requests\Course\UpdateCourseRequest;
 use App\Models\Course;
 use App\Models\Curriculum;
-use App\Models\Schedule;
+use App\Models\Semester;
 use App\Services\Curriculum\CurriculumCourseHours;
 use App\Services\Curriculum\CurriculumImportSettings;
 use App\Services\Scheduling\Schedule\ProgramCourseVisibility;
@@ -225,7 +225,9 @@ class CoursesController extends Controller
             ]);
         }
 
-        $validated = $this->clearProgramForNonMajor($validated, $validated['course_category']);
+        if (! $this->authorization->curriculumBelongsToProgram($request, $validated['program_id'] ?? null)) {
+            return response()->json(['message' => 'You can only manage courses for your program.'], 403);
+        }
         if (! $this->authorization->officeMayManageProgram($request, $validated['program_id'] ?? null)) {
             return response()->json(['message' => ScheduleAuthorizationService::PROGRAM_HEAD_MANAGED_MESSAGE], 403);
         }
@@ -251,12 +253,11 @@ class CoursesController extends Controller
     public function update(UpdateCourseRequest $request, Course $course)
     {
         $validated = $request->validated();
-        $validated = $this->clearProgramForNonMajor(
-            $validated,
-            $validated['course_category'] ?? $course->course_category,
-        );
         if ($refused = $this->headManagedCourseRefusal($request, $course)) {
             return $refused;
+        }
+        if (! $this->authorization->curriculumBelongsToProgram($request, $validated['program_id'] ?? null)) {
+            return response()->json(['message' => 'You can only manage courses for your program.'], 403);
         }
         if (array_key_exists('program_id', $validated) && ! $this->authorization->officeMayManageProgram($request, $validated['program_id'])) {
             return response()->json(['message' => ScheduleAuthorizationService::PROGRAM_HEAD_MANAGED_MESSAGE], 403);
@@ -282,36 +283,47 @@ class CoursesController extends Controller
             : response()->json(['message' => ScheduleAuthorizationService::PROGRAM_HEAD_MANAGED_COURSE_MESSAGE], 403);
     }
 
-    /**
-     * @param  array<string, mixed>  $validated
-     * @return array<string, mixed>
-     */
-    private function clearProgramForNonMajor(array $validated, mixed $category): array
-    {
-        $isMajor = strtolower(trim((string) ($category ?? 'major'))) === 'major';
-
-        if (! $isMajor) {
-            $validated['program_id'] = null;
-        }
-
-        return $validated;
-    }
-
     public function destroy(Request $request, Course $course)
     {
-        if (! $this->authorization->payloadBelongsToDepartment($request, (int) $course->department_id)) {
-            return response()->json(['message' => 'Forbidden.'], 403);
+        $blocked = DB::transaction(function () use ($request, $course): ?JsonResponse {
+            // Plotting takes the same semester locks before it validates and writes classes.
+            Semester::lockPeriods();
+            $course = Course::query()->lockForUpdate()->findOrFail($course->id);
+
+            if (! $this->authorization->curriculumBelongsToProgram($request, $course->program_id)) {
+                return response()->json(['message' => 'You can only manage courses for your program.'], 403);
+            }
+            if (! $this->authorization->payloadBelongsToDepartment($request, (int) $course->department_id)) {
+                return response()->json(['message' => 'Forbidden.'], 403);
+            }
+            if ($refused = $this->headManagedCourseRefusal($request, $course)) {
+                return $refused;
+            }
+            if ($course->schedules()->exists()) {
+                return response()->json([
+                    'message' => 'This course cannot be archived while classes of it are scheduled.',
+                ], 422);
+            }
+
+            $curricula = $course->curriculum()->active()->orderBy('curriculum.code')
+                ->get(['curriculum.id', 'curriculum.code', 'curriculum.name', 'curriculum.effective_school_year'])
+                ->map(fn (Curriculum $curriculum): array => $curriculum->only(['id', 'code', 'name', 'effective_school_year']));
+            if ($curricula->isNotEmpty()) {
+                return response()->json([
+                    'message' => 'This course cannot be archived while these curricula are active. '.$curricula->pluck('name')->implode(', ').'.',
+                    'code' => 'active_curriculum_dependency',
+                    'curricula' => $curricula,
+                ], 422);
+            }
+
+            $course->delete();
+
+            return null;
+        }, 3);
+        if ($blocked !== null) {
+            return $blocked;
         }
-        if ($refused = $this->headManagedCourseRefusal($request, $course)) {
-            return $refused;
-        }
-        if (Schedule::where('course_id', $course->id)->exists()) {
-            return response()->json([
-                'message' => 'This course cannot be archived while classes of it are scheduled.',
-            ], 422);
-        }
-        DB::transaction(fn () => $course->delete());
-        ApiCache::forgetGroups(['courses.index', 'initial.data']);
+        ApiCache::forgetGroups(['curriculum.index', 'courses.index', 'initial.data']);
 
         return response()->json(['message' => 'Course archived successfully']);
     }

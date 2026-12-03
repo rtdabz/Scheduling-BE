@@ -62,7 +62,7 @@ class ProgramHeadManagedOperationsTest extends TestCase
             $this->importAs($f['office'], $program)->assertStatus($allowed ? 200 : 403);
             $this->requestRoomAs($f, $f['office'], $program)->assertStatus($allowed ? 201 : 403);
             $this->previewAs($f['office'], $f['rows'][$code])->assertStatus($allowed ? 200 : 403);
-            $reuse = $this->actingAs($f['office'])->postJson("/api/schedule-history/{$f['histories'][$code]->id}/reuse");
+            $reuse = $this->actingAs($f['office'])->postJson("/api/schedule-history/{$f['histories'][$code]->id}/reuse", ['expected_active_semester_id' => $f['semester']->id]);
             $this->assertSame($allowed ? 201 : 403, $reuse->status(), $reuse->getContent());
 
             $listed = collect($this->actingAs($f['office'])->getJson("/api/room-recovery?include_schedules=1&semester_id={$f['semester']->id}")->assertOk()->json('schedules'))
@@ -93,7 +93,7 @@ class ProgramHeadManagedOperationsTest extends TestCase
                 // The existing import workflow always normalizes a Program Head's target to their own program.
                 $this->importAs($head, $program)->assertOk()->assertJsonPath('metadata.program_id', $f['programs'][$code]->id);
                 $this->requestRoomAs($f, $head, $program)->assertStatus($own ? 201 : 403);
-                $this->actingAs($head)->postJson("/api/schedule-history/{$f['histories'][$other]->id}/reuse")->assertStatus($own ? 201 : 403);
+                $this->actingAs($head)->postJson("/api/schedule-history/{$f['histories'][$other]->id}/reuse", ['expected_active_semester_id' => $f['semester']->id])->assertStatus($own ? 201 : 403);
                 $this->assertSame($own, $this->previewAs($head, $f['rows'][$other])->status() === 200, "{$code} head reassignment for {$other}");
             }
 
@@ -245,7 +245,7 @@ class ProgramHeadManagedOperationsTest extends TestCase
             $this->importAs($reviewer, $f['programs']['B'])->assertForbidden();
             $this->requestRoomAs($f, $reviewer, $f['programs']['B'])->assertForbidden();
             $this->previewAs($reviewer, $f['rows']['B'])->assertForbidden();
-            $this->actingAs($reviewer)->postJson("/api/schedule-history/{$f['histories']['B']->id}/reuse")->assertForbidden();
+            $this->actingAs($reviewer)->postJson("/api/schedule-history/{$f['histories']['B']->id}/reuse", ['expected_active_semester_id' => $f['semester']->id])->assertForbidden();
         }
         $this->actingAs($dean)->getJson('/api/room-recovery')->assertOk();
     }

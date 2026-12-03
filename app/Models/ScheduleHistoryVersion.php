@@ -62,6 +62,6 @@ class ScheduleHistoryVersion extends Model
 
     public function semesterRecord()
     {
-        return $this->belongsTo(Semester::class, 'semester_id');
+        return $this->belongsTo(Semester::class, 'semester_id')->withTrashed();
     }
 }

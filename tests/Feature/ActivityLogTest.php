@@ -217,6 +217,27 @@ class ActivityLogTest extends TestCase
             ->assertOk()->assertJsonPath('meta.total', 1);
     }
 
+    public function test_paging_and_summary_cover_both_sources_across_scan_chunks(): void
+    {
+        $vpaa = User::factory()->create(['role' => 'vpaa']);
+        $stamp = now()->startOfMinute();
+        $bulk = ['action' => 'semester_activated', 'metadata' => '{}', 'created_at' => $stamp];
+        foreach ([400, 400, 203] as $count) {
+            DB::table('scheduling_audit_logs')->insert(array_fill(0, $count, $bulk));
+        }
+        $latest = SchedulingAuditLog::query()->max('id');
+        $login = AuthenticationAuditLog::forceCreate(['event' => 'login_failed', 'created_at' => $stamp]);
+        $old = SchedulingAuditLog::create(['action' => 'room_request_approved', 'created_at' => $stamp->copy()->subMinute()]);
+
+        $this->actingAs($vpaa, 'sanctum')->getJson('/api/activity-log?per_page=10')->assertOk()
+            ->assertJsonPath('meta.total', 1005)->assertJsonPath('meta.last_page', 101)
+            ->assertJsonPath('meta.summary.approved', 1)->assertJsonPath('meta.summary.failed', 1)
+            ->assertJsonPath('data.0.id', 'scheduling:'.$latest);
+        $this->getJson('/api/activity-log?per_page=10&page=101')->assertOk()
+            ->assertJsonCount(5, 'data')->assertJsonPath('data.3.id', 'authentication:'.$login->id)
+            ->assertJsonPath('data.4.id', 'scheduling:'.$old->id);
+    }
+
     public function test_csv_export_neutralises_formulas_and_includes_identity_columns(): void
     {
         $vpaa = User::factory()->create(['role' => 'vpaa', 'name' => '=HYPERLINK("http://x")', 'username' => 'vpaa.one']);

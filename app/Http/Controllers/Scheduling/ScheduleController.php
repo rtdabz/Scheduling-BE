@@ -92,11 +92,19 @@ class ScheduleController extends Controller
             'department:id,department_name,department_code',
         ]);
 
-        if ($request->has('semester_id') && $request->semester_id) {
-            $semesterId = $request->semester_id === 'active'
-                ? Semester::where('is_active', true)->value('id')
-                : $request->semester_id;
-            $query->where('semester_id', $semesterId);
+        if ($request->has('semester_id')) {
+            $period = $request->input('semester_id');
+            if ($period !== 'active') {
+                $request->validate(['semester_id' => 'required|integer|min:1']);
+            }
+            $semesterId = $period === 'active'
+                ? Semester::current()?->id
+                : (int) $period;
+            if ($semesterId === null) {
+                $query->whereRaw('1 = 0');
+            } else {
+                $query->where('semester_id', $semesterId);
+            }
         }
 
         if ($request->filled('room_id')) {
@@ -121,7 +129,10 @@ class ScheduleController extends Controller
             $query->whereIn('status', $statuses);
         }
 
-        $schedules = $query->latest()->limit($perPage)->get();
+        $page = $request->boolean('paginate')
+            ? $query->with('section.program:id,code,name,major')->orderByDesc('id')->cursorPaginate($perPage)
+            : null;
+        $schedules = $page?->getCollection() ?? $query->latest()->limit($perPage)->get();
 
         // Printed forms (e.g. an instructor's load sheet) sign with the officials recorded on each row's
         // submission, so replacing or renaming an official never rewrites an approved schedule.
@@ -132,7 +143,10 @@ class ScheduleController extends Controller
             });
         }
 
-        return response()->json($schedules);
+        return response()->json($page === null ? $schedules : [
+            'data' => $schedules,
+            'next_cursor' => $page->nextCursor()?->encode(),
+        ]);
     }
 
     public function pendingDepartmentCount(Request $request): JsonResponse
@@ -141,7 +155,8 @@ class ScheduleController extends Controller
         if (! in_array($user?->role, ['dean', 'vpaa'], true)) {
             return response()->json(['message' => 'Forbidden.'], 403);
         }
-        if ($user->role === 'dean' && $user->department_id === null) {
+        $semesterId = Semester::current()?->id;
+        if ($semesterId === null || ($user->role === 'dean' && $user->department_id === null)) {
             return response()->json(['count' => 0]);
         }
         $targetStatuses = $user->role === 'vpaa'
@@ -149,6 +164,7 @@ class ScheduleController extends Controller
             : ['submitted'];
 
         $count = Schedule::query()
+            ->where('semester_id', $semesterId)
             ->whereIn('status', $targetStatuses)
             ->when(
                 ($scope = $this->authorization->departmentScope($request)) !== null,

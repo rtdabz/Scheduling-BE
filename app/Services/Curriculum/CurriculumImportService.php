@@ -165,6 +165,7 @@ final class CurriculumImportService
                     default => 'summer',
                 },
                 'department_id' => $locked->id,
+                'program_id' => $metadata['program_id'],
                 'status' => 'active',
             ]);
             $courseIds[$row['row_id']] = (int) $course->id;

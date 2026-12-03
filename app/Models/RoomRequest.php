@@ -97,22 +97,9 @@ class RoomRequest extends Model
     public function scopeUnresolvedOperational(Builder $query): Builder
     {
         $active = Semester::current();
-        $order = ['1st', '2nd', 'summer'];
-        $laterSemesters = $active ? array_slice($order, array_search($active->semester, $order, true) + 1) : [];
 
         return $query
             ->whereIn('status', [self::STATUS_PENDING, self::STATUS_APPROVED])
-            ->whereHas('academicSemester', fn ($semester) => $semester->where(
-                fn ($periods) => $periods->where('is_active', true)->orWhere(
-                    fn ($upcoming) => $upcoming->where('is_enabled', true)
-                        ->whereNotIn('semesters.id', SchedulingAuditLog::query()->where('action', 'semester_ended')
-                            ->whereNotNull('semester_id')->select('semester_id'))
-                        ->when($active, fn ($query) => $query->where(
-                            fn ($later) => $later->where('academic_year', '>', $active->academic_year)
-                                ->orWhere(fn ($sameYear) => $sameYear->where('academic_year', $active->academic_year)
-                                    ->whereIn('semester', $laterSemesters)),
-                        )),
-                ),
-            ));
+            ->whereHas('academicSemester', fn (Builder $semester) => $semester->operational($active));
     }
 }

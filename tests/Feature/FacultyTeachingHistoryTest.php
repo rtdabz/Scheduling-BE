@@ -129,6 +129,86 @@ class FacultyTeachingHistoryTest extends TestCase
             ->assertJsonPath('semesters.0.courses.0.course_code', 'HIS101');
     }
 
+    public function test_history_combines_retained_and_snapshot_only_classes_without_reviving_reassigned_classes(): void
+    {
+        $f = $this->fixture();
+        $archived = $this->section($f, 'HIS-1B');
+        $reassigned = $this->section($f, 'HIS-1C');
+        $this->schedule($f, ['status' => 'finalized']);
+        $archivedMeetings = collect([
+            $this->schedule($f, ['status' => 'finalized', 'section_id' => $archived->id]),
+            $this->schedule($f, ['status' => 'finalized', 'section_id' => $archived->id, 'day' => 'Wednesday']),
+        ]);
+        $previousAssignment = $this->schedule($f, ['status' => 'finalized', 'section_id' => $reassigned->id]);
+
+        $next = Semester::create(['academic_year' => '2026-2027', 'semester' => '2nd']);
+        $vpaa = $this->grantCapabilities(User::factory()->create(['role' => 'vpaa']));
+        $this->actingAs($vpaa)->patchJson("/api/semesters/{$next->id}/activate", [
+            'expected_active_semester_id' => $f['semester']->id,
+            'expected_academic_year' => $next->academic_year,
+        ])->assertOk();
+
+        $archivedMeetings->each->deletePermanently();
+        $archived->update(['section_name' => 'Renamed after teaching']);
+        $previousAssignment->deletePermanently();
+        $this->schedule($f, ['status' => 'finalized', 'section_id' => $reassigned->id, 'faculty_id' => null]);
+
+        $this->actingAs($f['user'])->getJson("/api/faculties/{$f['faculty']->id}/teaching-history")
+            ->assertOk()
+            ->assertJsonCount(1, 'semesters')
+            ->assertJsonPath('semesters.0.semester_id', $f['semester']->id)
+            ->assertJsonPath('semesters.0.is_active', false)
+            ->assertJsonPath('semesters.0.total_units', 6)
+            ->assertJsonPath('semesters.0.section_count', 2)
+            ->assertJsonPath('semesters.0.courses.0.sections', ['HIS-1A', 'HIS-1B']);
+    }
+
+    public function test_reused_legacy_semester_id_keeps_the_two_recorded_academic_years_separate(): void
+    {
+        $f = $this->fixture();
+        $archiver = app(ScheduleSemesterArchiver::class);
+        $prior = $this->schedule($f, ['status' => 'finalized']);
+        $archiver->archive(collect([$prior]), $f['user']->id, $f['semester']->id);
+        $prior->deletePermanently();
+
+        $f['semester']->update(['academic_year' => '2027-2028']);
+        $this->schedule($f, ['status' => 'finalized', 'faculty_id' => null]);
+        $recent = $this->schedule($f, ['status' => 'finalized', 'section_id' => $this->section($f, 'HIS-2A')->id]);
+        $archiver->archive(collect([$recent]), $f['user']->id, $f['semester']->id);
+        $recent->deletePermanently();
+
+        $this->actingAs($f['user'])->getJson("/api/faculties/{$f['faculty']->id}/teaching-history")
+            ->assertOk()->assertJsonCount(2, 'semesters')
+            ->assertJsonPath('semesters.0.academic_year', '2027-2028')
+            ->assertJsonPath('semesters.0.courses.0.sections', ['HIS-2A'])
+            ->assertJsonPath('semesters.1.academic_year', '2026-2027')
+            ->assertJsonPath('semesters.1.is_active', false)
+            ->assertJsonPath('semesters.1.courses.0.sections', ['HIS-1A']);
+    }
+
+    public function test_a_reused_semester_id_keeps_its_recorded_teaching_year_separate(): void
+    {
+        $f = $this->fixture();
+        $first = $this->schedule($f, ['status' => 'finalized']);
+        app(ScheduleSemesterArchiver::class)->archive(
+            collect([$first->load(['academicSemester', 'section', 'course', 'faculty', 'room', 'department', 'split'])]),
+            $f['user']->id,
+            $f['semester']->id,
+        );
+        $first->deletePermanently();
+        $f['semester']->update(['academic_year' => '2027-2028']);
+        $this->schedule($f, ['status' => 'finalized']);
+
+        $this->actingAs($f['user'])->getJson("/api/faculties/{$f['faculty']->id}/teaching-history")
+            ->assertOk()->assertJsonCount(2, 'semesters')
+            ->assertJsonPath('semesters.0.academic_year', '2027-2028')
+            ->assertJsonPath('semesters.0.is_active', true)
+            ->assertJsonPath('semesters.0.total_units', 3)
+            ->assertJsonPath('semesters.1.academic_year', '2026-2027')
+            ->assertJsonPath('semesters.1.is_active', false)
+            ->assertJsonPath('semesters.1.total_units', 3);
+    }
+
     public function test_history_is_hidden_from_other_departments(): void
     {
         $fixture = $this->fixture();

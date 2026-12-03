@@ -571,7 +571,7 @@ class RoomRequestTest extends TestCase
     {
         $f = $this->fixture();
         $approved = $this->bookRoom($f, $f['owner'], 'Tuesday', '07:00:00', '09:00:00');
-        foreach (['draft', 'completed', 'pending_vpaa', 'revision'] as $i => $status) {
+        foreach (['draft', 'completed', 'approved_by_dean', 'revision'] as $i => $status) {
             $approved->replicate()->forceFill([
                 'day' => 'Wednesday',
                 'start_time' => sprintf('%02d:00:00', 7 + $i * 2),
@@ -1092,6 +1092,22 @@ class RoomRequestTest extends TestCase
             ->assertJsonCount(count($this->payload($f)['windows']), '0.windows');
         $next->update(['is_active' => false]);
         $this->getJson('/api/room-requests')->assertExactJson([]);
+    }
+
+    public function test_explicit_room_requests_reject_ended_and_disabled_semesters(): void
+    {
+        $f = $this->fixture();
+        $earlier = Semester::create(['academic_year' => '2020-2021', 'semester' => '1st', 'is_enabled' => true]);
+        $disabled = Semester::create(['academic_year' => '2030-2031', 'semester' => 'summer', 'is_enabled' => false]);
+        $this->createApprovedTimetable($disabled, $f['ownerProgram']);
+        $this->actingAs($f['vpaa'])->patchJson("/api/semesters/{$earlier->id}/activate")->assertOk();
+
+        foreach ([$f['semester']->id, $disabled->id] as $id) {
+            $this->actingAs($f['secretary'])->postJson('/api/room-requests', ['semester_id' => $id] + $this->payload($f))
+                ->assertUnprocessable()
+                ->assertJsonPath('message', 'Choose the active semester or an enabled upcoming semester for this room request.');
+        }
+        $this->assertDatabaseCount('room_requests', 0);
     }
 
     // RR-08: rooms with open requests or grants cannot be archived.

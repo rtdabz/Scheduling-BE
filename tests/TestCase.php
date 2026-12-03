@@ -14,6 +14,18 @@ use Illuminate\Support\Facades\Schema;
 
 abstract class TestCase extends BaseTestCase
 {
+    protected function scheduleReviewPayload(int $submissionId, string $stage): array
+    {
+        $package = $this->getJson("/api/schedule-submissions/{$submissionId}/review-package?stage={$stage}")
+            ->assertOk()->json('data');
+
+        return [
+            'schedule_submission_id' => $submissionId,
+            'expected_active_semester_id' => $package['semester_id'],
+            'review_token' => $package['review_token'],
+        ];
+    }
+
     protected function createApprovedTimetable(Semester $semester, Program $program): void
     {
         $section = Sections::create([

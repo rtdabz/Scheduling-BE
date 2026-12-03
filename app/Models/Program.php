@@ -5,11 +5,11 @@ namespace App\Models;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
-use Illuminate\Database\Eloquent\SoftDeletes;
+use App\Models\Concerns\RecordsArchive;
 
 class Program extends Model
 {
-    use SoftDeletes;
+    use RecordsArchive;
 
     protected $fillable = [
         'department_id',

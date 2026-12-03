@@ -59,6 +59,14 @@ Integrated shapes, contact time, Hybrid lecture delivery, strict laboratory
 rooms and Room TBA are unchanged. Existing schedules and historical records are
 not rewritten automatically.
 
+## Regular laboratory classes in Field rooms
+
+Setup Courses offers available Field rooms under Preferred Room for Regular
+laboratory classes. Applying a Field room sets the delivery mode for the
+targeted section configs in that generation. The course retains its laboratory
+room requirement. Integrated classes continue to use a laboratory room or
+Room TBA for their laboratory component.
+
 ## Verification
 
 - Backend: every scheduling, room, curriculum and generation feature file run individually, plus `tests/Unit` — all pass except two pre-existing failures unrelated to this change (`CspOnlineCapacityTest` calls an old private signature; `SchedulingConstraintCatalogTest` lacks `integrated_component_required_day`) and the timing-sensitive `test_a_long_solver_call_is_cut_short…`, which passes and fails intermittently. New regressions: `GenerationCourseSelectionTest` (automatic components, category independence, explicit Hybrid, explicit single-meeting shapes, field) and `AvailableSlotFinderTest` (Room TBA, never a lecture room under a legacy Either setting, transfers excluded).

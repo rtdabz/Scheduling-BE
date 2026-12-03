@@ -59,6 +59,34 @@ class CrossDepartmentInstructorAssignmentTest extends TestCase
         );
     }
 
+    public function test_staffing_workspace_includes_local_bookings_only_for_its_eligible_faculty(): void
+    {
+        $fixture = $this->fixture();
+        $this->meetingBlocks($fixture);
+        $booking = $this->carriedLoad($fixture, 3, ['status' => 'draft']);
+        $this->carriedLoad($fixture, 4, ['status' => 'draft', 'faculty_id' => $fixture['itInstructor']->id]);
+
+        DB::enableQueryLog();
+        try {
+            $response = $this->actingAs($fixture['casSecretary'])->getJson('/api/instructor-assignments');
+            $queries = collect(DB::getQueryLog());
+        } finally {
+            DB::disableQueryLog();
+        }
+
+        $response->assertOk()->assertJsonCount(1, 'faculty_bookings')
+            ->assertJsonPath('faculty_bookings.0.id', $booking->id)
+            ->assertJsonPath('faculty_bookings.0.faculty_id', $fixture['casInstructor']->id)
+            ->assertJsonPath('faculty_bookings.0.course.course_code', 'CAS3')
+            ->assertJsonPath('faculties.0.assigned_units', 3)
+            ->assertJsonPath('faculties.0.approved_assigned_units', 0);
+        $this->assertNotContains($booking->id, collect($response->json('schedules'))->pluck('id'));
+        $this->assertFalse($queries->contains(fn (array $query): bool => str_contains(
+            str_replace(['"', '`'], '', $query['query']),
+            'where course_teaching_assignments.course_id = ?',
+        )));
+    }
+
     #[DataProvider('preApprovalStatuses')]
     public function test_classes_awaiting_vpaa_approval_stay_out_of_cross_department_even_with_a_retained_instructor(string $status): void
     {

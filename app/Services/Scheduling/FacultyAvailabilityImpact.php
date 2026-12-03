@@ -8,6 +8,7 @@ use App\Models\Faculty;
 use App\Models\Schedule;
 use App\Services\Scheduling\Engine\Rules\InstructorAvailabilityRule;
 use Illuminate\Http\Exceptions\HttpResponseException;
+use Illuminate\Support\Collection;
 
 /**
  * Refuses an availability or employment-type change that would leave classes
@@ -16,50 +17,51 @@ use Illuminate\Http\Exceptions\HttpResponseException;
  */
 final class FacultyAvailabilityImpact
 {
-    /**
-     * @param  iterable<array<string, mixed>|object>  $addedWindows
-     * @return list<array<string, mixed>>
-     */
-    public function outside(Faculty $faculty, ?string $employmentType, iterable $addedWindows): array
+    /** @param  Collection<int, Schedule>  $schedules */
+    private function describe(Collection $schedules): array
     {
-        $windows = collect($addedWindows)->values()->all();
-
-        return Schedule::query()
-            ->with(['course:id,course_code', 'section:id,section_name'])
-            ->where('faculty_id', $faculty->id)
-            ->whereHas('academicSemester', fn ($query) => $query->where('is_active', true))
-            ->orderBy('id')
-            ->get()
-            ->filter(static fn (Schedule $schedule): bool => InstructorAvailabilityRule::outsideAvailability(
-                $employmentType,
-                $windows,
-                (string) $schedule->day,
-                (string) $schedule->start_time,
-                (string) $schedule->end_time,
-            ))
-            ->map(static fn (Schedule $schedule): array => [
-                'schedule_id' => (int) $schedule->id,
-                'course_code' => $schedule->course?->course_code,
-                'section_name' => $schedule->section?->section_name,
-                'day' => (string) $schedule->day,
-                'start_time' => substr((string) $schedule->start_time, 0, 5),
-                'end_time' => substr((string) $schedule->end_time, 0, 5),
-            ])
+        return $schedules->map(static fn (Schedule $schedule): array => [
+            'schedule_id' => (int) $schedule->id,
+            'course_code' => $schedule->course?->course_code,
+            'section_name' => $schedule->section?->section_name,
+            'day' => (string) $schedule->day,
+            'start_time' => substr((string) $schedule->start_time, 0, 5),
+            'end_time' => substr((string) $schedule->end_time, 0, 5),
+        ])
             ->values()
             ->all();
     }
 
     /**
-     * Throws a 422 (rolling back the surrounding transaction) when the change
-     * would strand assigned classes.
+     * Throws a 422 when the change strands assigned classes. When a previous
+     * week is supplied, return pre-existing conflicts that the edit leaves open.
      *
      * @param  iterable<array<string, mixed>|object>  $addedWindows
      */
-    public function assertNoneOutside(Faculty $faculty, ?string $employmentType, iterable $addedWindows, string $field): void
+    public function assertNoneOutside(Faculty $faculty, ?string $employmentType, iterable $addedWindows, string $field, ?array $previousWindows = null): array
     {
-        $affected = $this->outside($faculty, $employmentType, $addedWindows);
+        $windows = collect($addedWindows)->values()->all();
+        $outside = static fn (Schedule $schedule, array $week): bool => InstructorAvailabilityRule::outsideAvailability(
+            $employmentType,
+            $week,
+            (string) $schedule->day,
+            (string) $schedule->start_time,
+            (string) $schedule->end_time,
+        );
+        $uncovered = Schedule::query()
+            ->with(['course:id,course_code', 'section:id,section_name'])
+            ->where('faculty_id', $faculty->id)
+            ->whereHas('academicSemester', fn ($query) => $query->where('is_active', true))
+            ->orderBy('id')
+            ->get()
+            ->filter(static fn (Schedule $schedule): bool => $outside($schedule, $windows));
+
+        [$newlyUncovered, $previouslyUncovered] = $uncovered->partition(
+            static fn (Schedule $schedule): bool => $previousWindows === null || ! $outside($schedule, $previousWindows),
+        );
+        $affected = $this->describe($newlyUncovered);
         if ($affected === []) {
-            return;
+            return $this->describe($previouslyUncovered);
         }
 
         $labels = implode(', ', array_map(

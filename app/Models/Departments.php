@@ -4,11 +4,11 @@ namespace App\Models;
 
 use Illuminate\Database\Eloquent\Casts\Attribute;
 use Illuminate\Database\Eloquent\Model;
-use Illuminate\Database\Eloquent\SoftDeletes;
+use App\Models\Concerns\RecordsArchive;
 
 class Departments extends Model
 {
-    use SoftDeletes;
+    use RecordsArchive;
 
     protected $table = 'departments';
 
@@ -113,6 +113,17 @@ class Departments extends Model
     public function sections()
     {
         return $this->hasMany(Sections::class, 'department_id');
+    }
+
+    public static function directoryCounts(?int $semesterId): array
+    {
+        return [
+            'rooms',
+            'faculties',
+            'sections' => fn ($query) => $semesterId === null
+                ? $query->whereRaw('1 = 0')
+                : $query->where('semester_id', $semesterId),
+        ];
     }
 
     public function faculties()

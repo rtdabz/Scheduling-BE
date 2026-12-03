@@ -11,8 +11,11 @@ use App\Models\Schedule;
 use App\Models\ScheduleSubmission;
 use App\Models\Sections;
 use App\Models\Semester;
+use App\Models\SystemNotification;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Queue;
+use RuntimeException;
 use Tests\TestCase;
 
 /**
@@ -25,6 +28,83 @@ use Tests\TestCase;
 class ScheduleApprovalTargetingTest extends TestCase
 {
     use RefreshDatabase;
+
+    public function test_the_preview_loads_every_meeting_even_when_the_queue_is_truncated(): void
+    {
+        [$department, $semester, $room, $course, $section, $otherSection] = $this->fixture();
+        $vpaa = User::factory()->create(['role' => 'vpaa']);
+        $first = $this->schedule($department, $semester, $room, $course, $section, ['status' => 'approved_by_dean']);
+        $second = $this->schedule($department, $semester, $room, $course, $section, ['day' => 'Tuesday', 'status' => 'approved_by_dean']);
+        $this->schedule($department, $semester, $room, $course, $otherSection, ['day' => 'Wednesday', 'status' => 'finalized']);
+        $submission = $this->submission($department, $semester, [$section], 'pending_vpaa');
+
+        $this->actingAs($vpaa)->getJson('/api/initial-data?approval_queue=1&schedule_limit=1')
+            ->assertOk()->assertJsonPath('schedules_truncated', true)->assertJsonCount(1, 'schedules');
+        $package = $this->getJson("/api/schedule-submissions/{$submission->id}/review-package?stage=vpaa")
+            ->assertOk()->assertJsonPath('data.section_ids', [$section->id])->assertJsonCount(2, 'data.schedules')->json('data');
+        $this->assertSame([$first->id, $second->id], array_column($package['schedules'], 'id'));
+
+        $url = "/api/departments/{$department->id}/approve-by-vpaa";
+        $this->postJson($url, ['schedule_submission_id' => $submission->id])
+            ->assertUnprocessable()->assertJsonValidationErrors('review_token');
+        $second->update(['day' => 'Friday']);
+        $this->postJson($url, ['schedule_submission_id' => $submission->id, 'review_token' => $package['review_token']])
+            ->assertConflict()->assertJsonPath('error_code', 'submission_stage_changed');
+        $this->assertSame('approved_by_dean', $second->refresh()->status);
+    }
+
+    public function test_a_failed_notification_delivery_can_retry_after_approval_commits(): void
+    {
+        [$department, $semester, $room, $course, $section] = $this->fixture();
+        $vpaa = User::factory()->create(['role' => 'vpaa']);
+        $schedule = $this->schedule($department, $semester, $room, $course, $section, ['status' => 'approved_by_dean']);
+        $submission = $this->submission($department, $semester, [$section], 'pending_vpaa');
+        $failDelivery = true;
+        SystemNotification::creating(function () use (&$failDelivery): void {
+            if ($failDelivery) {
+                throw new RuntimeException('Notification storage is unavailable.');
+            }
+        });
+
+        $this->actingAs($vpaa)->postJson("/api/departments/{$department->id}/approve-by-vpaa", $this->scheduleReviewPayload($submission->id, 'vpaa'))
+            ->assertOk()->assertJsonPath('schedules_updated', 1);
+        $this->assertSame('faculty_assignment', $schedule->refresh()->status);
+        $this->assertSame('approved', $submission->refresh()->status);
+        $this->assertDatabaseCount('jobs', 1);
+
+        $job = Queue::connection('database')->pop();
+        try {
+            $job->fire();
+            $this->fail('The first delivery attempt should fail.');
+        } catch (RuntimeException $error) {
+            $this->assertSame('Notification storage is unavailable.', $error->getMessage());
+            $job->release(0);
+        }
+        $this->assertDatabaseMissing('system_notifications', ['type' => 'schedule_approved_by_vpaa']);
+
+        $failDelivery = false;
+        $this->artisan('queue:work database --once')->assertSuccessful();
+        $this->assertDatabaseHas('system_notifications', ['type' => 'schedule_approved_by_vpaa', 'user_id' => $vpaa->id]);
+        $this->assertDatabaseCount('jobs', 0);
+        $this->assertSame(1, SystemNotification::where('type', 'schedule_approved_by_vpaa')->count());
+    }
+
+    public function test_a_legacy_review_requires_all_reviewed_sections_in_the_current_semester(): void
+    {
+        [$department, $semester, $room, $course, $firstSection, $secondSection] = $this->fixture();
+        $dean = User::factory()->create(['role' => 'dean', 'department_id' => $department->id]);
+        $first = $this->schedule($department, $semester, $room, $course, $firstSection, ['status' => 'submitted']);
+        $second = $this->schedule($department, $semester, $room, $course, $secondSection, ['day' => 'Tuesday', 'status' => 'submitted']);
+        $url = "/api/departments/{$department->id}/approve-by-dean";
+        $expected = ['expected_active_semester_id' => $semester->id];
+
+        $this->actingAs($dean)->postJson($url, $expected + ['section_ids' => [$firstSection->id]])->assertUnprocessable();
+        $this->assertDatabaseCount('schedule_submissions', 0);
+        $this->postJson($url, $expected + ['section_ids' => [$firstSection->id, $secondSection->id]])
+            ->assertOk()->assertJsonPath('schedules_updated', 2);
+        $this->assertSame('approved_by_dean', $first->refresh()->status);
+        $this->assertSame('approved_by_dean', $second->refresh()->status);
+    }
 
     public function test_dean_return_acts_only_on_the_named_submission(): void
     {
@@ -39,8 +119,7 @@ class ScheduleApprovalTargetingTest extends TestCase
         $newer = $this->submission($department, $semester, [$secondSection], 'pending_dean');
 
         $this->actingAs($dean)
-            ->postJson("/api/departments/{$department->id}/return-by-dean", [
-                'schedule_submission_id' => $older->id,
+            ->postJson("/api/departments/{$department->id}/return-by-dean", $this->scheduleReviewPayload($older->id, 'dean') + [
                 'rejection_reason' => 'Fix the first program.',
             ])
             ->assertOk()
@@ -66,13 +145,15 @@ class ScheduleApprovalTargetingTest extends TestCase
         $this->submission($department, $semester, [$secondSection], 'pending_dean');
 
         $this->actingAs($dean)
-            ->postJson("/api/departments/{$department->id}/approve-by-dean", ['schedule_submission_id' => $older->id])
+            ->postJson("/api/departments/{$department->id}/approve-by-dean", $this->scheduleReviewPayload($older->id, 'dean'))
             ->assertOk();
         $this->assertSame('approved_by_dean', $first->refresh()->status);
         $this->assertSame('submitted', $second->refresh()->status);
+        $this->getJson("/api/schedule-submissions/{$older->id}/review-package?stage=vpaa")
+            ->assertOk()->assertJsonPath('data.review_token', null)->assertJsonCount(1, 'data.schedules');
 
         $this->actingAs($vpaa)
-            ->postJson("/api/departments/{$department->id}/approve-by-vpaa", ['schedule_submission_id' => $older->id])
+            ->postJson("/api/departments/{$department->id}/approve-by-vpaa", $this->scheduleReviewPayload($older->id, 'vpaa'))
             ->assertOk();
         $this->assertSame('faculty_assignment', $first->refresh()->status);
         $this->assertSame('approved', $older->refresh()->status);
@@ -89,7 +170,7 @@ class ScheduleApprovalTargetingTest extends TestCase
         foreach ([[$dean, 'dean', 'approved_by_dean'], [$vpaa, 'vpaa', 'faculty_assignment']] as [$reviewer, $stage, $status]) {
             $response = $this->actingAs($reviewer)->getJson('/api/initial-data?approval_queue=1')->assertOk();
             $this->assertContains($online->id, array_column($response->json('schedules'), 'id'));
-            $this->postJson("/api/departments/{$department->id}/approve-by-{$stage}", ['schedule_submission_id' => $submission->id])->assertOk();
+            $this->postJson("/api/departments/{$department->id}/approve-by-{$stage}", $this->scheduleReviewPayload($submission->id, $stage))->assertOk();
             $this->assertSame($status, $online->refresh()->status);
             $this->assertSame('online', $online->mode);
             $this->assertNull($online->room_id);
@@ -111,7 +192,7 @@ class ScheduleApprovalTargetingTest extends TestCase
         $submission->sections()->updateExistingPivot($firstSection->id, ['state' => 'withdrawn']);
 
         $this->actingAs($dean)
-            ->postJson("/api/departments/{$department->id}/approve-by-dean", ['schedule_submission_id' => $submission->id])
+            ->postJson("/api/departments/{$department->id}/approve-by-dean", $this->scheduleReviewPayload($submission->id, 'dean'))
             ->assertOk()
             ->assertJsonPath('schedules_updated', 1);
         $this->assertSame('approved_by_dean', $remaining->refresh()->status);
@@ -121,7 +202,7 @@ class ScheduleApprovalTargetingTest extends TestCase
         $this->assertSame($dean->id, $submission->dean_reviewed_by);
 
         $this->actingAs($vpaa)
-            ->postJson("/api/departments/{$department->id}/approve-by-vpaa", ['schedule_submission_id' => $submission->id])
+            ->postJson("/api/departments/{$department->id}/approve-by-vpaa", $this->scheduleReviewPayload($submission->id, 'vpaa'))
             ->assertOk();
         $this->assertSame('faculty_assignment', $remaining->refresh()->status);
         $this->assertSame('revision', $recalled->refresh()->status);
@@ -138,6 +219,7 @@ class ScheduleApprovalTargetingTest extends TestCase
         $this->actingAs($dean)
             ->postJson("/api/departments/{$department->id}/return-by-dean", [
                 'schedule_submission_id' => $submission->id,
+                'review_token' => str_repeat('a', 64),
                 'rejection_reason' => 'Too late.',
             ])
             ->assertStatus(422);
@@ -161,7 +243,10 @@ class ScheduleApprovalTargetingTest extends TestCase
         ]);
 
         $this->actingAs($dean)
-            ->postJson("/api/departments/{$department->id}/approve-by-dean", ['schedule_submission_id' => $foreign->id])
+            ->postJson("/api/departments/{$department->id}/approve-by-dean", [
+                'schedule_submission_id' => $foreign->id,
+                'review_token' => str_repeat('a', 64),
+            ])
             ->assertStatus(422);
         $this->assertSame('pending_dean', $foreign->refresh()->status);
     }
@@ -177,14 +262,13 @@ class ScheduleApprovalTargetingTest extends TestCase
         $submission = $this->submission($department, $semester, [$firstSection], 'pending_dean');
 
         $this->actingAs($dean)
-            ->postJson("/api/departments/{$department->id}/approve-by-dean", ['schedule_submission_id' => $submission->id])
+            ->postJson("/api/departments/{$department->id}/approve-by-dean", $this->scheduleReviewPayload($submission->id, 'dean'))
             ->assertStatus(422)
             ->assertJsonPath('error_code', 'room_tba_override_required');
         $this->assertSame('submitted', $schedule->refresh()->status);
 
         $this->actingAs($dean)
-            ->postJson("/api/departments/{$department->id}/approve-by-dean", [
-                'schedule_submission_id' => $submission->id,
+            ->postJson("/api/departments/{$department->id}/approve-by-dean", $this->scheduleReviewPayload($submission->id, 'dean') + [
                 'override_room_tba' => true,
                 'override_reason' => 'Lab room assigned next week.',
             ])
@@ -201,8 +285,7 @@ class ScheduleApprovalTargetingTest extends TestCase
         $submission = $this->submission($department, $semester, [$firstSection], 'pending_dean');
 
         $this->actingAs($dean)
-            ->postJson("/api/departments/{$department->id}/approve-by-dean", [
-                'schedule_submission_id' => $submission->id,
+            ->postJson("/api/departments/{$department->id}/approve-by-dean", $this->scheduleReviewPayload($submission->id, 'dean') + [
                 'override_room_tba' => true,
                 'override_reason' => 'Stale page.',
             ])
@@ -223,7 +306,7 @@ class ScheduleApprovalTargetingTest extends TestCase
         $submission = $this->submission($department, $semester, [$firstSection, $secondSection], 'pending_dean');
 
         $this->actingAs($dean)
-            ->postJson("/api/departments/{$department->id}/approve-by-dean", ['schedule_submission_id' => $submission->id])
+            ->postJson("/api/departments/{$department->id}/approve-by-dean", $this->scheduleReviewPayload($submission->id, 'dean'))
             ->assertStatus(422)
             ->assertJsonPath('error_code', 'open_conflicts')
             ->assertJsonPath('conflicts.0.id', "room_conflict:{$first->id}:{$second->id}");
@@ -260,7 +343,7 @@ class ScheduleApprovalTargetingTest extends TestCase
         $submission = $this->submission($department, $semester, [$firstSection, $secondSection], 'pending_dean');
 
         $this->actingAs($dean)
-            ->postJson("/api/departments/{$department->id}/approve-by-dean", ['schedule_submission_id' => $submission->id])
+            ->postJson("/api/departments/{$department->id}/approve-by-dean", $this->scheduleReviewPayload($submission->id, 'dean'))
             ->assertStatus(422)
             ->assertJsonPath('error_code', 'open_conflicts')
             ->assertJsonPath('conflicts.0.id', "faculty_conflict:{$first->id}:{$second->id}");

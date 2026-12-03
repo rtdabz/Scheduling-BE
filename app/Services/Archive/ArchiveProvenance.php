@@ -8,66 +8,65 @@ use App\Support\ArchiveAuditRecorder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Carbon;
 
-/**
- * Finds the audit entry recorded when a record was archived. Only entries written within a
- * short window of the archive timestamp are trusted; anything else is reported as unknown
- * rather than guessed. No archive endpoint records a reason.
- */
+/** Looks up the stored archive event, or a uniquely corroborated legacy event. */
 final class ArchiveProvenance
 {
-    private const WINDOW_SECONDS = 120;
-
     public function __construct(private readonly ArchiveCatalog $catalog) {}
 
     /** @return array<string, mixed> */
     public function for(string $type, Model $record): array
     {
+        if ($type === 'buildings' && ($lastRoom = $this->catalog->lastArchivedBuildingRoom($record)) !== null) {
+            $type = 'rooms';
+            $record = $lastRoom;
+        }
         /** @var Carbon|null $archivedAt */
         $archivedAt = $record->getAttribute('deleted_at');
-        $found = $archivedAt === null ? null : match ($type) {
-            'users' => $this->accountArchive($record, $archivedAt),
-            'buildings' => $this->archiveEvent('rooms', (int) $record->getKey(), $archivedAt),
-            default => $this->archiveEvent($type, (int) $record->getKey(), $archivedAt),
-        };
+        $linkedId = $record->getAttribute('archive_audit_log_id');
+        $event = $archivedAt === null ? null : $this->event($type, (int) $record->getKey(), $archivedAt, $linkedId);
 
         return [
             'archived_at' => $archivedAt?->toIso8601String(),
-            'recorded' => $found !== null,
-            'actor' => $found['actor'] ?? null,
-            'event' => $found['event'] ?? null,
-            'note' => $found['note'] ?? null,
+            'recorded' => $event !== null,
+            'actor' => $event?->recorded_actor,
+            'event' => $event instanceof AuthenticationAuditLog ? $event->event : $event?->action,
+            'event_id' => $event?->id,
+            'source' => $event === null ? 'unavailable' : ($linkedId === null ? 'legacy_exact' : 'linked'),
+            'note' => match (true) {
+                $event === null => null,
+                $linkedId === null => 'Matched the archive event by record and exact archive time.',
+                default => 'Linked to the event recorded by this archive operation.',
+            },
             'reason' => null,
         ];
     }
 
-    /** @return array<string, mixed>|null */
-    private function accountArchive(Model $user, Carbon $archivedAt): ?array
+    private function event(string $type, int $id, Carbon $archivedAt, ?int $linkedId): AuthenticationAuditLog|SchedulingAuditLog|null
     {
-        $log = $this->within(AuthenticationAuditLog::query(), $archivedAt)
-            ->where('event', 'user_archived')
-            ->where('subject_user_id', $user->getKey())
-            ->first();
+        $query = $type === 'users'
+            ? AuthenticationAuditLog::query()->where('event', 'user_archived')->where('subject_user_id', $id)
+            : SchedulingAuditLog::query()->where('action', ArchiveAuditRecorder::ACTION)
+                ->where('metadata->type', $type)->where('metadata->id', $id);
 
-        return $log === null ? null : ['actor' => $log->recorded_actor, 'event' => 'user_archived'];
-    }
+        if ($linkedId !== null) {
+            $event = $query->find($linkedId);
 
-    /** @return array<string, mixed>|null */
-    private function archiveEvent(string $type, int $id, Carbon $archivedAt): ?array
-    {
-        $log = $this->within(SchedulingAuditLog::query(), $archivedAt)
-            ->where('action', ArchiveAuditRecorder::ACTION)
-            ->where('metadata->type', $type)
-            ->where('metadata->id', $id)
-            ->first();
+            return $event !== null && data_get($event->metadata, 'archived_at') === $archivedAt->toIso8601String()
+                ? $event : null;
+        }
 
-        return $log === null ? null : ['actor' => $log->recorded_actor, 'event' => ArchiveAuditRecorder::ACTION];
-    }
+        $candidates = $query->whereNull('metadata->archived_at')->where('created_at', $archivedAt)->limit(2)->get();
+        if ($candidates->count() !== 1) {
+            return null;
+        }
 
-    private function within($query, Carbon $archivedAt)
-    {
-        return $query
-            ->whereBetween('created_at', [$archivedAt->copy()->subSeconds(self::WINDOW_SECONDS), $archivedAt->copy()->addSeconds(self::WINDOW_SECONDS)])
-            ->latest('created_at')
-            ->latest('id');
+        $candidate = $candidates->first();
+        $restored = SchedulingAuditLog::query()->where('action', 'record_restored')
+            ->where('metadata->type', $type)->where('metadata->id', $id)
+            ->where('created_at', '>=', $archivedAt)
+            ->when($candidate instanceof SchedulingAuditLog, fn ($query) => $query->where('id', '>', $candidate->id))
+            ->exists();
+
+        return $restored ? null : $candidate;
     }
 }

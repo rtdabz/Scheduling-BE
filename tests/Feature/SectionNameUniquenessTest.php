@@ -19,6 +19,25 @@ class SectionNameUniquenessTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_an_outgoing_section_cannot_be_edited_or_deleted(): void
+    {
+        $fixture = $this->fixture();
+        $section = $this->createSection($fixture, 'BSIT 1A');
+        $previous = $fixture['semester'];
+        $next = Semester::create(['academic_year' => '2027-2028', 'semester' => '1st', 'is_active' => true]);
+
+        $this->actingAs($fixture['secretary'])->putJson("/api/sections/{$section->id}", [
+            'section_name' => 'BSIT 1B',
+        ])->assertConflict();
+        $this->deleteJson("/api/sections/{$section->id}?expected_active_semester_id={$previous->id}")->assertConflict();
+        $this->deleteJson("/api/sections/{$section->id}", ['expected_active_semester_id' => $next->id])->assertConflict();
+        $this->assertSame('BSIT 1A', $section->refresh()->section_name);
+
+        $previous->refresh()->update(['is_active' => true]);
+        $this->putJson("/api/sections/{$section->id}", ['semester_id' => $next->id])->assertUnprocessable();
+        $this->assertSame($previous->id, $section->refresh()->semester_id);
+    }
+
     public function test_stale_and_missing_active_semesters_cannot_create_sections(): void
     {
         $fixture = $this->fixture();

@@ -138,7 +138,8 @@ class RoomsController extends Controller
             ], 422);
         }
 
-        Rooms::query()->whereIn('id', $rooms->pluck('id'))->update(['building' => $to]);
+        $key = Rooms::buildingKey($to);
+        Rooms::query()->whereIn('id', $rooms->pluck('id'))->update(['building' => $to, 'building_key' => $key === '' ? null : $key]);
         ApiCache::forgetGroups([
             'rooms.index',
             'departments.index',

@@ -2,12 +2,13 @@
 
 namespace App\Models;
 
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
-use Illuminate\Database\Eloquent\SoftDeletes;
+use App\Models\Concerns\RecordsArchive;
 
 class Designation extends Model
 {
-    use SoftDeletes;
+    use RecordsArchive;
 
     protected $table = 'designations';
 
@@ -61,5 +62,11 @@ class Designation extends Model
     public function scopeActive($query)
     {
         return $query->where('status', 'active');
+    }
+
+    public function scopeWithSiblingName(Builder $query, string $name, ?int $parentId, ?int $ignoreId = null): Builder
+    {
+        return $query->where('name', $name)->where('parent_id', $parentId)
+            ->when($ignoreId !== null, fn (Builder $siblings) => $siblings->whereKeyNot($ignoreId));
     }
 }

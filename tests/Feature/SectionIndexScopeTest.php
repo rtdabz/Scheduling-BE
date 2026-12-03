@@ -19,6 +19,27 @@ class SectionIndexScopeTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_the_section_list_is_pinned_to_the_requested_semester_and_live_department_counts_follow_activation(): void
+    {
+        $old = Semester::create(['academic_year' => '2026-2027', 'semester' => '1st', 'is_active' => true]);
+        $next = Semester::create(['academic_year' => '2027-2028', 'semester' => '1st', 'is_enabled' => true]);
+        $it = $this->departmentWithSection('CIT', 'BSIT 1A', $old);
+        $program = $it->programs()->sole();
+        $vpaa = $this->grantCapabilities(User::factory()->create(['role' => 'vpaa']), ['schedule.view']);
+
+        $this->actingAs($vpaa)->getJson('/api/departments')->assertOk()->assertJsonPath('0.sections_count', 1);
+        $this->getJson("/api/sections?semester_id={$old->id}")->assertOk()->assertJsonPath('0.section_name', 'BSIT 1A');
+        $this->getJson("/api/sections?semester_id={$next->id}")->assertOk()->assertExactJson([]);
+        $this->patchJson("/api/semesters/{$next->id}/activate")->assertOk();
+        $this->getJson('/api/departments')->assertOk()->assertJsonPath('0.sections_count', 0);
+        $this->getJson("/api/departments/{$it->id}")->assertOk()->assertJsonPath('sections_count', 0);
+        $this->getJson('/api/initial-data?include=departments')->assertOk()->assertJsonPath('departments.0.sections_count', 0);
+        $this->getJson("/api/sections?semester_id={$old->id}")->assertOk()->assertJsonPath('0.program_id', $program->id);
+
+        $next->update(['is_active' => false]);
+        $this->getJson('/api/departments')->assertOk()->assertJsonPath('0.sections_count', 0);
+    }
+
     public function test_department_users_see_only_their_departments_sections_and_no_logo(): void
     {
         $semester = Semester::create(['academic_year' => '2026-2027', 'semester' => '1st', 'is_active' => true, 'is_enabled' => true]);

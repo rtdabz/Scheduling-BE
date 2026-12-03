@@ -5,11 +5,11 @@ namespace App\Models;
 use App\Models\Concerns\HasNameAffixes;
 use App\Support\PersonName;
 use Illuminate\Database\Eloquent\Model;
-use Illuminate\Database\Eloquent\SoftDeletes;
+use App\Models\Concerns\RecordsArchive;
 
 class Faculty extends Model
 {
-    use HasNameAffixes, SoftDeletes;
+    use HasNameAffixes, RecordsArchive;
 
     /** Columns needed to format an instructor's name; for explicit selects. */
     public const NAME_COLUMNS = ['first_name', 'middle_name', 'last_name', 'suffix', 'honorific_prefix', 'credentials'];

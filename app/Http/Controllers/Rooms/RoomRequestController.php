@@ -263,6 +263,10 @@ class RoomRequestController extends Controller
                 abort_if(isset($validated['expected_active_semester_id']) && (int) $validated['expected_active_semester_id'] !== (int) $semester->id,
                     409, 'The active semester changed. Refresh Room Requests and try again.');
                 RoomWorkflowSemester::assertActive((int) $semester->id);
+            } else {
+                $active = RoomWorkflowSemester::lockCurrent();
+                abort_unless(Semester::query()->operational($active)->whereKey($semester->id)->exists(), 422,
+                    'Choose the active semester or an enabled upcoming semester for this room request.');
             }
 
             /** @var Rooms $room */

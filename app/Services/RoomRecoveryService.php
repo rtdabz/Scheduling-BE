@@ -64,12 +64,15 @@ final class RoomRecoveryService
         // Lock every existing semester, including ones with no current source-room bookings.
         $this->lock->execute(Semester::pluck('id')->map('intval')->all(), function () use ($room, $reason, $actor) {
             DB::transaction(function () use ($room, $reason, $actor) {
+                $active = RoomWorkflowSemester::lockCurrent();
                 $current = Rooms::whereKey($room->id)->lockForUpdate()->firstOrFail();
                 abort_if(Rooms::isSharedType($current->room_type), 422, 'Only physical rooms can be closed.');
                 if ($current->status !== 'available') {
                     return;
                 }
-                $rows = Schedule::where('room_id', $room->id)->lockForUpdate()->get();
+                $rows = Schedule::where('room_id', $room->id)
+                    ->whereIn('semester_id', Semester::query()->operational($active)->select('semesters.id'))
+                    ->lockForUpdate()->get();
                 $current->update(['status' => 'not available']);
                 $this->recordImpact($room->id, $rows, 'room_closed', $reason, $actor);
                 $moved = $this->moveOnlineUntilReassigned($rows, (int) $room->id, $reason, $actor);

@@ -22,7 +22,7 @@ final class ArchiveListQuery
         'departments' => ['departments', 'r.id', null, null, ['r.department_name', 'r.department_code']],
         'programs' => ['programs', 'r.department_id', 'r.id', null, ['r.code', 'r.name', 'r.major']],
         'rooms' => ['rooms', 'r.department_id', 'r.home_program_id', null, ['r.room_code', 'r.building']],
-        'buildings' => ['rooms', 'r.department_id', 'r.home_program_id', null, ['r.building', 'r.room_code']],
+        'buildings' => ['rooms', 'r.department_id', 'r.home_program_id', null, ['r.building', 'r.building_key', 'r.room_code']],
         'faculties' => ['faculties', 'r.department_id', 'r.program_id', null, ['r.first_name', 'r.middle_name', 'r.last_name']],
         'designations' => ['designations', null, null, null, ['r.name', 'r.code']],
         'courses' => ['courses', 'r.department_id', 'r.program_id', null, ['r.course_code', 'r.course_name']],
@@ -103,38 +103,49 @@ final class ArchiveListQuery
     /** @param array<string, mixed> $filters */
     private function projection(string $type, array $filters): Builder
     {
-        [$table, $department, $program, $semester, $searchable] = self::SPECS[$type];
-        $query = DB::table("{$table} as r")->whereNotNull('r.deleted_at');
-
-        // A building is archived when none of its rooms are live. It is listed once, represented by
-        // its lowest archived room id, and its rooms are listed inside it instead of on their own.
-        $liveSibling = fn (Builder $live) => $live->from('rooms as live')
-            ->whereNull('live.deleted_at')
-            ->whereRaw('LOWER(TRIM(live.building)) = LOWER(TRIM(r.building))');
         if ($type === 'buildings') {
-            $query->selectRaw("'buildings' AS archive_type, MIN(r.id) AS archive_id, MAX(r.deleted_at) AS archived_at")
-                ->whereNotNull('r.building')
-                ->whereNotExists($liveSibling)
-                ->groupByRaw('LOWER(TRIM(r.building))');
-        } else {
-            $query->selectRaw("'{$type}' AS archive_type, r.id AS archive_id, r.deleted_at AS archived_at");
+            return $this->buildings($filters);
         }
+        [$table, $department, $program, $semester, $searchable] = self::SPECS[$type];
+        $query = DB::table("{$table} as r")->whereNotNull('r.deleted_at')
+            ->selectRaw("'{$type}' AS archive_type, r.id AS archive_id, r.deleted_at AS archived_at");
         if ($type === 'rooms') {
-            $query->where(fn (Builder $rooms) => $rooms->whereNull('r.building')->orWhereExists($liveSibling));
+            $query->where(fn (Builder $rooms) => $rooms->whereNull('r.building_key')->orWhereExists(fn (Builder $live) => $live
+                ->from('rooms as live')->whereNull('live.deleted_at')->whereColumn('live.building_key', 'r.building_key')));
         }
 
+        $this->applyRecordFilters($query, $filters, $department, $program, $semester, $searchable);
+
+        return $this->applyDateFilters($query, $filters, 'r.deleted_at');
+    }
+
+    private function buildings(array $filters): Builder
+    {
+        // Compute identity and date before applying filters to the whole group.
+        $groups = DB::table('rooms')->whereNotNull('building_key')->groupBy('building_key')
+            ->selectRaw('building_key, MIN(id) AS archive_id, MAX(deleted_at) AS archived_at')
+            ->havingRaw('COUNT(*) = COUNT(deleted_at)');
+        $query = DB::query()->fromSub($groups, 'buildings')
+            ->selectRaw("'buildings' AS archive_type, archive_id, archived_at");
+
+        if (array_intersect_key($filters, array_flip(['department_id', 'program_id', 'semester_id', 'search'])) !== []) {
+            $query->whereExists(function (Builder $rooms) use ($filters): void {
+                $rooms->from('rooms as r')->whereColumn('r.building_key', 'buildings.building_key');
+                [, $department, $program, $semester, $searchable] = self::SPECS['buildings'];
+                $this->applyRecordFilters($rooms, $filters, $department, $program, $semester, $searchable);
+            });
+        }
+
+        return $this->applyDateFilters($query, $filters, 'archived_at');
+    }
+
+    private function applyRecordFilters(Builder $query, array $filters, ?string $department, ?string $program, ?string $semester, array $searchable): void
+    {
         foreach (['department_id' => $department, 'program_id' => $program, 'semester_id' => $semester] as $filter => $column) {
             if (! isset($filters[$filter])) {
                 continue;
             }
             $column === null ? $query->whereRaw('1 = 0') : $query->where($column, (int) $filters[$filter]);
-        }
-
-        if (isset($filters['archived_from'])) {
-            $query->where('r.deleted_at', '>=', Carbon::parse($filters['archived_from'])->startOfDay());
-        }
-        if (isset($filters['archived_to'])) {
-            $query->where('r.deleted_at', '<=', Carbon::parse($filters['archived_to'])->endOfDay());
         }
 
         $search = trim((string) ($filters['search'] ?? ''));
@@ -146,7 +157,16 @@ final class ArchiveListQuery
                 }
             });
         }
+    }
 
+    private function applyDateFilters(Builder $query, array $filters, string $column): Builder
+    {
+        if (isset($filters['archived_from'])) {
+            $query->where($column, '>=', Carbon::parse($filters['archived_from'])->startOfDay());
+        }
+        if (isset($filters['archived_to'])) {
+            $query->where($column, '<', Carbon::parse($filters['archived_to'])->startOfDay()->addDay());
+        }
         return $query;
     }
 }

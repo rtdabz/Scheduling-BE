@@ -6,6 +6,7 @@ use App\Models\Course;
 use App\Services\Scheduling\Support\SchedulingPolicy;
 use Illuminate\Foundation\Http\FormRequest;
 use Illuminate\Validation\Rule;
+use Illuminate\Validation\Rules\Unique;
 use Illuminate\Validation\Validator;
 
 abstract class CourseRequest extends FormRequest
@@ -61,8 +62,15 @@ abstract class CourseRequest extends FormRequest
     public function messages(): array
     {
         return [
-            'course_code.unique' => 'This course code belongs to an existing or archived course in your department. If it was archived, ask the VPAA to restore it from Archives.',
+            'course_code.unique' => 'This course code belongs to an existing or archived course with the same owner. If it was archived, ask the VPAA to restore it from Archives.',
         ];
+    }
+
+    protected function uniqueCourseCode(mixed $departmentId, mixed $programId): Unique
+    {
+        return Rule::unique('courses', 'course_code')->where(
+            fn ($query) => $query->where('department_id', $departmentId)->where('program_id', $programId),
+        );
     }
 
     /**

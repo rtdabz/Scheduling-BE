@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Http\Requests\Department\StoreDepartmentRequest;
 use App\Http\Requests\Department\UpdateDepartmentRequest;
 use App\Models\Departments;
+use App\Models\Semester;
 use App\Services\AcademicArchiveDependencies;
 use App\Support\ApiCache;
 use Illuminate\Http\Request;
@@ -16,8 +17,9 @@ class DepartmentsController extends Controller
 {
     public function index()
     {
-        $departments = Cache::remember(ApiCache::key('departments.index'), ApiCache::LOOKUP_TTL_SECONDS, fn () => Departments::query()
-            ->withCount(['rooms', 'sections', 'faculties'])
+        $semesterId = Semester::current()?->id;
+        $departments = Cache::remember(ApiCache::key('departments.index', ['semester_id' => $semesterId]), ApiCache::LOOKUP_TTL_SECONDS, fn () => Departments::query()
+            ->withCount(Departments::directoryCounts($semesterId))
             ->with([
                 'programs' => fn ($query) => $query->orderBy('code')->orderBy('major'),
                 'users' => fn ($query) => $query
@@ -38,7 +40,7 @@ class DepartmentsController extends Controller
         $department = Departments::create($validated);
         ApiCache::forgetGroups(['departments.index', 'initial.data']);
 
-        return response()->json($department->loadCount(['rooms', 'sections', 'faculties'])->load([
+        return response()->json($department->loadCount(Departments::directoryCounts(Semester::current()?->id))->load([
             'programs' => fn ($query) => $query->orderBy('code')->orderBy('major'),
             'users' => fn ($query) => $query
                 ->whereIn('role', ['dean', 'secretary', 'director', 'program_head'])->where('is_active', true)
@@ -54,7 +56,7 @@ class DepartmentsController extends Controller
             abort(403, 'You can only view your own department.');
         }
 
-        return response()->json($department->loadCount(['rooms', 'sections', 'faculties'])->load([
+        return response()->json($department->loadCount(Departments::directoryCounts(Semester::current()?->id))->load([
             'programs' => fn ($query) => $query->orderBy('code')->orderBy('major'),
             'users' => fn ($query) => $query
                 ->whereIn('role', ['dean', 'secretary', 'director', 'program_head'])->where('is_active', true)
@@ -70,7 +72,7 @@ class DepartmentsController extends Controller
         $department->update($validated);
         ApiCache::forgetGroups(['departments.index', 'initial.data']);
 
-        return response()->json($department->loadCount(['rooms', 'sections', 'faculties'])->load([
+        return response()->json($department->loadCount(Departments::directoryCounts(Semester::current()?->id))->load([
             'programs' => fn ($query) => $query->orderBy('code')->orderBy('major'),
             'users' => fn ($query) => $query
                 ->whereIn('role', ['dean', 'secretary', 'director', 'program_head'])->where('is_active', true)

@@ -192,12 +192,17 @@ class UserController extends Controller
         ]);
 
         DB::transaction(function () use ($request, $user) {
-            $this->audit->record($request, 'user_archived', $user, [
-                'faculty_profile_preserved' => $user->facultyProfile()->exists(),
-            ]);
+            $user = User::query()->lockForUpdate()->findOrFail($user->id);
+            abort_if($user->isVpaa(), 403, 'The VPAA account cannot be archived here.');
+            $facultyProfilePreserved = $user->facultyProfile()->exists();
             $user->facultyProfile?->update(['administrative_role' => null]);
             $user->tokens()->delete();
             $user->delete();
+            $event = $this->audit->record($request, 'user_archived', $user, [
+                'faculty_profile_preserved' => $facultyProfilePreserved,
+                'archived_at' => $user->deleted_at->toIso8601String(),
+            ]);
+            $user->linkArchiveAudit((int) $event->id);
         });
         ApiCache::forgetGroups(['departments.index', 'faculty.index', 'initial.data', 'initial.data.users']);
 

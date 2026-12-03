@@ -43,6 +43,12 @@ class DepartmentScheduleController extends Controller
     /** Only schedules still awaiting the Dean or the VPAA can be recalled; VPAA approval is final. */
     private const WITHDRAWABLE_STATUSES = ['submitted', 'approved_by_dean', 'conditionally_approved'];
 
+    private const REVIEW_STAGES = [
+        'dean' => ['pending_dean', ['submitted']],
+        'vpaa' => ['pending_vpaa', ['approved_by_dean', 'conditionally_approved']],
+        'approved' => ['approved', SchedulingPolicy::VPAA_VISIBLE_STATUSES],
+    ];
+
     public const VPAA_APPROVED_RECALL_MESSAGE = 'VPAA-approved schedules cannot be recalled. VPAA approval is the final approval stage.';
 
     public function __construct(
@@ -98,7 +104,17 @@ class DepartmentScheduleController extends Controller
 
     private function activeSemesterId(): ?int
     {
-        return Semester::where('is_active', true)->value('id');
+        return Semester::current()?->id;
+    }
+
+    private function reviewedSemesterId(array $validated): ?int
+    {
+        $active = $this->activeSemesterId();
+        if (isset($validated['expected_active_semester_id'])) {
+            SchedulePlottingSemester::ensureTarget((int) $validated['expected_active_semester_id'], (int) $active);
+        }
+
+        return $active;
     }
 
     /** Active sections of the department in $semesterId (every semester when null). */
@@ -120,9 +136,9 @@ class DepartmentScheduleController extends Controller
 
     /**
      * Serializes the department's approval workflow: submission, recall, and the Dean and VPAA
-     * decisions. It must be the first statement of each workflow transaction. A MySQL/MariaDB
-     * repeatable-read snapshot starts at the transaction's first plain read, so taking this lock
-     * first means every later read observes whatever the previous holder committed. The department
+     * decisions. Acquire the semester lock first and both locks before any plain read. A MySQL/MariaDB
+     * repeatable-read snapshot starts at the first plain read, so later queries see what both prior
+     * lock holders committed. The department
      * row exists before any submission does, so it also guards revision-number allocation.
      */
     private function lockDepartmentWorkflow(int $departmentId): void
@@ -178,39 +194,41 @@ class DepartmentScheduleController extends Controller
     /**
      * Read-only preflight: which submission (by ID) and which sections this review targets. The
      * result is an expectation re-checked under the workflow lock, never an update target. A
-     * request without a submission ID is pinned here to the revision it resolves to, so a newer
-     * revision created while it waits is never substituted. A null submission_id means legacy
-     * meetings with no submission yet; the submission is created under the lock.
+     * request without a submission ID must name the exact set of legacy sections it reviewed.
+     * The legacy submission is created under the lock.
      *
-     * @return array{submission_id: ?int, section_ids: list<int>}|null
+     * @return array{submission_id: ?int, section_ids: list<int>, review_token: ?string}|null
      */
     private function reviewTarget(
         int $departmentId,
         ?int $semesterId,
         array $submissionStatuses,
         array $scheduleStatuses,
-        ?int $submissionId,
+        array $validated,
     ): ?array {
         if ($semesterId === null) {
             return null;
         }
 
-        $submission = ScheduleSubmission::query()
-            ->where('department_id', $departmentId)
-            ->where('semester_id', $semesterId)
-            ->when(
-                $submissionId !== null,
-                fn ($query) => $query->whereKey($submissionId)->whereIn('status', [...$submissionStatuses, 'partially_withdrawn']),
-                fn ($query) => $query->whereIn('status', $submissionStatuses)->latest('revision_number'),
-            )
-            ->first(['id']);
-
-        if ($submission !== null) {
+        $submission = null;
+        if (isset($validated['schedule_submission_id'])) {
+            $submission = ScheduleSubmission::query()
+                ->whereKey($validated['schedule_submission_id'])
+                ->where('department_id', $departmentId)
+                ->where('semester_id', $semesterId)
+                ->whereIn('status', [...$submissionStatuses, 'partially_withdrawn'])
+                ->first(['id']);
+            if ($submission === null) {
+                return null;
+            }
             $sectionIds = $this->currentIncludedSectionIds((int) $submission->id);
-        } elseif ($submissionId === null) {
-            $sectionIds = $this->legacyCandidateSectionIds($departmentId, $semesterId, $scheduleStatuses);
         } else {
-            return null;
+            $sectionIds = $this->legacyCandidateSectionIds($departmentId, $semesterId, $scheduleStatuses);
+            $reviewedSections = array_map('intval', $validated['section_ids']);
+            sort($reviewedSections);
+            if ($sectionIds !== $reviewedSections) {
+                return null;
+            }
         }
 
         $atStage = $sectionIds !== [] && $this->scheduleQueryFor($departmentId, $semesterId)
@@ -218,7 +236,11 @@ class DepartmentScheduleController extends Controller
             ->whereIn('status', $scheduleStatuses)
             ->exists();
 
-        return $atStage ? ['submission_id' => $submission?->id, 'section_ids' => $sectionIds] : null;
+        return $atStage ? [
+            'submission_id' => $submission?->id,
+            'section_ids' => $sectionIds,
+            'review_token' => $validated['review_token'] ?? null,
+        ] : null;
     }
 
     /**
@@ -226,7 +248,7 @@ class DepartmentScheduleController extends Controller
      * meetings, and confirm they still match the preflight target at this stage. Any difference --
      * a recall, a resubmission, a competing decision -- is a stale review.
      *
-     * @param  array{submission_id: ?int, section_ids: list<int>}  $target
+     * @param  array{submission_id: ?int, section_ids: list<int>, review_token: ?string}  $target
      * @return array{submission: ?ScheduleSubmission, section_ids: list<int>, meetings: Collection}|null
      */
     private function lockedReviewScope(
@@ -238,12 +260,7 @@ class DepartmentScheduleController extends Controller
     ): ?array {
         $submission = null;
         if ($target['submission_id'] === null) {
-            $claimed = ScheduleSubmission::query()
-                ->where('department_id', $departmentId)
-                ->where('semester_id', $semesterId)
-                ->whereIn('status', $submissionStatuses)
-                ->exists();
-            $sectionIds = $claimed ? [] : $this->legacyCandidateSectionIds($departmentId, $semesterId, $scheduleStatuses);
+            $sectionIds = $this->legacyCandidateSectionIds($departmentId, $semesterId, $scheduleStatuses);
         } else {
             $submission = ScheduleSubmission::query()
                 ->whereKey($target['submission_id'])
@@ -259,20 +276,43 @@ class DepartmentScheduleController extends Controller
             return null;
         }
 
-        $meetings = $this->scheduleQueryFor($departmentId, $semesterId)
-            ->whereIn('section_id', $sectionIds)
-            ->orderBy('id')
-            ->lockForUpdate()
-            ->get(['id', 'section_id', 'status', 'mode', 'room_id']);
-        $eligible = $meetings->whereIn('status', $scheduleStatuses)->values();
-        // Every section of the package must still be at this stage. A section that moved on (or back)
-        // means the package is no longer the one this review was opened on.
-        $sectionsAtStage = $eligible->pluck('section_id')->unique()->count();
-        if ($eligible->isEmpty() || $sectionsAtStage !== $meetings->pluck('section_id')->unique()->count()) {
+        $meetings = $this->reviewMeetings($departmentId, $semesterId, $sectionIds, $scheduleStatuses, lock: true);
+        if ($meetings === null) {
             return null;
         }
 
-        return ['submission' => $submission, 'section_ids' => $sectionIds, 'meetings' => $eligible];
+        if ($submission !== null && ! hash_equals(
+            $this->reviewToken($submission, $sectionIds, $meetings),
+            $target['review_token'] ?? '',
+        )) {
+            return null;
+        }
+
+        return ['submission' => $submission, 'section_ids' => $sectionIds, 'meetings' => $meetings];
+    }
+
+    /** @return Collection<int, Schedule>|null */
+    private function reviewMeetings(int $departmentId, int $semesterId, array $sectionIds, array $statuses, bool $lock = false): ?Collection
+    {
+        $meetings = $this->scheduleQueryFor($departmentId, $semesterId)
+            ->whereIn('section_id', $sectionIds)
+            ->orderBy('id')
+            ->when($lock, fn ($query) => $query->lockForUpdate())
+            ->get();
+
+        return $meetings->isNotEmpty()
+            && $meetings->pluck('section_id')->unique()->count() === count($sectionIds)
+            && $meetings->every(fn (Schedule $meeting): bool => in_array($meeting->status, $statuses, true))
+                ? $meetings : null;
+    }
+
+    private function reviewToken(ScheduleSubmission $submission, array $sectionIds, Collection $meetings): string
+    {
+        return hash_hmac('sha256', json_encode([
+            $submission->getRawOriginal(),
+            $sectionIds,
+            $meetings->map(fn (Schedule $meeting): array => [$meeting->getRawOriginal(), $meeting->split?->getRawOriginal()])->all(),
+        ], JSON_THROW_ON_ERROR), config('app.key'));
     }
 
     /** Submission record for legacy meetings, created under the workflow lock after the scope is validated. */
@@ -357,6 +397,40 @@ class DepartmentScheduleController extends Controller
             ->where('department_id', $departmentId)
             ->where('is_active', true)
             ->exists();
+    }
+
+    public function submissionReviewPackage(Request $request, ScheduleSubmission $submission): JsonResponse
+    {
+        $departmentId = (int) $submission->department_id;
+        if ($forbidden = $this->ensureRoleCanActOnDepartment($request, $departmentId, ['dean', 'vpaa'])) {
+            return $forbidden;
+        }
+
+        $stage = $request->validate(['stage' => 'required|in:dean,vpaa,approved'])['stage'];
+        $canReview = $stage !== 'approved' && $request->user()->hasCapability("schedule.approve_{$stage}");
+        [$submissionStatus, $meetingStatuses] = self::REVIEW_STAGES[$stage];
+        $semesterId = (int) $submission->semester_id;
+        if ($semesterId !== $this->activeSemesterId() || ! in_array($submission->status, [$submissionStatus, 'partially_withdrawn'], true)) {
+            return $this->staleReviewResponse();
+        }
+
+        $sectionIds = $this->currentIncludedSectionIds((int) $submission->id);
+        $meetings = $this->reviewMeetings($departmentId, $semesterId, $sectionIds, $meetingStatuses);
+        if ($meetings === null) {
+            return $this->staleReviewResponse();
+        }
+
+        $sections = Sections::query()->whereKey($sectionIds)->with('program:id,code,name,major')->get();
+
+        return response()->json(['data' => [
+            'submission_id' => (int) $submission->id,
+            'semester_id' => $semesterId,
+            'section_ids' => $sectionIds,
+            'review_token' => $canReview ? $this->reviewToken($submission, $sectionIds, $meetings) : null,
+            'sections' => $sections,
+            'schedules' => $meetings->load(Schedule::RESPONSE_RELATIONS)->makeHidden(['split', 'creator_identity', 'created_at', 'updated_at', 'deleted_at']),
+            'signatories' => $this->signatories->resolve($submission),
+        ]]);
     }
 
     public function submissionSnapshot(Request $request, ScheduleSubmission $submission): JsonResponse
@@ -941,6 +1015,14 @@ class DepartmentScheduleController extends Controller
         ]);
     }
 
+    private const REVIEW_TARGET_RULES = [
+        'schedule_submission_id' => 'required_without:section_ids|integer|min:1|prohibits:section_ids',
+        'review_token' => 'required_with:schedule_submission_id|string|regex:/^[a-f0-9]{64}$/',
+        'section_ids' => 'required_without:schedule_submission_id|array|min:1',
+        'section_ids.*' => 'required|integer|min:1|distinct',
+        'expected_active_semester_id' => 'required_without:schedule_submission_id|required_with:section_ids|integer|min:1',
+    ];
+
     public function approveByDean(int $id, Request $request): JsonResponse
     {
         if ($forbidden = $this->ensureRoleCanActOnDepartment($request, $id, ['dean', 'vpaa'])) {
@@ -948,26 +1030,27 @@ class DepartmentScheduleController extends Controller
         }
 
         $validated = $request->validate([
-            'schedule_submission_id' => ['sometimes', 'integer'],
+            ...self::REVIEW_TARGET_RULES,
             'override_room_tba' => ['sometimes', 'boolean'],
             'override_reason' => ['required_if:override_room_tba,true', 'nullable', 'string', 'max:2000'],
         ]);
         $department = Departments::findOrFail($id);
         $user = $request->user();
         $now = now();
-        $semesterId = $this->activeSemesterId();
+        $semesterId = $this->reviewedSemesterId($validated);
         $target = $this->reviewTarget(
             $id,
             $semesterId,
             ['pending_dean'],
             ['submitted'],
-            isset($validated['schedule_submission_id']) ? (int) $validated['schedule_submission_id'] : null,
+            $validated,
         );
         if ($target === null) {
             return response()->json(['message' => 'No schedule submission is pending Dean approval.'], 422);
         }
 
-        $result = DB::transaction(function () use ($id, $semesterId, $target, $request, $user, $now, $validated): array|JsonResponse {
+        $result = DB::transaction(function () use ($id, $semesterId, $target, $request, $user, $now, $department, $validated): array|JsonResponse {
+            SchedulePlottingSemester::ensureTarget($semesterId, SchedulePlottingSemester::lock($request));
             $this->lockDepartmentWorkflow($id);
             $scope = $this->lockedReviewScope($id, $semesterId, $target, ['pending_dean'], ['submitted']);
             if ($scope === null) {
@@ -1009,32 +1092,15 @@ class DepartmentScheduleController extends Controller
                 'approval_override_reason' => $override ? ($validated['override_reason'] ?? null) : null,
             ], $submission->id);
 
+            $this->queueReviewNotification($department, $submission, $user, $updated, 'dean', 'approved');
+
             return ['updated' => $updated, 'submission_id' => (int) $submission->id, 'override' => $override];
         });
         if ($result instanceof JsonResponse) {
             return $result;
         }
         ['updated' => $updated, 'submission_id' => $submissionId, 'override' => $override] = $result;
-        $this->forgetWorkflowCaches();
-
-        $semester = Semester::query()->find($semesterId);
-        $this->notifications->notifyRoles(
-            ['vpaa', 'dean', 'secretary', 'program_head'],
-            'schedule_approved_by_dean',
-            'Dean approved department schedule',
-            $this->notifications->departmentWorkflowMessage(
-                'approved and forwarded',
-                $department,
-                $semester,
-                $user,
-                $updated,
-            ),
-            $user,
-            $department->id,
-            $semester?->id,
-            null,
-            ['schedules_updated' => $updated, 'schedule_submission_id' => $submissionId],
-        );
+        $this->refreshAfterReview();
 
         return response()->json([
             'message' => $override
@@ -1053,26 +1119,27 @@ class DepartmentScheduleController extends Controller
         }
 
         $validated = $request->validate([
-            'schedule_submission_id' => ['sometimes', 'integer'],
+            ...self::REVIEW_TARGET_RULES,
             'rejection_reason' => 'required|string|max:2000',
         ]);
 
         $department = Departments::findOrFail($id);
         $user = $request->user();
         $now = now();
-        $semesterId = $this->activeSemesterId();
+        $semesterId = $this->reviewedSemesterId($validated);
         $target = $this->reviewTarget(
             $id,
             $semesterId,
             ['pending_dean'],
             ['submitted'],
-            isset($validated['schedule_submission_id']) ? (int) $validated['schedule_submission_id'] : null,
+            $validated,
         );
         if ($target === null) {
             return response()->json(['message' => 'No schedule submission is pending Dean approval.'], 422);
         }
 
-        $result = DB::transaction(function () use ($id, $semesterId, $target, $request, $user, $now, $validated): array|JsonResponse {
+        $result = DB::transaction(function () use ($id, $semesterId, $target, $request, $user, $now, $department, $validated): array|JsonResponse {
+            SchedulePlottingSemester::ensureTarget($semesterId, SchedulePlottingSemester::lock($request));
             $this->lockDepartmentWorkflow($id);
             $scope = $this->lockedReviewScope($id, $semesterId, $target, ['pending_dean'], ['submitted']);
             if ($scope === null) {
@@ -1097,33 +1164,15 @@ class DepartmentScheduleController extends Controller
                 'selected_section_ids' => $scope['section_ids'],
             ], $submission->id);
 
+            $this->queueReviewNotification($department, $submission, $user, $updated, 'dean', 'returned', $validated['rejection_reason']);
+
             return ['updated' => $updated, 'submission_id' => (int) $submission->id];
         });
         if ($result instanceof JsonResponse) {
             return $result;
         }
         ['updated' => $updated, 'submission_id' => $submissionId] = $result;
-        $this->forgetWorkflowCaches();
-
-        $semester = Semester::query()->find($semesterId);
-        $this->notifications->notifyRoles(
-            ['dean', 'secretary', 'program_head'],
-            'schedule_returned_by_dean',
-            'Dean returned department schedule',
-            $this->notifications->departmentWorkflowMessage(
-                'returned',
-                $department,
-                $semester,
-                $user,
-                $updated,
-                $validated['rejection_reason'],
-            ),
-            $user,
-            $department->id,
-            $semester?->id,
-            $validated['rejection_reason'],
-            ['schedules_updated' => $updated, 'schedule_submission_id' => $submissionId],
-        );
+        $this->refreshAfterReview();
 
         return response()->json([
             'message' => 'Department schedule returned by Dean for revision.',
@@ -1232,11 +1281,13 @@ class DepartmentScheduleController extends Controller
             return response()->json(['message' => 'Program Head accounts must be assigned to a program.'], 403);
         }
         $validated = $request->validate([
+            'expected_active_semester_id' => 'sometimes|required|integer|min:1',
             'section_ids' => ['required', 'array', 'min:1'],
             'section_ids.*' => ['integer'],
         ]);
         $sectionIds = array_values(array_unique(array_map('intval', $validated['section_ids'])));
-        $semesterId = $this->activeSemesterId();
+        $semesterId = $this->reviewedSemesterId($validated);
+        abort_if($semesterId === null, 422, 'Activate an academic semester before recalling a timetable.');
         $allowedSectionIds = $this->sectionIdsFor($id, $semesterId);
         if (! $this->authorization->sectionIdsWritable($request, array_values(array_intersect($sectionIds, $allowedSectionIds)))) {
             return response()->json(['message' => ScheduleAuthorizationService::PROGRAM_FORBIDDEN_MESSAGE], 403);
@@ -1254,6 +1305,7 @@ class DepartmentScheduleController extends Controller
         }
 
         $result = DB::transaction(function () use ($id, $semesterId, $sectionIds, $expected, $request, $user): array|JsonResponse {
+            SchedulePlottingSemester::ensureTarget($semesterId, SchedulePlottingSemester::lock($request));
             $this->lockDepartmentWorkflow($id);
             $plan = $this->recallPlan($id, $semesterId, $sectionIds);
             if ($plan instanceof JsonResponse) {
@@ -1410,24 +1462,25 @@ class DepartmentScheduleController extends Controller
         }
 
         $validated = $request->validate([
-            'schedule_submission_id' => ['sometimes', 'integer'],
+            ...self::REVIEW_TARGET_RULES,
         ]);
         $department = Departments::findOrFail($id);
         $user = $request->user();
         $now = now();
-        $semesterId = $this->activeSemesterId();
+        $semesterId = $this->reviewedSemesterId($validated);
         $target = $this->reviewTarget(
             $id,
             $semesterId,
             ['pending_vpaa'],
             ['approved_by_dean', 'conditionally_approved'],
-            isset($validated['schedule_submission_id']) ? (int) $validated['schedule_submission_id'] : null,
+            $validated,
         );
         if ($target === null) {
             return response()->json(['message' => 'No schedule submission is pending VPAA approval.'], 422);
         }
 
-        $result = DB::transaction(function () use ($id, $semesterId, $target, $request, $user, $now): array|JsonResponse {
+        $result = DB::transaction(function () use ($id, $semesterId, $target, $request, $user, $now, $department): array|JsonResponse {
+            SchedulePlottingSemester::ensureTarget($semesterId, SchedulePlottingSemester::lock($request));
             $this->lockDepartmentWorkflow($id);
             $scope = $this->lockedReviewScope($id, $semesterId, $target, ['pending_vpaa'], ['approved_by_dean', 'conditionally_approved']);
             if ($scope === null) {
@@ -1454,32 +1507,15 @@ class DepartmentScheduleController extends Controller
                 'selected_section_ids' => $scope['section_ids'],
             ], $submission->id);
 
+            $this->queueReviewNotification($department, $submission, $user, $updated, 'vpaa', 'approved');
+
             return ['updated' => $updated, 'submission_id' => (int) $submission->id];
         });
         if ($result instanceof JsonResponse) {
             return $result;
         }
         ['updated' => $updated, 'submission_id' => $submissionId] = $result;
-        $this->forgetWorkflowCaches(affectsAssignments: true);
-
-        $semester = Semester::query()->find($semesterId);
-        $this->notifications->notifyRoles(
-            ['vpaa', 'dean', 'secretary', 'program_head'],
-            'schedule_approved_by_vpaa',
-            'VPAA approved department schedule',
-            $this->notifications->departmentWorkflowMessage(
-                'approved',
-                $department,
-                $semester,
-                $user,
-                $updated,
-            ),
-            $user,
-            $department->id,
-            $semester?->id,
-            null,
-            ['schedules_updated' => $updated, 'schedule_submission_id' => $submissionId],
-        );
+        $this->refreshAfterReview(affectsAssignments: true);
 
         return response()->json([
             'message' => 'Department schedule approved by VPAA.',
@@ -1496,26 +1532,27 @@ class DepartmentScheduleController extends Controller
         }
 
         $validated = $request->validate([
-            'schedule_submission_id' => ['sometimes', 'integer'],
+            ...self::REVIEW_TARGET_RULES,
             'rejection_reason' => 'required|string|max:2000',
         ]);
 
         $department = Departments::findOrFail($id);
         $user = $request->user();
         $now = now();
-        $semesterId = $this->activeSemesterId();
+        $semesterId = $this->reviewedSemesterId($validated);
         $target = $this->reviewTarget(
             $id,
             $semesterId,
             ['pending_vpaa'],
             ['approved_by_dean', 'conditionally_approved'],
-            isset($validated['schedule_submission_id']) ? (int) $validated['schedule_submission_id'] : null,
+            $validated,
         );
         if ($target === null) {
             return response()->json(['message' => 'No schedule submission is pending VPAA approval.'], 422);
         }
 
-        $result = DB::transaction(function () use ($id, $semesterId, $target, $request, $user, $now, $validated): array|JsonResponse {
+        $result = DB::transaction(function () use ($id, $semesterId, $target, $request, $user, $now, $department, $validated): array|JsonResponse {
+            SchedulePlottingSemester::ensureTarget($semesterId, SchedulePlottingSemester::lock($request));
             $this->lockDepartmentWorkflow($id);
             $scope = $this->lockedReviewScope($id, $semesterId, $target, ['pending_vpaa'], ['approved_by_dean', 'conditionally_approved']);
             if ($scope === null) {
@@ -1540,33 +1577,15 @@ class DepartmentScheduleController extends Controller
                 'selected_section_ids' => $scope['section_ids'],
             ], $submission->id);
 
+            $this->queueReviewNotification($department, $submission, $user, $updated, 'vpaa', 'returned', $validated['rejection_reason']);
+
             return ['updated' => $updated, 'submission_id' => (int) $submission->id];
         });
         if ($result instanceof JsonResponse) {
             return $result;
         }
         ['updated' => $updated, 'submission_id' => $submissionId] = $result;
-        $this->forgetWorkflowCaches(affectsAssignments: true);
-
-        $semester = Semester::query()->find($semesterId);
-        $this->notifications->notifyRoles(
-            ['vpaa', 'dean', 'secretary', 'program_head'],
-            'schedule_returned_by_vpaa',
-            'VPAA returned department schedule',
-            $this->notifications->departmentWorkflowMessage(
-                'returned',
-                $department,
-                $semester,
-                $user,
-                $updated,
-                $validated['rejection_reason'],
-            ),
-            $user,
-            $department->id,
-            $semester?->id,
-            $validated['rejection_reason'],
-            ['schedules_updated' => $updated, 'schedule_submission_id' => $submissionId],
-        );
+        $this->refreshAfterReview(affectsAssignments: true);
 
         return response()->json([
             'message' => 'Department schedule returned by VPAA for revision.',
@@ -1574,6 +1593,43 @@ class DepartmentScheduleController extends Controller
             'schedules_updated' => $updated,
             'schedule_submission_id' => $submissionId,
         ]);
+    }
+
+    private function queueReviewNotification(
+        Departments $department,
+        ScheduleSubmission $submission,
+        User $actor,
+        int $updated,
+        string $stage,
+        string $decision,
+        ?string $remarks = null,
+    ): void {
+        $semester = Semester::query()->findOrFail($submission->semester_id);
+        $reviewer = $stage === 'dean' ? 'Dean' : 'VPAA';
+        $forwarded = $stage === 'dean' && $decision === 'approved';
+        $audience = ['dean', 'secretary', 'program_head'];
+        $this->notifications->queueDecisionNotice(
+            $stage === 'vpaa' || $forwarded ? ['vpaa', ...$audience] : $audience,
+            "schedule_{$decision}_by_{$stage}",
+            "{$reviewer} {$decision} department schedule",
+            $this->notifications->departmentWorkflowMessage(
+                $forwarded ? 'approved and forwarded' : $decision, $department, $semester, $actor, $updated, $remarks,
+            ),
+            $actor,
+            (int) $department->id,
+            (int) $semester->id,
+            $remarks,
+            ['schedules_updated' => $updated, 'schedule_submission_id' => (int) $submission->id],
+        );
+    }
+
+    private function refreshAfterReview(bool $affectsAssignments = false): void
+    {
+        try {
+            $this->forgetWorkflowCaches($affectsAssignments);
+        } catch (\Throwable $exception) {
+            report($exception);
+        }
     }
 
     private function recordWorkflowAudit(

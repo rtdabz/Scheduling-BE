@@ -25,6 +25,7 @@ use App\Services\Scheduling\Schedule\ResolveScheduleConflict;
 use App\Services\Scheduling\Schedule\ScheduleAuthorizationService;
 use App\Services\Scheduling\Schedule\ScheduleConflictCase;
 use App\Services\Scheduling\Schedule\ScheduleConflictScanner;
+use App\Services\Scheduling\Schedule\SchedulePlottingSemester;
 use App\Services\Scheduling\Schedule\StandingRuleScanner;
 use App\Services\Scheduling\Support\SchedulingPolicy;
 use Illuminate\Http\Exceptions\HttpResponseException;
@@ -213,13 +214,15 @@ class ScheduleConflictController extends Controller
             return response()->json(['message' => 'Choose a delivery mode for this class.'], 422);
         }
 
-        $guardInstructorChange = null;
+        $guardActivePeriod = static function (int $conflictSemesterId) use ($request): void {
+            SchedulePlottingSemester::ensureTarget($conflictSemesterId, SchedulePlottingSemester::lock($request));
+        };
         if ($action === 'reassign_instructor') {
             if (! array_key_exists('faculty_id', $validated)) {
                 return response()->json(['message' => 'Choose the instructor to reassign this class to.'], 422);
             }
 
-            $guardInstructorChange = function (int $conflictSemesterId) use ($request, $scheduleId, $validated): void {
+            $guardActivePeriod = function (int $conflictSemesterId) use ($request, $scheduleId, $validated): void {
                 $activeSemesterId = (int) AssignmentSemester::lock($request)->id;
                 AssignmentSemester::ensureTarget($conflictSemesterId, $activeSemesterId);
                 if ($refusal = $this->authorizeAction($request, $scheduleId, 'reassign_instructor')) {
@@ -247,7 +250,7 @@ class ScheduleConflictController extends Controller
             $conflict,
             $validated,
             $request->user()?->id,
-            $guardInstructorChange,
+            $guardActivePeriod,
         ));
     }
 

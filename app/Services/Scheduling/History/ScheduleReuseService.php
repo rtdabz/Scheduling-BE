@@ -54,15 +54,11 @@ final class ScheduleReuseService
      */
     public function reuse(ScheduleHistoryVersion $version, Request $request): array
     {
-        $this->assertDepartment($version, $request);
-        $sourceRows = ApprovedScheduleHistory::rows($version)->pluck('snapshot')->all();
-        if ($sourceRows !== [] && ! $this->authorization->programOperationRowsWritable($request, $sourceRows, (int) $version->department_id)) {
-            throw new ScheduleReuseRejected([['check' => 'program', 'message' => ScheduleAuthorizationService::PROGRAM_HEAD_MANAGED_MESSAGE]], 403);
-        }
-        $semester = $this->activeSemester($version);
+        [$expected, $replacements] = $this->reuseInput($version, $request);
 
-        return $this->scheduleWriteLock->execute([(int) $semester->id], fn () => DB::transaction(function () use ($version, $request, $semester): array {
-            $plan = $this->plan($version, $request, $semester);
+        return $this->scheduleWriteLock->execute([$expected], fn () => DB::transaction(function () use ($version, $request, $expected, $replacements): array {
+            $semester = $this->activeSemester($version, $expected);
+            $plan = $this->plan($version, $request, $semester, $replacements);
 
             $created = new \Illuminate\Database\Eloquent\Collection;
             foreach ($plan['operations'] as $operation) {
@@ -86,12 +82,50 @@ final class ScheduleReuseService
                     'reused_history_version_id' => (int) $version->id,
                     'reused_from_semester_id' => $version->semester_id,
                     'reused_from_academic_year' => ApprovedScheduleHistory::academicYear($version),
+                    'room_replacements' => $plan['room_replacements'],
                 ],
                 'created_at' => now(),
             ]);
 
             return ['schedules' => $schedules, 'semester' => $semester, 'section_count' => $plan['section_count']];
         }));
+    }
+
+    public function preview(ScheduleHistoryVersion $version, Request $request): array
+    {
+        [$expected, $replacements] = $this->reuseInput($version, $request);
+
+        return $this->scheduleWriteLock->execute([$expected], fn () => DB::transaction(function () use ($version, $request, $expected, $replacements): array {
+            $semester = $this->activeSemester($version, $expected);
+            $plan = $this->plan($version, $request, $semester, $replacements);
+
+            return [
+                'semester_id' => (int) $semester->id,
+                'section_count' => $plan['section_count'],
+                'schedule_count' => count($plan['operations']),
+                'room_replacements' => $plan['room_replacements'],
+            ];
+        }));
+    }
+
+    /** @return array{int, array<int, int>} */
+    private function reuseInput(ScheduleHistoryVersion $version, Request $request): array
+    {
+        $this->assertDepartment($version, $request);
+        $sourceRows = ApprovedScheduleHistory::rows($version)->pluck('snapshot')->all();
+        if ($sourceRows !== [] && ! $this->authorization->programOperationRowsWritable($request, $sourceRows, (int) $version->department_id)) {
+            throw new ScheduleReuseRejected([['check' => 'program', 'message' => ScheduleAuthorizationService::PROGRAM_HEAD_MANAGED_MESSAGE]], 403);
+        }
+        $validated = $request->validate([
+            'expected_active_semester_id' => 'required|integer|min:1',
+            'room_replacements' => 'sometimes|array',
+            'room_replacements.*.history_item_id' => 'required|integer|min:1|distinct',
+            'room_replacements.*.room_id' => 'required|integer|min:1',
+        ]);
+        $replacements = collect($validated['room_replacements'] ?? [])
+            ->mapWithKeys(fn (array $row): array => [(int) $row['history_item_id'] => (int) $row['room_id']])->all();
+
+        return [(int) $validated['expected_active_semester_id'], $replacements];
     }
 
     private function assertDepartment(ScheduleHistoryVersion $version, Request $request): void
@@ -108,11 +142,15 @@ final class ScheduleReuseService
         }
     }
 
-    private function activeSemester(ScheduleHistoryVersion $version): Semester
+    private function activeSemester(ScheduleHistoryVersion $version, int $expected): Semester
     {
-        $active = Semester::query()->where('is_active', true)->first();
-        if ($active === null) {
+        $activePeriods = Semester::lockPeriods()->where('is_active', true);
+        if ($activePeriods->count() !== 1) {
             throw new ScheduleReuseRejected([['check' => 'semester', 'message' => 'No semester is active. Activate the semester you are scheduling before reusing a schedule.']]);
+        }
+        $active = $activePeriods->first();
+        if ((int) $active->id !== $expected) {
+            throw new ScheduleReuseRejected([['check' => 'semester', 'message' => 'The active semester changed. Review the new destination before reusing this schedule.']], 409);
         }
         if (! (bool) ($active->is_enabled ?? true)) {
             throw new ScheduleReuseRejected([['check' => 'semester', 'message' => 'The active semester is disabled for scheduling.']]);
@@ -133,9 +171,10 @@ final class ScheduleReuseService
     /**
      * Maps every historical row onto the active semester and validates the result.
      *
-     * @return array{operations: list<array<string, mixed>>, section_count: int}
+     * @param  array<int, int>  $replacements
+     * @return array{operations: list<array<string, mixed>>, section_count: int, room_replacements: list<array<string, mixed>>}
      */
-    private function plan(ScheduleHistoryVersion $version, Request $request, Semester $semester): array
+    private function plan(ScheduleHistoryVersion $version, Request $request, Semester $semester, array $replacements): array
     {
         $departmentId = (int) $version->department_id;
         $rows = ApprovedScheduleHistory::rows($version)
@@ -163,14 +202,23 @@ final class ScheduleReuseService
         }
 
         $this->checkCurricula($rows, $sectionMap, $targetSections, $issues);
+        $rows = $this->resolveSeparatedCourses($rows, $sectionMap, $targetSections);
         $this->checkOccupancy($rows, $sectionMap, $targetSections, $semester, $issues);
 
         $courses = Course::query()->whereKey($rows->pluck('snapshot.course_id')->filter()->unique())->get()->keyBy('id');
-        $rooms = Rooms::query()->whereKey($rows->map(fn ($row) => $this->roomId($row['snapshot']))->filter()->unique())->get()->keyBy('id');
+        $roomRows = $rows->filter(fn (array $row): bool => $this->mode($row['snapshot']) !== 'online'
+            && $this->roomId($row['snapshot']) !== null)->keyBy('item_id');
+        if (array_diff(array_keys($replacements), $roomRows->keys()->all()) !== []) {
+            throw new ScheduleReuseRejected([['check' => 'facilities', 'code' => 'invalid_room_replacement',
+                'message' => 'Choose room replacements only for meetings with a recorded room in this history entry.']]);
+        }
+        $roomIds = $roomRows->map(fn (array $row) => $this->roomId($row['snapshot']))->concat(array_values($replacements))->unique();
+        $rooms = Rooms::withTrashed()->whereKey($roomIds->all())->get()->keyBy('id');
 
         $splitGroups = [];
         $operations = [];
         $labels = [];
+        $reviewedRooms = [];
         foreach ($rows as $row) {
             $snapshot = $row['snapshot'];
             $label = $this->label($row);
@@ -179,10 +227,36 @@ final class ScheduleReuseService
             if (! $courses->has($courseId)) {
                 $issues[] = ['check' => 'curriculum', 'message' => "{$label}: the course no longer exists."];
             }
-            $roomId = $this->roomId($snapshot);
             $mode = $this->mode($snapshot);
-            if ($roomId !== null && $mode !== 'online' && ! $rooms->has($roomId)) {
-                $issues[] = ['check' => 'facilities', 'message' => sprintf('%s: room %s no longer exists.', $label, $row['metadata']['room_name'] ?? "#{$roomId}")];
+            $originalRoomId = $this->roomId($snapshot);
+            $replacementId = $replacements[$row['item_id']] ?? null;
+            $roomId = $mode === 'online' ? null : ($replacementId ?? $originalRoomId);
+            if ($roomId !== null) {
+                $room = $rooms->get($roomId);
+                $problem = match (true) {
+                    $room === null => 'room_missing',
+                    $room->trashed() => 'room_archived',
+                    $room->status !== 'available' => 'room_unavailable',
+                    default => null,
+                };
+                $name = $room?->room_code ?? ($replacementId === null ? ($row['metadata']['room_name'] ?? "#{$roomId}") : "#{$roomId}");
+                if ($problem !== null) {
+                    $description = match ($problem) {
+                        'room_missing' => 'could not be found',
+                        'room_archived' => 'is archived',
+                        'room_unavailable' => 'is unavailable for scheduling',
+                    };
+                    $issues[] = [
+                        'check' => 'facilities', 'code' => $problem, 'history_item_id' => $row['item_id'],
+                        'room_id' => $roomId, 'original_room_id' => $originalRoomId,
+                        'message' => "{$label}. Room {$name} {$description}. Choose an available room for this meeting.",
+                    ];
+                } elseif ($replacementId !== null && $replacementId !== $originalRoomId) {
+                    $reviewedRooms[] = [
+                        'history_item_id' => $row['item_id'], 'original_room_id' => $originalRoomId,
+                        'room_id' => $roomId, 'room_code' => $name,
+                    ];
+                }
             }
             if ($sectionId === null || ! $courses->has($courseId)) {
                 continue;
@@ -195,7 +269,7 @@ final class ScheduleReuseService
                 'course_id' => $courseId,
                 // Only the timetable is reused; instructors are assigned again through the normal workflow.
                 'faculty_id' => null,
-                'room_id' => $mode === 'online' ? null : $roomId,
+                'room_id' => $roomId,
                 'department_id' => $departmentId,
                 'program_id' => $targetSections->get($sectionId)?->program_id,
                 'curriculum_id' => $targetSections->get($sectionId)?->curriculum_id,
@@ -222,7 +296,7 @@ final class ScheduleReuseService
             throw new ScheduleReuseRejected($this->unique($issues));
         }
 
-        return ['operations' => $operations, 'section_count' => count($targetSectionIds)];
+        return ['operations' => $operations, 'section_count' => count($targetSectionIds), 'room_replacements' => $reviewedRooms];
     }
 
     /** Recover omitted links only when the recorded meetings identify one complete hybrid pair. */
@@ -363,6 +437,28 @@ final class ScheduleReuseService
         }
     }
 
+    /** History keeps its recorded IDs; reuse resolves them using the target section's program. */
+    private function resolveSeparatedCourses(Collection $rows, array $sectionMap, Collection $targetSections): Collection
+    {
+        $replacements = Course::query()
+            ->whereIn('split_from_course_id', $rows->pluck('snapshot.course_id')->filter()->unique())
+            ->whereIn('program_id', $targetSections->pluck('program_id')->filter()->unique())
+            ->get(['id', 'split_from_course_id', 'program_id'])
+            ->keyBy(fn (Course $course): string => $course->split_from_course_id.':'.$course->program_id);
+
+        return $rows->map(function (array $row) use ($sectionMap, $targetSections, $replacements): array {
+            $snapshot = $row['snapshot'];
+            $sectionId = $sectionMap[(int) ($snapshot['section_id'] ?? 0)] ?? null;
+            $programId = $sectionId === null ? null : $targetSections->get($sectionId)?->program_id;
+            $course = $replacements->get(($snapshot['course_id'] ?? '').':'.$programId);
+            if ($course !== null) {
+                $row['snapshot']['course_id'] = (int) $course->id;
+            }
+
+            return $row;
+        });
+    }
+
     /** Reuse never replaces or duplicates a class the section already has this semester. */
     private function checkOccupancy(Collection $rows, array $sectionMap, Collection $targetSections, Semester $semester, array &$issues): void
     {
@@ -490,6 +586,6 @@ final class ScheduleReuseService
      */
     private function unique(array $issues): array
     {
-        return array_values(collect($issues)->unique('message')->all());
+        return collect($issues)->unique(fn (array $issue): string => ($issue['history_item_id'] ?? '').'|'.$issue['message'])->values()->all();
     }
 }
