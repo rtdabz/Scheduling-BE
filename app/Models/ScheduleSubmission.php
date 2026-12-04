@@ -4,6 +4,8 @@ namespace App\Models;
 
 use App\Models\Concerns\PreservesApprovalActors;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Query\Builder;
+use Illuminate\Support\Facades\DB;
 
 class ScheduleSubmission extends Model
 {
@@ -14,6 +16,16 @@ class ScheduleSubmission extends Model
     public const REPEATABLE_ACTORS = ['withdrawn_by'];
 
     public const CLAIMING_STATUSES = ['pending_dean', 'pending_vpaa', 'approved', 'partially_withdrawn'];
+
+    public static function claimingSections(int $semesterId, array $sectionIds): Builder
+    {
+        return DB::table('schedule_submission_sections as membership')
+            ->join('schedule_submissions as submission', 'submission.id', '=', 'membership.schedule_submission_id')
+            ->where('submission.semester_id', $semesterId)
+            ->whereIn('submission.status', self::CLAIMING_STATUSES)
+            ->where('membership.state', 'included')
+            ->whereIn('membership.section_id', $sectionIds);
+    }
 
     protected $fillable = [
         'department_id',

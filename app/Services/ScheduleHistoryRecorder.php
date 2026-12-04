@@ -5,6 +5,8 @@ namespace App\Services;
 use App\Models\Schedule;
 use App\Models\ScheduleHistoryItem;
 use App\Models\ScheduleHistoryVersion;
+use App\Models\Semester;
+use App\Services\Scheduling\History\ApprovedScheduleHistory;
 use Illuminate\Support\Collection;
 
 class ScheduleHistoryRecorder
@@ -42,9 +44,15 @@ class ScheduleHistoryRecorder
         $first = $afterRows->first() ?: $beforeRows->first();
         $semesterId ??= $this->value($first, 'semester_id');
         $departmentId ??= $this->value($first, 'department_id');
+        $period = $semesterId === null ? null : Semester::withTrashed()->find($semesterId);
+        if ($action === ApprovedScheduleHistory::VPAA_APPROVED && $semesterId !== null && $departmentId !== null) {
+            $changeSummary['reuse_source_version_ids'] = ApprovedScheduleHistory::reuseSourceIds((int) $semesterId, (int) $departmentId, $afterRows->keys());
+        }
 
         $version = ScheduleHistoryVersion::create([
             'semester_id' => $semesterId,
+            'academic_year' => $period?->academic_year,
+            'semester' => $period?->semester,
             'department_id' => $departmentId,
             'actor_user_id' => $actorUserId,
             'action' => $action,

@@ -33,6 +33,7 @@ use App\Http\Controllers\Rooms\RoomRequestController;
 use App\Http\Controllers\Rooms\RoomsController;
 use App\Http\Controllers\Scheduling\DepartmentScheduleController;
 use App\Http\Controllers\Scheduling\InitialDataController;
+use App\Http\Controllers\Scheduling\ScheduleAmendmentController;
 use App\Http\Controllers\Scheduling\ScheduleConflictController;
 use App\Http\Controllers\Scheduling\ScheduleController;
 use App\Http\Controllers\Scheduling\ScheduleHistoryController;
@@ -159,6 +160,8 @@ Route::middleware(['auth:sanctum', 'active'])->group(function () {
             ->whereNumber('submission');
         Route::get('schedule-submissions/{submission}/review-package', [DepartmentScheduleController::class, 'submissionReviewPackage'])
             ->middleware('capability:schedule.approve_dean,schedule.approve_vpaa')->whereNumber('submission');
+        Route::get('schedule-amendments/{amendment}/review-package', [ScheduleAmendmentController::class, 'reviewPackage'])
+            ->middleware('capability:schedule.approve_dean,schedule.approve_vpaa')->whereNumber('amendment');
         Route::get('schedule-submissions/{submission}/changes', [DepartmentScheduleController::class, 'submissionChanges'])
             ->whereNumber('submission');
         Route::get('schedule-submissions/{submission}/revision-diff', [DepartmentScheduleController::class, 'submissionRevisionDiff'])
@@ -236,6 +239,13 @@ Route::middleware(['auth:sanctum', 'active'])->group(function () {
         [DepartmentScheduleController::class, 'submitSchedules']
     );
 
+    Route::middleware(['capability:schedule.submit', 'capability:schedule.create'])->group(function () {
+        Route::get('sections/{section}/schedule-amendments', [ScheduleAmendmentController::class, 'forSection'])->whereNumber('section');
+        Route::get('sections/{section}/schedule-amendments/recommendations', [ScheduleAmendmentController::class, 'recommendations'])
+            ->middleware('throttle:20,1')->whereNumber('section');
+        Route::post('sections/{section}/schedule-amendments', [ScheduleAmendmentController::class, 'store'])->whereNumber('section');
+    });
+
     Route::middleware('capability:schedule.withdraw')->post(
         'departments/{id}/withdraw-submission',
         [DepartmentScheduleController::class, 'withdrawSubmission']
@@ -247,11 +257,15 @@ Route::middleware(['auth:sanctum', 'active'])->group(function () {
     });
 
     Route::middleware('capability:schedule.approve_dean')->group(function () {
+        Route::get('schedule-amendments/dean', [ScheduleAmendmentController::class, 'deanQueue']);
+        Route::post('schedule-amendments/{amendment}/dean', [ScheduleAmendmentController::class, 'deanReview'])->whereNumber('amendment');
         Route::post('departments/{id}/approve-by-dean', [DepartmentScheduleController::class, 'approveByDean']);
         Route::post('departments/{id}/return-by-dean', [DepartmentScheduleController::class, 'returnByDean']);
     });
 
     Route::middleware('capability:schedule.approve_vpaa')->group(function () {
+        Route::get('schedule-amendments/vpaa', [ScheduleAmendmentController::class, 'vpaaQueue']);
+        Route::post('schedule-amendments/{amendment}/vpaa', [ScheduleAmendmentController::class, 'vpaaReview'])->whereNumber('amendment');
         Route::post('departments/{id}/approve-by-vpaa', [DepartmentScheduleController::class, 'approveByVpaa']);
         Route::post('departments/{id}/return-by-vpaa', [DepartmentScheduleController::class, 'returnByVpaa']);
     });

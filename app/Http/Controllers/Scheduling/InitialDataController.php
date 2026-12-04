@@ -10,6 +10,7 @@ use App\Models\Departments;
 use App\Models\Faculty;
 use App\Models\Rooms;
 use App\Models\Schedule;
+use App\Models\ScheduleAmendment;
 use App\Models\ScheduleSplit;
 use App\Models\ScheduleSubmission;
 use App\Models\SchedulingAuditLog;
@@ -138,6 +139,18 @@ class InitialDataController extends Controller
             $data['schedules'] = $scheduleRows;
         }
         $data['can_edit_program_ids'] = $this->authorization->writableProgramIds($request);
+        if ($request->boolean('include_course_additions') && in_array($user?->role, ['dean', 'vpaa'], true)
+            && $user->hasCapability('schedule.approve_'.$user->role)) {
+            $data['schedule_additions'] = $activeSemester === null ? [] : ScheduleAmendment::query()
+                ->forReviewer($user, (int) $activeSemester->id)
+                ->with(['section:id,section_name,year_level,semester,department_id,semester_id,program_id',
+                    'section.program:id,code,name,major', 'department:id,department_name',
+                    'sectionProposals:id,schedule_amendment_id,section_id,original_submission_id',
+                    'sectionProposals.section:id,section_name,department_id,semester_id,program_id'])
+                ->latest('submitted_at')->latest('id')
+                ->get(['id', 'original_submission_id', 'semester_id', 'department_id', 'section_id', 'status',
+                    'actor_snapshots', 'course_snapshot', 'submitted_at', 'dean_reviewed_at']);
+        }
 
         return response()->json($data);
     }
@@ -538,6 +551,9 @@ class InitialDataController extends Controller
         }
 
         $schedules->each(function (Schedule $schedule) use ($latestSubmissionBySection): void {
+            if ($schedule->schedule_amendment_id !== null) {
+                return;
+            }
             $submission = $latestSubmissionBySection->get((int) $schedule->section_id);
             if ($submission === null) {
                 return;
@@ -560,6 +576,8 @@ class InitialDataController extends Controller
                 $schedule->setAttribute('signatories_submission_id', $submission->id);
             }
         });
+
+        $amendmentSignatories = $this->signatories->attachAmendmentSignatories($schedules);
 
         // The officials printed in each submission's signature block, as recorded by the workflow.
         // Resolving one can query the current officials, so only blocks the response shows are resolved.
@@ -615,7 +633,8 @@ class InitialDataController extends Controller
             // Keyed by the submission each row names in `signatories_submission_id`; nothing else reads it.
             'schedule_signatories' => $scheduleSubmissions
                 ->filter(static fn (ScheduleSubmission $submission): bool => $referencedSubmissionIds->has((int) $submission->id))
-                ->mapWithKeys(static fn (ScheduleSubmission $submission): array => [$submission->id => $submission->signatories]),
+                ->mapWithKeys(static fn (ScheduleSubmission $submission): array => [$submission->id => $submission->signatories])
+                ->union($amendmentSignatories),
             'departments' => $departments,
             'active_curricula_count' => $activeCurriculumList->count(),
             'scheduling_ready' => $departmentId === null || Departments::query()->whereKey($departmentId)->whereHas('programs')->exists(),

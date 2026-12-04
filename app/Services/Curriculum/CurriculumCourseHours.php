@@ -6,6 +6,8 @@ use App\Models\Course;
 use App\Models\Curriculum;
 use App\Models\Departments;
 use App\Models\Schedule;
+use App\Models\Semester;
+use App\Services\Scheduling\Schedule\ApprovedCourseProtection;
 use App\Services\Scheduling\Support\SchedulingPolicy;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
@@ -84,6 +86,7 @@ final class CurriculumCourseHours
     public function update(Curriculum $curriculum, Course $course, array $input, ?int $userId): array
     {
         return DB::transaction(function () use ($curriculum, $course, $input, $userId): array {
+            Semester::lockPeriods();
             Curriculum::query()->whereKey($curriculum->id)->lockForUpdate()->firstOrFail();
             $pivot = DB::table('curriculum_course')
                 ->where('curriculum_id', $curriculum->id)
@@ -215,6 +218,7 @@ final class CurriculumCourseHours
 
         $locked = $schedules->reject(fn (object $row): bool => in_array($row->status, Schedule::UNLOCKED_STATUSES, true));
         if ($locked->isNotEmpty()) {
+            app(ApprovedCourseProtection::class)->assertCanChange((int) $course->id, (int) $curriculum->id, 422);
             $sections = $locked->pluck('section_name')->unique()->values();
             throw new CurriculumCourseHoursBlocked(sprintf(
                 'Cannot change the hours of %s: it has submitted or approved classes in %s. Recall or return those schedules to revision first.',

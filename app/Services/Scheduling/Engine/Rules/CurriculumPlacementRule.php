@@ -3,6 +3,7 @@
 namespace App\Services\Scheduling\Engine\Rules;
 
 use App\Models\Course;
+use App\Models\Curriculum;
 use App\Models\Sections;
 use App\Services\Scheduling\Schedule\SectionCurriculumResolver;
 use Illuminate\Support\Facades\DB;
@@ -18,18 +19,29 @@ final class CurriculumPlacementRule
         $violations = [];
         $semester = $records->semester;
         $section = $records->section;
-        $placement = $this->placement($section, $records->course);
+        $course = $records->course;
+        $curriculum = $this->lookups->remember('section-curriculum:'.$section->id, function () use ($section): ?Curriculum {
+            try {
+                return app(SectionCurriculumResolver::class)->forSection($section);
+            } catch (InvalidArgumentException) {
+                return null;
+            }
+        });
+        $programMismatch = $curriculum?->program_id !== null && $course->program_id !== null
+            && (int) $curriculum->program_id !== (int) $course->program_id;
+        $placement = $programMismatch ? null : $this->placement($section, $course, $curriculum);
 
         if ($placement === null) {
-            // The section follows a curriculum that does not offer this course;
-            // its catalogue year and semester must not stand in for one.
+            $courseCode = (string) ($course->course_code ?? 'This course');
             $violations[] = [
                 'rule' => 'curriculum_course_membership',
-                'message' => sprintf(
-                    '%s is not part of the curriculum section %s follows.',
-                    (string) ($records->course->course_code ?? 'This course'),
-                    (string) $section->section_name,
-                ),
+                'message' => $programMismatch
+                    ? sprintf(
+                        '%s belongs to a different program than the curriculum for %s. Replace the course placement in that curriculum before scheduling.',
+                        $courseCode,
+                        $section->section_name,
+                    )
+                    : sprintf('%s is not part of the curriculum section %s follows.', $courseCode, $section->section_name),
             ];
             [$courseYearLevel, $courseSemester] = [(string) $section->year_level, (string) $section->semester];
         } else {
@@ -76,25 +88,20 @@ final class CurriculumPlacementRule
 
     /**
      * The course's year level and semester in the section's curriculum, its
-     * catalogue defaults when the section has no resolvable curriculum, or null
+     * catalogue defaults when the section is unassigned, or null
      * when the curriculum does not place the course at all.
      *
      * @return array{0: string, 1: string}|null
      */
-    private function placement(Sections $section, Course $course): ?array
+    private function placement(Sections $section, Course $course, ?Curriculum $curriculum): ?array
     {
-        $curriculumId = $this->lookups->remember('section-curriculum:'.$section->id, function () use ($section): ?int {
-            try {
-                return (int) app(SectionCurriculumResolver::class)->forSection($section)->id;
-            } catch (InvalidArgumentException) {
-                return null;
-            }
-        });
-
-        if ($curriculumId === null) {
-            return [(string) $course->year_level, (string) $course->semester];
+        if ($curriculum === null) {
+            return $section->curriculum_id === null
+                ? [(string) $course->year_level, (string) $course->semester]
+                : null;
         }
 
+        $curriculumId = (int) $curriculum->id;
         $placement = $this->lookups->remember(
             'curriculum_course:'.$curriculumId.':'.$course->id,
             fn () => DB::table('curriculum_course')

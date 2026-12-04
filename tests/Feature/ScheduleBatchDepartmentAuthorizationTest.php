@@ -139,7 +139,7 @@ class ScheduleBatchDepartmentAuthorizationTest extends TestCase
             'status' => 'finalized',
         ]);
 
-        $response = $this->actingAs($user)->postJson('/api/schedules/batch', [
+        $payload = [
             'operations' => [[
                 'semester_id' => $semester->id,
                 'section_id' => $sectionA->id,
@@ -154,14 +154,23 @@ class ScheduleBatchDepartmentAuthorizationTest extends TestCase
             ]],
             'replace_section_ids' => [$sectionA->id],
             'replace_semester_id' => $semester->id,
-        ]);
+        ];
 
-        $response->assertOk();
+        $this->actingAs($user)->postJson('/api/schedules/batch', $payload)->assertUnprocessable();
+        $this->assertDatabaseHas('schedules', ['id' => $oldDraft->id, 'status' => 'draft']);
+        $this->assertDatabaseHas('schedules', ['id' => $oldRevision->id, 'status' => 'revision']);
+        $this->assertDatabaseHas('schedules', ['id' => $finalized->id, 'status' => 'finalized']);
+
+        $approvedSection = $sectionA->replicate()->fill(['section_name' => 'APPROVED A']);
+        $approvedSection->save();
+        $finalized->update(['section_id' => $approvedSection->id]);
+
+        $this->actingAs($user)->postJson('/api/schedules/batch', $payload)->assertOk();
         $this->assertDatabaseMissing('schedules', ['id' => $oldDraft->id]);
         $this->assertDatabaseMissing('schedules', ['id' => $oldRevision->id]);
         // Cleared drafts are removed outright, so nothing lands in the Archive page.
         $this->assertSame(0, Schedule::onlyTrashed()->count());
-        $this->assertDatabaseHas('schedules', ['id' => $finalized->id]);
+        $this->assertDatabaseHas('schedules', ['id' => $finalized->id, 'section_id' => $approvedSection->id, 'status' => 'finalized']);
         $this->assertDatabaseHas('schedules', [
             'section_id' => $sectionA->id,
             'course_id' => $courseA->id,

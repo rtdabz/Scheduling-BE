@@ -48,6 +48,7 @@ class Sections extends Model
 
             $selectable = Curriculum::query()
                 ->selectableFor((int) $section->department_id, $section->program_id === null ? null : (int) $section->program_id)
+                ->sharedLock()
                 ->pluck('id');
 
             if ($selectable->count() === 1) {

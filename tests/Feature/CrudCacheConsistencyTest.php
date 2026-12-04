@@ -113,15 +113,18 @@ class CrudCacheConsistencyTest extends TestCase
             fn ($event) => $event->topics === ['faculty']);
     }
 
-    public function test_course_units_refresh_faculty_load_and_assignment_payload(): void
+    public function test_rejected_approved_course_edit_preserves_faculty_load_and_assignment_payload(): void
     {
         $this->schedule('faculty_assignment');
-        foreach (['/api/faculties' => '0.assigned_units', '/api/instructor-assignments' => 'faculties.0.assigned_units'] as $url => $path) {
+        $urls = ['/api/faculties' => '0.assigned_units', '/api/instructor-assignments' => 'faculties.0.assigned_units'];
+        foreach ($urls as $url => $path) {
             $this->getJson($url)->assertOk()->assertJsonPath($path, 3);
         }
-        $this->putJson('/api/courses/'.$this->f['course']->id, ['units' => 6])->assertOk();
-        foreach (['/api/faculties' => '0.assigned_units', '/api/instructor-assignments' => 'faculties.0.assigned_units'] as $url => $path) {
-            $this->getJson($url)->assertOk()->assertJsonPath($path, 6);
+        $this->putJson('/api/courses/'.$this->f['course']->id, ['units' => 6])
+            ->assertConflict()->assertJsonPath('error_code', 'approved_course_locked');
+        $this->assertDatabaseHas('courses', ['id' => $this->f['course']->id, 'units' => 3]);
+        foreach ($urls as $url => $path) {
+            $this->getJson($url)->assertOk()->assertJsonPath($path, 3);
         }
     }
 

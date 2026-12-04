@@ -10,6 +10,7 @@ use App\Models\Course;
 use App\Models\Faculty;
 use App\Models\Rooms;
 use App\Models\Schedule;
+use App\Models\ScheduleAmendment;
 use App\Models\ScheduleSplit;
 use App\Models\ScheduleSubmission;
 use App\Models\SchedulingAuditLog;
@@ -25,6 +26,7 @@ use App\Services\Scheduling\Recommendations\RecommendationContext;
 use App\Services\Scheduling\Recommendations\RecommendationEngine;
 use App\Services\Scheduling\Recommendations\RecommendationSource;
 use App\Services\Scheduling\Schedule\BatchConflictMessages;
+use App\Services\Scheduling\Schedule\ApprovedCourseProtection;
 use App\Services\Scheduling\Schedule\BatchConflictValidator;
 use App\Services\Scheduling\Schedule\DelegatedCourseSchedules;
 use App\Services\Scheduling\Schedule\InstructorAssignmentMeetings;
@@ -157,13 +159,13 @@ class ScheduleController extends Controller
         }
         $semesterId = Semester::current()?->id;
         if ($semesterId === null || ($user->role === 'dean' && $user->department_id === null)) {
-            return response()->json(['count' => 0]);
+            return response()->json(['count' => 0, 'approval_badge_count' => 0]);
         }
         $targetStatuses = $user->role === 'vpaa'
             ? ['approved_by_dean', 'conditionally_approved']
             : ['submitted'];
 
-        $count = Schedule::query()
+        $departments = Schedule::query()
             ->where('semester_id', $semesterId)
             ->whereIn('status', $targetStatuses)
             ->when(
@@ -171,9 +173,17 @@ class ScheduleController extends Controller
                 fn ($query) => $query->where('department_id', $scope),
             )
             ->distinct()
-            ->count('department_id');
+            ->pluck('department_id');
+        $additionsByDepartment = ScheduleAmendment::query()->forReviewer($user, (int) $semesterId)
+            ->where('status', 'pending_'.$user->role)
+            ->selectRaw('department_id, COUNT(*) AS request_count')
+            ->groupBy('department_id')->pluck('request_count', 'department_id');
 
-        return response()->json(['count' => $count]);
+        return response()->json([
+            'count' => $departments->merge($additionsByDepartment->keys())->unique()->count(),
+            // Each Course Addition is reviewed separately, including requests from the same department.
+            'approval_badge_count' => $departments->count() + $additionsByDepartment->sum(),
+        ]);
     }
 
     public function store(Request $request)
@@ -797,15 +807,11 @@ class ScheduleController extends Controller
             return;
         }
 
-        $claimed = ScheduleSubmission::query()
-            ->where('semester_id', $semesterId)
-            ->whereIn('status', ScheduleSubmission::CLAIMING_STATUSES)
-            ->whereHas('sections', fn (Builder $query) => $query
-                ->whereIn('sections.id', $sectionIds)
-                ->where('schedule_submission_sections.state', 'included'))
-            ->exists();
+        $claimed = ScheduleSubmission::claimingSections($semesterId, $sectionIds)->exists()
+            || Schedule::query()->where('semester_id', $semesterId)->whereIn('section_id', $sectionIds)
+                ->whereIn('status', SchedulingPolicy::VPAA_VISIBLE_STATUSES)->exists();
 
-        abort_if($claimed, 422, 'A selected section is locked by a submission. Recall it or return it to revision before editing the timetable.');
+        abort_if($claimed, 422, 'A selected section is locked for timetable changes. Use Schedule Additions to add a course to a VPAA-approved section.');
     }
 
     private function validateBatchUpdates(array $operations, array $providedOperationFields, Collection $existingSchedules): void
@@ -847,6 +853,7 @@ class ScheduleController extends Controller
                 static fn (string $field): bool => in_array($field, $providedFields, true)
             );
             if ($changesPlotting && ! in_array($existing->status, self::PLOTTING_EDITABLE_STATUSES, true)) {
+                app(ApprovedCourseProtection::class)->assertCanChangeMeeting($existing);
                 abort(422, 'This schedule is locked at its current approval stage. Recall it or return it to revision before editing the timetable.');
             }
         }
@@ -1555,6 +1562,7 @@ class ScheduleController extends Controller
             }
         }
         if ($changesPlotting && ! in_array($schedule->status, self::PLOTTING_EDITABLE_STATUSES, true)) {
+            app(ApprovedCourseProtection::class)->assertCanChangeMeeting($schedule);
             return response()->json([
                 'message' => 'This schedule is locked at its current approval stage. Recall it or return it to revision before editing the timetable.',
             ], 422);
@@ -2363,11 +2371,14 @@ class ScheduleController extends Controller
         if ($validated['status'] === 'finalized') {
             $scopeSchedules = Schedule::query()
                 ->where(function ($query) use ($targetSchedules): void {
-                    foreach ($targetSchedules->groupBy(fn (Schedule $schedule): string => $schedule->semester_id.'-'.$schedule->section_id) as $sectionSchedules) {
+                    foreach ($targetSchedules->groupBy(fn (Schedule $schedule): string => implode(':', [
+                        $schedule->semester_id, $schedule->section_id, $schedule->schedule_amendment_id ?? '',
+                    ])) as $sectionSchedules) {
                         $first = $sectionSchedules->first();
                         $query->orWhere(function ($sectionQuery) use ($first): void {
                             $sectionQuery->where('semester_id', $first->semester_id)
-                                ->where('section_id', $first->section_id);
+                                ->where('section_id', $first->section_id)
+                                ->where('schedule_amendment_id', $first->schedule_amendment_id);
                         });
                     }
                 })

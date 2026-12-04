@@ -18,6 +18,7 @@ use App\Services\ScheduleSemesterArchiver;
 use App\Services\Scheduling\Department\CrossDepartmentApprovalGate;
 use App\Services\Scheduling\Department\DepartmentScheduleStatusDeriver;
 use App\Services\Scheduling\Department\ScheduleOverviewService;
+use App\Services\Scheduling\History\ApprovedScheduleHistory;
 use App\Services\Scheduling\Schedule\InstructorAssignmentWorkspace;
 use App\Services\Scheduling\Schedule\ScheduleAuthorizationService;
 use App\Services\Scheduling\Schedule\SchedulePlottingSemester;
@@ -295,6 +296,7 @@ class DepartmentScheduleController extends Controller
     private function reviewMeetings(int $departmentId, int $semesterId, array $sectionIds, array $statuses, bool $lock = false): ?Collection
     {
         $meetings = $this->scheduleQueryFor($departmentId, $semesterId)
+            ->whereNull('schedule_amendment_id')
             ->whereIn('section_id', $sectionIds)
             ->orderBy('id')
             ->when($lock, fn ($query) => $query->lockForUpdate())
@@ -440,9 +442,13 @@ class DepartmentScheduleController extends Controller
             return response()->json(['message' => 'Forbidden.'], 403);
         }
 
-        $version = $submission->snapshot_version_id === null
-            ? null
-            : ScheduleHistoryVersion::query()->find($submission->snapshot_version_id);
+        $approved = $request->query('stage') === 'approved';
+        $versionId = $approved
+            ? SchedulingAuditLog::query()->where('schedule_submission_id', $submission->id)
+                ->where('action', ApprovedScheduleHistory::VPAA_APPROVED)->whereNotNull('history_version_id')
+                ->latest('id')->value('history_version_id')
+            : $submission->snapshot_version_id;
+        $version = $versionId === null ? null : ScheduleHistoryVersion::query()->find($versionId);
         $sectionIds = collect($version?->change_summary['selected_section_ids'] ?? [])
             ->merge($submission->sections()->pluck('sections.id'))
             ->map('intval')->unique()->values()->all();
@@ -452,10 +458,12 @@ class DepartmentScheduleController extends Controller
                 ->where('history_version_id', $version->id)
                 ->orderBy('id')
                 ->get()
-                ->filter(static function (ScheduleHistoryItem $item) use ($sectionIds): bool {
+                ->filter(static function (ScheduleHistoryItem $item) use ($sectionIds, $approved): bool {
                     $row = $item->after_snapshot ?: $item->before_snapshot;
 
-                    return $row !== null && ($sectionIds === [] || in_array((int) ($row['section_id'] ?? 0), $sectionIds, true));
+                    return $row !== null
+                        && (! $approved || in_array($row['status'] ?? null, SchedulingPolicy::VPAA_VISIBLE_STATUSES, true))
+                        && ($sectionIds === [] || in_array((int) ($row['section_id'] ?? 0), $sectionIds, true));
                 })
                 ->values();
 

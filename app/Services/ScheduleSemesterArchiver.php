@@ -5,6 +5,7 @@ namespace App\Services;
 use App\Models\ScheduleHistoryItem;
 use App\Models\ScheduleHistoryVersion;
 use App\Models\ScheduleSubmission;
+use App\Services\Scheduling\History\ApprovedScheduleHistory;
 use Illuminate\Support\Collection;
 
 class ScheduleSemesterArchiver
@@ -44,6 +45,11 @@ class ScheduleSemesterArchiver
                     'history_scope' => 'entire_department_schedule',
                     'schedule_count' => $departmentSchedules->count(),
                     'section_count' => $departmentSchedules->pluck('section_id')->filter()->unique()->count(),
+                    'reuse_source_version_ids' => ApprovedScheduleHistory::reuseSourceIds(
+                        $semesterId,
+                        (int) $departmentSchedules->first()->department_id,
+                        $departmentSchedules->pluck('id'),
+                    ),
                 ],
             ]);
             $versions->push($version);

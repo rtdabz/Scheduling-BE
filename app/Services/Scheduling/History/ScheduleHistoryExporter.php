@@ -69,6 +69,7 @@ final class ScheduleHistoryExporter
                 'event' => $version->action,
                 'event_label' => $version->action === ApprovedScheduleHistory::VPAA_APPROVED ? 'Approved by VPAA' : 'Semester snapshot',
                 'recorded_at' => $version->created_at?->toIso8601String(),
+                'reuse_source_version_ids' => $version->change_summary['reuse_source_version_ids'] ?? [],
                 'original_schedule_ids' => $rows->pluck('original_schedule_id')->filter()->values()->all(),
                 'class_count' => $rows->count(),
                 'section_count' => $sectionRows->count(),

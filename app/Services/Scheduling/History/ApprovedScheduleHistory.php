@@ -4,6 +4,7 @@ namespace App\Services\Scheduling\History;
 
 use App\Models\ScheduleHistoryVersion;
 use App\Models\ScheduleSplit;
+use App\Models\SchedulingAuditLog;
 use App\Models\User;
 use App\Services\Scheduling\Support\SchedulingPolicy;
 use Illuminate\Database\Eloquent\Builder;
@@ -41,7 +42,7 @@ final class ApprovedScheduleHistory
         return ScheduleHistoryVersion::query()
             ->whereIn('action', $actions)
             ->where(fn (Builder $query) => $query
-                ->where(fn (Builder $approval) => $approval->where('source', 'department_workflow')->where('action', self::VPAA_APPROVED))
+                ->where(fn (Builder $approval) => $approval->whereIn('source', ['department_workflow', 'schedule_amendment'])->where('action', self::VPAA_APPROVED))
                 ->orWhere(fn (Builder $archive) => $archive->where('source', 'semester_change')->where('action', self::SEMESTER_SNAPSHOT)));
     }
 
@@ -98,6 +99,22 @@ final class ApprovedScheduleHistory
     public static function term(ScheduleHistoryVersion $version): ?string
     {
         return $version->semester ?? $version->semesterRecord?->semester;
+    }
+
+    /** Source entries for meetings that still carry their original reused draft IDs. */
+    public static function reuseSourceIds(int $semesterId, int $departmentId, Collection $scheduleIds): array
+    {
+        $ids = array_fill_keys($scheduleIds->all(), true);
+
+        return SchedulingAuditLog::query()
+            ->where('semester_id', $semesterId)
+            ->where('department_id', $departmentId)
+            ->where('action', 'schedule_created')
+            ->where('metadata->source', 'schedule_history_reuse')
+            ->get(['metadata'])
+            ->filter(fn (SchedulingAuditLog $log): bool => array_intersect_key($ids, array_flip($log->metadata['schedule_ids'] ?? [])) !== [])
+            ->map(fn (SchedulingAuditLog $log): int => (int) ($log->metadata['reused_history_version_id'] ?? 0))
+            ->filter()->unique()->sort()->values()->all();
     }
 
     /**

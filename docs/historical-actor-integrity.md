@@ -48,9 +48,13 @@ Use table-specific runtime grants:
 | --- | --- |
 | `authentication_audit_logs`, `scheduling_audit_logs`, `schedule_history_versions`, `schedule_history_items` | SELECT, INSERT |
 | `schedule_submissions`, `room_requests` | SELECT, INSERT, UPDATE |
+| `schedule_amendments` | SELECT, INSERT, UPDATE |
+| `schedule_amendment_sections` | SELECT, INSERT |
 | `login_geolocations` (approximate login location; pruned by `model:prune`) | SELECT, INSERT, DELETE |
 | `migrations` | SELECT |
 | Other operational tables | Only required SELECT, INSERT, UPDATE, DELETE privileges; native guards still apply |
+
+For Course Additions, apply both `2026_12_04_100000_create_schedule_amendments` and `2026_12_04_100001_create_schedule_amendment_sections` with the migration account before starting the new backend. Grant the runtime account the amendment table privileges listed above, then verify submission and approval with that account in staging.
 
 The runtime account must have no global or schema-wide grants, DDL, DROP/TRUNCATE, ALTER, TRIGGER, FILE, SUPER or GRANT OPTION. Keep administrative credentials outside the application runtime configuration. Provision explicit grants for any future new table as part of its deployment. Retain the account that defines the database triggers, or deliberately transfer trigger ownership with administrative review.
 

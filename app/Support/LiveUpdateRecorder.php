@@ -15,6 +15,7 @@ use App\Models\RoomRequest;
 use App\Models\RoomRequestWindow;
 use App\Models\Rooms;
 use App\Models\Schedule;
+use App\Models\ScheduleAmendment;
 use App\Models\ScheduleSplit;
 use App\Models\ScheduleSubmission;
 use App\Models\ScheduleSubmissionSection;
@@ -33,6 +34,7 @@ final class LiveUpdateRecorder
     private const MODEL_TOPICS = [
         Schedule::class => ['schedules', 'assignments', 'faculty', 'rooms'],
         ScheduleSplit::class => ['schedules'],
+        ScheduleAmendment::class => ['approvals', 'schedules'],
         ScheduleSubmission::class => ['approvals', 'schedules'],
         ScheduleSubmissionSection::class => ['approvals', 'schedules'],
         Sections::class => ['sections', 'schedules'],

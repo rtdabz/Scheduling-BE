@@ -19,10 +19,6 @@ class SectionCurriculumResolver
     public function forSection(Sections $section): Curriculum
     {
         $sectionId = (int) $section->id;
-        if (isset($this->cache[$sectionId])) {
-            return $this->cache[$sectionId];
-        }
-
         $curriculumId = $section->curriculum_id === null
             ? $this->adoptUnambiguousCurriculum($section)
             : (int) $section->curriculum_id;
@@ -34,9 +30,12 @@ class SectionCurriculumResolver
             ));
         }
 
-        $curriculum = $section->relationLoaded('curriculum') && $section->curriculum !== null
-            ? $section->curriculum
-            : Curriculum::query()->find($curriculumId);
+        $curriculum = $this->cache[$sectionId] ?? null;
+        if ((int) $curriculum?->id !== $curriculumId) {
+            $curriculum = $section->relationLoaded('curriculum') && (int) $section->curriculum?->id === $curriculumId
+                ? $section->curriculum
+                : Curriculum::query()->find($curriculumId);
+        }
 
         if ($curriculum === null) {
             throw new InvalidArgumentException(sprintf(
@@ -61,28 +60,44 @@ class SectionCurriculumResolver
             ));
         }
 
+        if ($curriculum->program_id !== null && (int) $curriculum->program_id !== (int) $section->program_id) {
+            throw new InvalidArgumentException(sprintf(
+                'Section %s follows a curriculum belonging to another program. Reassign the section before scheduling.',
+                (string) $section->section_name,
+            ));
+        }
+
         return $this->cache[$sectionId] = $curriculum;
     }
 
     private function adoptUnambiguousCurriculum(Sections $section): ?int
     {
-        $selectable = Curriculum::query()
-            ->selectableFor(
-                (int) $section->department_id,
-                $section->program_id === null ? null : (int) $section->program_id,
-            )
-            ->pluck('id');
+        return DB::transaction(function () use ($section): ?int {
+            $selectable = Curriculum::query()
+                ->selectableFor(
+                    (int) $section->department_id,
+                    $section->program_id === null ? null : (int) $section->program_id,
+                )
+                ->sharedLock()
+                ->pluck('id');
+            if ($selectable->count() !== 1) {
+                return null;
+            }
 
-        if ($selectable->count() !== 1) {
-            return null;
-        }
+            $curriculumId = (int) $selectable->first();
+            $assigned = Sections::query()->whereKey($section->id)
+                ->whereNull('curriculum_id')
+                ->where('department_id', $section->department_id)
+                ->where('program_id', $section->program_id)
+                ->update(['curriculum_id' => $curriculumId]);
+            if ($assigned === 0) {
+                return null;
+            }
+            $section->curriculum_id = $curriculumId;
+            $section->syncOriginalAttribute('curriculum_id');
 
-        $curriculumId = (int) $selectable->first();
-
-        $section->curriculum_id = $curriculumId;
-        $section->saveQuietly();
-
-        return $curriculumId;
+            return $curriculumId;
+        }, 3);
     }
 
     /**

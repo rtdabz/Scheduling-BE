@@ -6,9 +6,11 @@ use App\Http\Controllers\Controller;
 use App\Http\Requests\Course\BatchStoreCoursesRequest;
 use App\Models\Course;
 use App\Models\Curriculum;
+use App\Models\Semester;
 use App\Services\Curriculum\CurriculumCourseHours;
 use App\Services\Curriculum\CurriculumCourseHoursBlocked;
 use App\Services\Curriculum\CurriculumImportSettings;
+use App\Services\Scheduling\Schedule\ApprovedCourseProtection;
 use App\Services\Scheduling\Schedule\ScheduleAuthorizationService;
 use App\Services\Scheduling\Support\SchedulingPolicy;
 use App\Support\ApiCache;
@@ -265,6 +267,9 @@ class CurriculumController extends Controller
             }
 
             $this->validateParentScope(array_replace($curriculum->getAttributes(), $validated));
+            if (array_key_exists('program_id', $validated) && (string) $validated['program_id'] !== (string) $curriculum->program_id) {
+                $this->ensureProgramMatchesLinks($curriculum, $validated['program_id'] === null ? null : (int) $validated['program_id']);
+            }
             $curriculum->update($validated);
 
             return $curriculum;
@@ -406,8 +411,12 @@ class CurriculumController extends Controller
             'replace_course_id' => 'sometimes|integer|exists:courses,id,deleted_at,NULL',
         ]);
 
-        DB::transaction(function () use ($curriculum, $validated) {
+        DB::transaction(function () use ($request, $curriculum, $validated) {
+            Semester::lockPeriods();
             $curriculum = Curriculum::whereKey($curriculum->id)->lockForUpdate()->firstOrFail();
+            if (! $this->canAuthor($request, $curriculum)) {
+                throw new HttpResponseException($this->authorRefusal($request, $curriculum));
+            }
             $course = Course::query()->lockForUpdate()->findOrFail($validated['course_id']);
             $this->ensureCourseBelongsToCurriculum($curriculum, $course);
             $this->ensureCourseCodeAvailable($curriculum, $course, $validated['replace_course_id'] ?? null);
@@ -457,8 +466,12 @@ class CurriculumController extends Controller
             ];
         }
 
-        DB::transaction(function () use ($curriculum, $syncData): void {
+        DB::transaction(function () use ($request, $curriculum, $syncData): void {
+            Semester::lockPeriods();
             $curriculum = Curriculum::whereKey($curriculum->id)->lockForUpdate()->firstOrFail();
+            if (! $this->canAuthor($request, $curriculum)) {
+                throw new HttpResponseException($this->authorRefusal($request, $curriculum));
+            }
             $courses = Course::query()->orderBy('id')->lockForUpdate()->findOrFail(array_keys($syncData))->keyBy('id');
             abort_if($courses->pluck('course_code')->duplicates()->isNotEmpty(), 422, 'A course code can only be placed once in a curriculum.');
             foreach ($syncData as $courseId => $placement) {
@@ -494,15 +507,20 @@ class CurriculumController extends Controller
             $rowId = $item['row_id'];
             $code = $item['course_code'];
             $name = trim(preg_replace('/\s+/', ' ', $item['course_name']));
-            $lec = $item['lecture_hours'];
-            $lab = $item['lab_hours'];
-            $units = $item['units'];
+            $lec = (int) $item['lecture_hours'];
+            $lab = (int) $item['lab_hours'];
+            $units = (int) $item['units'];
             $yearLevel = $item['year_level'];
             $semester = $item['semester'];
 
             try {
                 \DB::beginTransaction();
+                Semester::lockPeriods();
                 $curriculum = Curriculum::whereKey($curriculum->id)->lockForUpdate()->firstOrFail();
+
+                if (! $this->canAuthor($request, $curriculum)) {
+                    throw new HttpResponseException($this->authorRefusal($request, $curriculum));
+                }
 
                 $course = $curriculum->courses()->withTrashed()->where('course_code', $code)->lockForUpdate()->first()
                     ?? Course::withTrashed()->where('course_code', $code)
@@ -548,17 +566,19 @@ class CurriculumController extends Controller
                 } else {
                     $this->ensureCourseBelongsToCurriculum($curriculum, $course);
 
-                    $course->update([
-                        'course_name' => $name,
-                        'lecture_hours' => $lec,
-                        'lab_hours' => $lab,
-                        'units' => $units,
-                        'course_category' => $category,
-                        'room_type_required' => $lab > 0 ? 'laboratory' : 'lecture',
-                        'year_level' => (string) $yearLevel,
-                        'semester' => $semStr,
-                        'status' => 'active',
-                    ]);
+                    if ([(int) $course->lecture_hours, (int) $course->lab_hours, (int) $course->units] !== [$lec, $lab, $units]) {
+                        \DB::rollBack();
+                        $results[] = [
+                            'row_id' => $rowId,
+                            'status' => 'error',
+                            'message' => sprintf(
+                                '%s already has %d lecture, %d lab, and %d total credits. Match those credits to reuse it, or update them in the course editor.',
+                                $course->course_code, $course->lecture_hours, $course->lab_hours, $course->units,
+                            ),
+                        ];
+
+                        continue;
+                    }
                 }
 
                 $isAttached = $curriculum->courses()->where('courses.id', $course->id)->exists();
@@ -591,10 +611,12 @@ class CurriculumController extends Controller
                     }
                 }
 
+                $this->guardCoursePlacement($curriculum, (int) $course->id, ['year_level' => $yearLevel, 'semester' => $semester]);
                 $curriculum->courses()->attach($course->id, [
                     'year_level' => $yearLevel,
                     'semester' => $semester,
                 ]);
+                Course::syncPlacementFromCurricula([$course->id]);
 
                 \DB::commit();
 
@@ -602,6 +624,13 @@ class CurriculumController extends Controller
                     'row_id' => $rowId,
                     'status' => 'success',
                     'course' => $course,
+                ];
+            } catch (HttpResponseException $e) {
+                \DB::rollBack();
+                $results[] = [
+                    'row_id' => $rowId,
+                    'status' => 'error',
+                    'message' => $e->getResponse()->getData(true)['message'],
                 ];
             } catch (\Throwable $e) {
                 \DB::rollBack();
@@ -614,7 +643,6 @@ class CurriculumController extends Controller
             }
         }
 
-        Course::syncPlacementFromCurricula($curriculum->courses()->pluck('courses.id'));
         ApiCache::forgetGroups(['curriculum.index', 'courses.index', 'initial.data']);
 
         return response()->json([
@@ -665,13 +693,24 @@ class CurriculumController extends Controller
             return $this->authorRefusal($request, $curriculum);
         }
 
-        if ($blocked = $this->scheduledCourseRemovalResponse($curriculum, $course)) {
+        $blocked = DB::transaction(function () use ($request, $curriculum, $course) {
+            Semester::lockPeriods();
+            $curriculum = Curriculum::query()->lockForUpdate()->findOrFail($curriculum->id);
+            if (! $this->canAuthor($request, $curriculum)) {
+                return $this->authorRefusal($request, $curriculum);
+            }
+            if ($blocked = $this->scheduledCourseRemovalResponse($curriculum, $course)) {
+                return $blocked;
+            }
+
+            $curriculum->courses()->detach($course->id);
+            Course::syncPlacementFromCurricula([$course->id]);
+
+            return null;
+        }, 3);
+        if ($blocked !== null) {
             return $blocked;
         }
-
-        $curriculum->courses()->detach($course->id);
-
-        Course::syncPlacementFromCurricula([$course->id]);
         ApiCache::forgetGroups(['curriculum.index', 'courses.index', 'initial.data']);
 
         return response()->json(['message' => 'Course removed successfully']);
@@ -779,10 +818,40 @@ class CurriculumController extends Controller
         ])->validate();
     }
 
+    private function ensureProgramMatchesLinks(Curriculum $curriculum, ?int $programId): void
+    {
+        if ($curriculum->courses()->withTrashed()
+            ->whereNotNull('courses.program_id')
+            ->when($programId !== null, fn ($courses) => $courses->where('courses.program_id', '!=', $programId))
+            ->exists()) {
+            throw ValidationException::withMessages([
+                'program_id' => 'This program change would leave courses linked to the wrong program. Remove or replace the affected course placements first.',
+            ]);
+        }
+
+        if ($programId !== null && $curriculum->sections()
+            ->where(fn ($sections) => $sections->whereNull('program_id')->orWhere('program_id', '!=', $programId))
+            ->exists()) {
+            throw ValidationException::withMessages([
+                'program_id' => 'This program change would leave sections linked to the wrong program. Reassign the affected sections first.',
+            ]);
+        }
+    }
+
     private function guardCoursePlacement(Curriculum $curriculum, int $courseId, ?array $placement = null): void
     {
         $existing = $curriculum->courses()->where('courses.id', $courseId)->first();
         if ($existing === null) {
+            if ($placement !== null) {
+                $period = [1 => '1st', 2 => '2nd', 3 => 'summer'][(int) $placement['semester']];
+                $waitingForReview = $curriculum->sections()
+                    ->where('year_level', $placement['year_level'])->where('semester', $period)
+                    ->where('status', 'active')
+                    ->whereHas('schedules', fn ($query) => $query->whereIn('status', ['submitted', 'approved_by_dean', 'conditionally_approved'])
+                        ->whereHas('academicSemester', fn ($term) => $term->where('is_active', true)))
+                    ->exists();
+                abort_if($waitingForReview, 409, 'A section using this curriculum is awaiting schedule approval. Recall it before adding a required course.');
+            }
             return;
         }
         if ($placement !== null && (int) $existing->pivot->year_level === (int) $placement['year_level'] && (int) $existing->pivot->semester === (int) $placement['semester']) {
@@ -795,6 +864,7 @@ class CurriculumController extends Controller
 
     private function scheduledCourseRemovalResponse(Curriculum $curriculum, Course $course): ?\Illuminate\Http\JsonResponse
     {
+        app(ApprovedCourseProtection::class)->assertCanChange((int) $course->id, (int) $curriculum->id);
         $sections = $curriculum->sections()
             ->where('sections.status', 'active')
             ->whereHas('schedules', function ($schedules) use ($course): void {

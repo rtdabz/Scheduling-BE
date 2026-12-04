@@ -258,6 +258,7 @@ class ProgramHeadManagedOperationsTest extends TestCase
     private function fixture(string $officeRole, array $programCodes, array $headed): array
     {
         $semester = Semester::create(['academic_year' => '2026-2027', 'semester' => '1st', 'is_active' => true, 'is_enabled' => true]);
+        $pastSemester = Semester::create(['academic_year' => '2025-2026', 'semester' => '1st', 'is_active' => false, 'is_enabled' => true]);
         $cas = Departments::create(['department_name' => 'College of Arts and Sciences', 'department_code' => 'CAS']);
         $ccs = Departments::create(['department_name' => 'College of Computing', 'department_code' => 'CCS']);
         $lenderProgram = Program::create(['department_id' => $ccs->id, 'code' => 'BSIT', 'name' => 'Information Technology']);
@@ -280,11 +281,13 @@ class ProgramHeadManagedOperationsTest extends TestCase
             $rows[$code] = Schedule::create(['semester_id' => $semester->id, 'section_id' => $section->id, 'course_id' => $course->id, 'program_id' => $program->id, 'room_id' => $closed->id, 'department_id' => $cas->id, 'day' => 'Tuesday', 'start_time' => sprintf('%02d:00', $hour), 'end_time' => sprintf('%02d:00', $hour + 1), 'mode' => 'on-site', 'status' => 'faculty_assignment']);
             $programs[$code] = $program;
             $reuseSection = Sections::create(['section_name' => "{$code}-reuse", 'year_level' => '1', 'semester' => '1st', 'department_id' => $cas->id, 'program_id' => $program->id, 'semester_id' => $semester->id, 'status' => 'active']);
-            $histories[$code] = ScheduleHistoryVersion::create(['semester_id' => $semester->id, 'department_id' => $cas->id, 'action' => 'schedule_approved_by_vpaa', 'source' => 'department_workflow']);
+            $sourceSection = $reuseSection->replicate()->fill(['semester_id' => $pastSemester->id]);
+            $sourceSection->save();
+            $histories[$code] = ScheduleHistoryVersion::create(['semester_id' => $pastSemester->id, 'department_id' => $cas->id, 'action' => 'schedule_approved_by_vpaa', 'source' => 'department_workflow']);
             ScheduleHistoryItem::create(['history_version_id' => $histories[$code]->id, 'original_schedule_id' => null,
-                'after_snapshot' => ['section_id' => $reuseSection->id, 'course_id' => $course->id, 'department_id' => $cas->id, 'program_id' => $program->id,
+                'after_snapshot' => ['semester_id' => $pastSemester->id, 'section_id' => $sourceSection->id, 'course_id' => $course->id, 'department_id' => $cas->id, 'program_id' => $program->id,
                     'room_id' => $reuseRoom->id, 'day' => 'Wednesday', 'start_time' => sprintf('%02d:00', $hour), 'end_time' => sprintf('%02d:00', $hour + 1), 'mode' => 'on-site'],
-                'snapshot_metadata' => ['section_name' => $reuseSection->section_name, 'section_year_level' => 1],
+                'snapshot_metadata' => ['section_name' => $sourceSection->section_name, 'section_year_level' => 1],
             ]);
             if (in_array($code, $headed, true)) {
                 $heads[$code] = $this->user('program_head', $cas, $program);

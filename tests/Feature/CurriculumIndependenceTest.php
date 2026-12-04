@@ -426,31 +426,22 @@ class CurriculumIndependenceTest extends TestCase
         $this->assertNotContains('MID 101', $courseCodes);
     }
 
-    public function test_batch_create_updates_existing_same_department_course_metadata()
+    public function test_batch_add_reuses_matching_credits_without_changing_other_curricula(): void
     {
-        $user = User::create([
-            'name' => 'Secretary User',
-            'username' => 'sec_user2',
-            'email' => 'sec2@example.com',
-            'password' => bcrypt('password'),
-            'role' => 'secretary',
-        ]);
-        $this->grantCapabilities($user, ['schedule.view', 'curriculum.manage']);
-        $this->actingAs($user);
+        $department = Departments::create(['department_name' => 'IT Dept', 'department_code' => 'IT']);
+        $program = Program::create(['department_id' => $department->id, 'code' => 'BSIT']);
+        $this->actingAs(User::factory()->create(['role' => 'secretary', 'department_id' => $department->id]));
 
-        $dept = Departments::create(['department_name' => 'IT Dept', 'department_code' => 'IT']);
-        $user->update(['department_id' => $dept->id]);
-        $this->withProgram($dept);
-        $this->grantCapabilities($user, ['schedule.view', 'curriculum.manage']);
-        $this->actingAs($user);
-        $curriculum = Curriculum::create([
-            'name' => 'IT Curriculum',
-            'code' => 'IT-CURR-2',
-            'department_id' => $dept->id,
+        $curriculum = fn (string $code): Curriculum => Curriculum::create([
+            'name' => $code,
+            'code' => $code,
+            'department_id' => $department->id,
+            'program_id' => $program->id,
             'effective_school_year' => '2026-2027',
             'status' => 'deactivated',
         ]);
-
+        $original = $curriculum('IT-ORIGINAL');
+        $target = $curriculum('IT-NEXT');
         $course = Course::create([
             'course_code' => 'IT 117',
             'course_name' => 'Advanced Database System',
@@ -461,41 +452,56 @@ class CurriculumIndependenceTest extends TestCase
             'room_type_required' => 'lecture',
             'year_level' => '2',
             'semester' => '2nd',
-            'department_id' => $dept->id,
+            'department_id' => $department->id,
+            'program_id' => $program->id,
             'status' => 'active',
         ]);
-
-        $curriculum->courses()->attach($course->id, [
+        $original->courses()->attach($course->id, [
             'year_level' => 2,
-            'semester' => 3,
+            'semester' => 2,
+            'lecture_units' => 3,
+            'lab_units' => 0,
+            'lecture_minutes' => 90,
+            'laboratory_minutes' => 0,
+            'conversion_snapshot' => json_encode(['lecture_minutes_per_unit' => 30, 'laboratory_minutes_per_unit' => 180]),
         ]);
 
-        $response = $this->postJson("/api/curriculum/{$curriculum->id}/courses/batch-create", [
-            'courses' => [
-                [
-                    'row_id' => 'row-1',
-                    'course_code' => 'IT 117',
-                    'course_name' => 'Qualitative Methods (Modeling & Simulation)',
-                    'course_category' => 'major',
-                    'lecture_hours' => 3,
-                    'lab_hours' => 0,
-                    'units' => 3,
-                    'year_level' => 2,
-                    'semester' => 3,
-                ],
-            ],
-        ]);
+        $url = "/api/curriculum/{$target->id}/courses/batch-create";
+        $row = [
+            'row_id' => 'row-1',
+            'course_code' => 'IT 117',
+            'course_name' => 'Different title',
+            'course_category' => 'major',
+            'lecture_hours' => 4,
+            'lab_hours' => 0,
+            'units' => 4,
+            'year_level' => 3,
+            'semester' => 1,
+        ];
+        $this->postJson($url, ['courses' => [$row]])->assertOk()
+            ->assertJsonPath('results.0.status', 'error');
+        $this->assertDatabaseMissing('curriculum_course', ['curriculum_id' => $target->id, 'course_id' => $course->id]);
 
-        $response->assertOk()
+        $matching = [...$row, 'lecture_hours' => '3', 'units' => '3'];
+        $this->postJson($url, ['courses' => [$matching]])->assertOk()
             ->assertJsonPath('results.0.status', 'success')
-            ->assertJsonPath('results.0.course.course_name', 'Qualitative Methods (Modeling & Simulation)');
+            ->assertJsonPath('results.0.course.id', $course->id)
+            ->assertJsonPath('results.0.course.course_name', 'Advanced Database System');
+        $this->postJson($url, ['courses' => [$matching]])->assertOk()
+            ->assertJsonPath('results.0.status', 'success');
+        $this->assertDatabaseCount('courses', 1);
+        $this->assertDatabaseCount('curriculum_course', 2);
+        $this->getJson("/api/curriculum/{$original->id}/full")->assertOk()
+            ->assertJsonPath('semesters.0.courses.0.lec_units', 3)
+            ->assertJsonPath('semesters.0.courses.0.placement.lecture_units', 3)
+            ->assertJsonPath('semesters.0.courses.0.placement.lecture_minutes', 90);
 
-        $this->assertSame('Qualitative Methods (Modeling & Simulation)', $course->fresh()->course_name);
+        $this->patchJson("/api/courses/{$course->id}", ['lecture_hours' => 4, 'units' => 4])->assertOk();
         $this->assertDatabaseHas('curriculum_course', [
-            'curriculum_id' => $curriculum->id,
+            'curriculum_id' => $original->id,
             'course_id' => $course->id,
-            'year_level' => 2,
-            'semester' => 3,
+            'lecture_units' => 4,
+            'lecture_minutes' => 120,
         ]);
     }
 

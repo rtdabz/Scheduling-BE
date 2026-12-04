@@ -61,12 +61,14 @@ class SectionsController extends Controller
         return response()->json($sections);
     }
 
-    private function selectableCurriculumIds(int $departmentId, ?int $programId): \Illuminate\Support\Collection
+    private function canSelectCurriculum(int $curriculumId, int $departmentId, ?int $programId): bool
     {
+        // Keep the curriculum's program stable until the section assignment is saved.
         return Curriculum::query()
+            ->whereKey($curriculumId)
             ->selectableFor($departmentId, $programId)
-            ->pluck('id')
-            ->map('intval');
+            ->sharedLock()
+            ->first(['id']) !== null;
     }
 
 
@@ -97,13 +99,11 @@ class SectionsController extends Controller
         }
 
         $curriculumId = $validated['curriculum_id'] ?? null;
-        if ($curriculumId !== null
-            && ! $this->selectableCurriculumIds((int) $validated['department_id'], (int) $validated['program_id'])->contains((int) $curriculumId)) {
-            return response()->json(['message' => 'The selected curriculum is not available to this department and program.'], 422);
-        }
-
         $section = DB::transaction(function () use ($validated, $curriculumId) {
             $activeSemester = $this->lockActiveSemester(isset($validated['expected_active_semester_id']) ? (int) $validated['expected_active_semester_id'] : null);
+            abort_if($curriculumId !== null && ! $this->canSelectCurriculum((int) $curriculumId, (int) $validated['department_id'], (int) $validated['program_id']),
+                422, 'The selected curriculum is not available to this department and program.');
+
             unset($validated['expected_active_semester_id']);
             $validated['curriculum_id'] = $curriculumId;
             $validated['semester_id'] = $activeSemester->id;
@@ -151,11 +151,6 @@ class SectionsController extends Controller
             if (! Program::whereKey($data['program_id'])->where('department_id', $data['department_id'])->exists()) {
                 return response()->json(['message' => 'Each program must belong to its department.'], 422);
             }
-
-            if (($data['curriculum_id'] ?? null) !== null
-                && ! $this->selectableCurriculumIds((int) $data['department_id'], (int) $data['program_id'])->contains((int) $data['curriculum_id'])) {
-                return response()->json(['message' => 'A selected curriculum is not available to its department and program.'], 422);
-            }
         }
 
         $created = DB::transaction(function () use ($validated) {
@@ -163,6 +158,9 @@ class SectionsController extends Controller
             $errors = [];
             $seen = [];
             foreach ($validated['sections'] as $index => $data) {
+                abort_if(isset($data['curriculum_id']) && ! $this->canSelectCurriculum((int) $data['curriculum_id'], (int) $data['department_id'], (int) $data['program_id']),
+                    422, 'A selected curriculum is not available to its department and program.');
+
                 $key = $data['department_id'].'|'.Sections::normalizeName($data['section_name']);
                 if (isset($seen[$key])) {
                     $errors["sections.{$index}.section_name"] = ['This name appears more than once in the list.'];
@@ -259,7 +257,7 @@ class SectionsController extends Controller
                 if ($target['program_id'] !== null && ! Program::whereKey($target['program_id'])->where('department_id', $target['department_id'])->exists()) {
                     return response()->json(['message' => 'The selected program must belong to the section department.'], 422);
                 }
-                if ($target['curriculum_id'] !== null && ! $this->selectableCurriculumIds((int) $target['department_id'], $target['program_id'] === null ? null : (int) $target['program_id'])->contains((int) $target['curriculum_id'])) {
+                if ($target['curriculum_id'] !== null && ! $this->canSelectCurriculum((int) $target['curriculum_id'], (int) $target['department_id'], $target['program_id'] === null ? null : (int) $target['program_id'])) {
                     return response()->json(['message' => 'The selected curriculum is not available to this department and program.'], 422);
                 }
                 foreach ($section->schedules()->lockForUpdate()->get() as $schedule) {
@@ -374,6 +372,11 @@ class SectionsController extends Controller
 
         DB::transaction(function () use ($sections, $curriculum, $validated): void {
             $active = $this->lockActiveSemester((int) $validated['semester_id']);
+            $current = Curriculum::query()->sharedLock()->find($curriculum->id);
+            abort_if($current === null || $current->status !== 'active'
+                || $current->department_id !== $curriculum->department_id || $current->program_id !== $curriculum->program_id,
+                409, 'The selected curriculum changed. Refresh Sections before assigning the curriculum.');
+
             $reviewedSections = $sections->keyBy('id');
             $freshSections = Sections::whereIn('id', $sections->pluck('id'))
                 ->where('semester_id', $active->id)

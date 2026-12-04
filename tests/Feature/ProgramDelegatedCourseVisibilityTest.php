@@ -229,6 +229,8 @@ class ProgramDelegatedCourseVisibilityTest extends TestCase
     public function test_a_source_cannot_post_a_hidden_course_for_manual_or_batch_scheduling(): void
     {
         $f = $this->fixture();
+        // Keep the section editable so the requests reach the delegation guard.
+        $f['row']->update(['status' => 'draft']);
         $operation = $f['row']->only(['semester_id', 'section_id', 'course_id', 'department_id', 'program_id']);
         $operation += ['day' => 'Wednesday', 'start_time' => '08:00', 'end_time' => '11:00', 'mode' => 'online'];
         $this->actingAs($f['sourceHead'])->postJson('/api/schedules', $operation)->assertUnprocessable()

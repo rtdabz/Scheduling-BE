@@ -58,7 +58,18 @@ final class GenerationCourseSelection
             $courseQuery->whereIn('courses.id', array_map('intval', $providedCourseIds));
         }
 
-        $courseIds = $courseQuery->pluck('courses.id')->toArray();
+        $courses = $courseQuery->toBase()->get(['courses.id', 'courses.course_code', 'courses.program_id']);
+        if ($curriculum->program_id !== null) {
+            $mismatch = $courses->first(fn (object $course): bool => $course->program_id !== null
+                && (int) $course->program_id !== (int) $curriculum->program_id);
+            if ($mismatch !== null) {
+                throw new InvalidArgumentException(sprintf(
+                    '%s belongs to a different program than the curriculum. Replace the course placement before scheduling.',
+                    $mismatch->course_code,
+                ));
+            }
+        }
+        $courseIds = $courses->pluck('id')->all();
         $excluded = app(ProgramCourseVisibility::class)->excludedCourseIdsForProgram(
             $section->program_id === null ? null : (int) $section->program_id,
             (int) $section->semester_id,

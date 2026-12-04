@@ -228,7 +228,7 @@ final class PlacementRecommendationProvider implements RecommendationProvider
      * @param  list<string>|null  $preferredDays
      * @return list<array<string, mixed>>
      */
-    private function consecutiveOptions(SchedulingSnapshot $snapshot, array $issue, array $draft, ?array $preferredDays, int $dayCount, ?array $rule): array
+    private function consecutiveOptions(SchedulingSnapshot $snapshot, array $issue, array $draft, ?array $preferredDays, int $dayCount, ?array $rule, ?array &$diagnostics = null): array
     {
         $affected = [...$issue['replaces'], ...$issue['keeps']];
         $tentative = array_values(array_filter($draft, static fn (array $row): bool => ! in_array($row, $affected, true)));
@@ -251,9 +251,17 @@ final class PlacementRecommendationProvider implements RecommendationProvider
             durationSlots: (int) $meeting['duration_slots'], modes: $meeting['modes'],
             tentativeSchedules: $tentative, meetingType: $meeting['meeting_type'], consecutiveDays: $dayCount,
             rowTemplate: [...$template, 'preferred_pattern' => $pattern, 'split_group_id' => 'candidate-run'],
+            reportBlockers: $diagnostics !== null,
         );
+        if ($diagnostics !== null) {
+            $diagnostics['blocking_rules'] = ! ($found['has_candidate_rooms'] ?? false) ? ['no_rooms']
+                : (! ($found['has_candidate_times'] ?? false) ? ['no_times'] : ($found['blocking_rules'] ?? []));
+        }
         $options = [];
         foreach ($found['slots'] as $slot) {
+            if (isset($issue['allowed_runs']) && ! in_array($slot['run_days'], $issue['allowed_runs'], true)) {
+                continue;
+            }
             $chosen = [];
             $meetings = [];
             $remaining = $issue['replaces'];
@@ -448,7 +456,27 @@ final class PlacementRecommendationProvider implements RecommendationProvider
         return SchedulingSnapshot::fromArray($data);
     }
 
-    private function shapeOptions(SchedulingSnapshot $snapshot, array $issue, array $draft, ?array $preferredDays, bool $consecutive): array
+    /** Recommend complete groups for a new course against the current timetable. */
+    public function newCourseOptions(SchedulingSnapshot $snapshot, array $issue, array $tentative = []): array
+    {
+        $issue = [...$issue, 'replaces' => [], 'keeps' => []];
+        $diagnostics = [];
+        if (isset($issue['consecutive_rule'])) {
+            $rule = $issue['consecutive_rule'];
+            $issue['allowed_runs'] = SchedulingPolicy::consecutiveRuleRuns($rule, (bool) ($snapshot->departmentSettings['sunday_classes_enabled'] ?? false));
+            if ($issue['allowed_runs'] === []) {
+                return ['options' => [], 'blocking_rules' => ['no_run_days']];
+            }
+            $options = $this->consecutiveOptions($snapshot, $issue, $tentative, null, (int) $rule['day_count'], $rule, $diagnostics);
+
+            return ['options' => $options, ...$diagnostics];
+        }
+        $options = $this->shapeOptions($snapshot, $issue, $tentative, null, false, $diagnostics);
+
+        return ['options' => $options, ...$diagnostics];
+    }
+
+    private function shapeOptions(SchedulingSnapshot $snapshot, array $issue, array $draft, ?array $preferredDays, bool $consecutive, ?array &$diagnostics = null): array
     {
         if (in_array($issue['shape'] ?? null, ['split', 'online_split'], true)
             && count($issue['meetings']) + count($issue['keeps']) !== 2) {
@@ -501,8 +529,10 @@ final class PlacementRecommendationProvider implements RecommendationProvider
         $sameTime = in_array($issue['shape'] ?? null, ['split', 'online_split'], true)
             || $consecutive;
         $candidatesByMeeting = [];
-        foreach ($issue['meetings'] as $meeting) {
+        foreach ($issue['meetings'] as $index => $meeting) {
             $slots = [];
+            $blockers = [];
+            $hasRooms = $hasTimes = false;
             foreach ($dayScopes as $scopeDay => [$daySnapshot, $dayTentative, $otherDays]) {
                 if (isset($meeting['required_day']) && $meeting['required_day'] !== $scopeDay) {
                     continue;
@@ -525,8 +555,14 @@ final class PlacementRecommendationProvider implements RecommendationProvider
                         'is_hybrid' => in_array($issue['shape'] ?? null, ['online_split', 'integrated_hybrid'], true) || (bool) ($meeting['current']['is_hybrid'] ?? false),
                         'preferred_pattern' => isset($issue['label']) ? null : ($meeting['current']['preferred_pattern'] ?? $issue['preferred_pattern'] ?? null),
                     ],
+                    reportBlockers: $diagnostics !== null,
                 );
                 $slots = [...$slots, ...$found['slots']];
+                if ($diagnostics !== null) {
+                    $blockers = [...$blockers, ...($found['blocking_rules'] ?? [])];
+                    $hasRooms = $hasRooms || ($found['has_candidate_rooms'] ?? false);
+                    $hasTimes = $hasTimes || ($found['has_candidate_times'] ?? false);
+                }
             }
             if ($sameTime && $issue['keeps'] !== []) {
                 $keptStart = SchedulingPolicy::timeToMinutes((string) $issue['keeps'][0]['start_time']);
@@ -543,13 +579,33 @@ final class PlacementRecommendationProvider implements RecommendationProvider
             );
             usort($scored, $this->byPriority(...));
             if ($scored === []) {
+                if ($diagnostics !== null) {
+                    $diagnostics['missing_meeting'] = $index;
+                    $diagnostics['blocking_rules'] = ! $hasRooms ? ['no_rooms']
+                        : (! $hasTimes ? ['no_times'] : array_values(array_unique($blockers)));
+                }
+
                 return [];
             }
             $candidatesByMeeting[] = $scored;
         }
 
         $options = [];
-        foreach ($this->diverseSeeds($candidatesByMeeting[0]) as $seed) {
+        $placementsByDay = [];
+        $newCourse = $diagnostics !== null;
+        $placementKey = static fn (array $slot): string => $slot['start_time'].':'.$slot['end_time'].':'.$slot['mode'];
+        $pairKey = ($issue['shape'] ?? null) === 'online_split'
+            ? static fn (array $slot): string => $slot['start_time'].':'.$slot['end_time']
+            : $placementKey;
+        $pairedSlots = $newCourse && $sameTime && isset($candidatesByMeeting[1])
+            ? collect($candidatesByMeeting[1])->groupBy(fn (array $candidate): string => $pairKey($candidate['slot']))
+            : null;
+        // A new course has no current placement to rank against. Try each day and
+        // start so a valid split later in the day is not lost to the seed limit.
+        $seeds = $newCourse
+            ? collect($candidatesByMeeting[0])->unique(fn (array $candidate): string => $candidate['slot']['day'].':'.$placementKey($candidate['slot']))->all()
+            : $this->diverseSeeds($candidatesByMeeting[0]);
+        foreach ($seeds as $seed) {
             if (isset($issue['probe_deadline']) && microtime(true) >= $issue['probe_deadline']) {
                 return [];
             }
@@ -562,7 +618,10 @@ final class PlacementRecommendationProvider implements RecommendationProvider
             for ($index = 1; $index < count($candidatesByMeeting); $index++) {
                 $best = null;
                 $bestReasons = [];
-                foreach ($candidatesByMeeting[$index] as $candidate) {
+                $candidates = $pairedSlots === null
+                    ? $candidatesByMeeting[$index]
+                    : $pairedSlots->get($pairKey($seed['slot']), []);
+                foreach ($candidates as $candidate) {
                     if ($sameTime && isset($issue['allowed_pairs'])
                         && ! array_filter($issue['allowed_pairs'], static fn (array $pair): bool => in_array($seed['slot']['day'], $pair, true) && in_array($candidate['slot']['day'], $pair, true))) {
                         continue;
@@ -607,6 +666,12 @@ final class PlacementRecommendationProvider implements RecommendationProvider
             if (isset($options[$signature])) {
                 continue;
             }
+            $days = array_keys($usedDays);
+            sort($days);
+            $dayKey = implode(':', [...$days, ...$modes]);
+            if ($newCourse && ($placementsByDay[$dayKey] ?? 0) >= 2) {
+                continue;
+            }
 
             $rows = $this->optionRows($snapshot, $issue, $chosen);
             if (! $this->validator->passes($snapshot, $rows, $tentative, componentDays: $this->componentDays($issue))) {
@@ -626,6 +691,9 @@ final class PlacementRecommendationProvider implements RecommendationProvider
                 ])),
                 'rows' => $rows,
             ];
+            if ($newCourse) {
+                $placementsByDay[$dayKey] = ($placementsByDay[$dayKey] ?? 0) + 1;
+            }
         }
 
         $options = array_values($options);

@@ -14,6 +14,7 @@ use App\Models\User;
 use App\Services\Scheduling\Engine\RuleEngine;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
+use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\TestCase;
 
 /**
@@ -496,6 +497,68 @@ class MultipleCurriculaPerSemesterTest extends TestCase
         $this->patchJson('/api/sections/'.$f['year2']->id, ['section_name' => 'Renamed'])->assertOk();
         $schedule->delete();
         $this->patchJson('/api/sections/'.$f['year2']->id, ['program_id' => $other->id])->assertOk();
+    }
+
+    public function test_changing_curriculum_program_preserves_compatible_links_only(): void
+    {
+        $f = $this->fixture();
+        $other = Program::create(['department_id' => $f['department']->id, 'code' => 'OTHER']);
+        $url = '/api/curriculum/'.$f['old']->id;
+
+        $this->actingAs($f['secretary'])->patchJson($url, ['program_id' => $other->id])
+            ->assertUnprocessable()->assertJsonValidationErrors('program_id');
+        $this->assertNull($f['old']->fresh()->program_id);
+
+        // The department-level course and the section already match the selected program.
+        $this->patchJson($url, ['program_id' => $f['program']->id])
+            ->assertOk()->assertJsonPath('program_id', $f['program']->id);
+
+        $f['oldCourse']->update(['program_id' => $f['program']->id]);
+        $f['oldCourse']->delete();
+        $this->patchJson($url, ['program_id' => null, 'name' => 'Changed'])
+            ->assertUnprocessable()->assertJsonValidationErrors('program_id');
+        $this->assertEquals($f['program']->id, $f['old']->fresh()->program_id);
+        $this->assertSame('BSIT 2020', $f['old']->fresh()->name);
+        $this->assertDatabaseHas('curriculum_course', ['curriculum_id' => $f['old']->id, 'course_id' => $f['oldCourse']->id]);
+        $this->assertEquals($f['old']->id, $f['year2']->fresh()->curriculum_id);
+    }
+
+    #[DataProvider('curriculumProgramMismatches')]
+    public function test_scheduling_rejects_a_preexisting_curriculum_program_mismatch(bool $mismatchedSection, string $message): void
+    {
+        $f = $this->fixture();
+        $other = Program::create(['department_id' => $f['department']->id, 'code' => 'OTHER']);
+        $f['new']->update(['program_id' => $mismatchedSection ? $other->id : $f['program']->id]);
+        $f['newCourse']->update(['program_id' => $other->id]);
+
+        $this->actingAs($f['secretary'])->postJson('/api/schedule-recommendations/year-level-preview', [
+            'semester_id' => $f['semester']->id,
+            'department_id' => $f['department']->id,
+            'year_level' => 1,
+            'section_configs' => [['section_id' => $f['year1']->id]],
+        ])->assertUnprocessable()->assertJsonPath('message', $message);
+
+        $violations = app(RuleEngine::class)->validate([
+            'semester_id' => $f['semester']->id,
+            'section_id' => $f['year1']->id,
+            'course_id' => $f['newCourse']->id,
+            'department_id' => $f['department']->id,
+            'room_id' => Rooms::query()->firstOrFail()->id,
+            'day' => 'Monday',
+            'start_time' => '08:00',
+            'end_time' => '11:00',
+            'mode' => 'on-site',
+        ]);
+
+        $this->assertContains('curriculum_course_membership', array_column($violations, 'rule'));
+    }
+
+    public static function curriculumProgramMismatches(): array
+    {
+        return [
+            'section' => [true, 'Section IT 1A follows a curriculum belonging to another program. Reassign the section before scheduling.'],
+            'course' => [false, 'NEW 101 belongs to a different program than the curriculum. Replace the course placement before scheduling.'],
+        ];
     }
 
     public function test_course_replacement_and_placement_moves_share_the_detach_guard(): void

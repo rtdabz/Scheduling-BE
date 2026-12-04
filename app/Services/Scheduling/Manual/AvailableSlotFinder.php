@@ -37,6 +37,9 @@ final class AvailableSlotFinder
      *     rooms: list<array{room_id: int|null, room_code: string, room_type: string, mode: string, slot_count: int}>,
      *     total: int,
      *     truncated: bool,
+     *     blocking_rules?: list<string>,
+     *     has_candidate_rooms?: bool,
+     *     has_candidate_times?: bool,
      * }
      */
     public function find(
@@ -53,6 +56,7 @@ final class AvailableSlotFinder
         ?int $consecutiveDays = null,
         ?array $rowTemplate = null,
         bool $offerRoomTba = false,
+        bool $reportBlockers = false,
     ): array {
         if ($durationSlots <= 0) {
             throw new InvalidArgumentException('A meeting must be at least one slot long.');
@@ -101,6 +105,7 @@ final class AvailableSlotFinder
             && SchedulingPolicy::allowsRoomTbaFallback($course, $departmentId, $meetingType, $snapshot->fieldCourseCodes);
         $roomFreeAt = [];
         $candidates = $this->candidateRooms($snapshot, $modes);
+        $blockers = [];
         if ($offersRoomTba) {
             $candidates[] = ['room_id' => null, 'room_code' => 'Room TBA', 'room_type' => 'laboratory', 'mode' => 'on-site', 'tba' => true];
         }
@@ -141,7 +146,13 @@ final class AvailableSlotFinder
                         splitGroupId: $rowTemplate['split_group_id'] ?? null,
                     );
 
-                    if ($this->kernel->evaluateRow($row, $snapshot, $candidateRows, $ignoreScheduleIds) !== []) {
+                    $violations = $this->kernel->evaluateRow($row, $snapshot, $candidateRows, $ignoreScheduleIds);
+                    if ($violations !== []) {
+                        if ($reportBlockers) {
+                            foreach ($violations as $violation) {
+                                $blockers[$violation->ruleId] = true;
+                            }
+                        }
                         continue;
                     }
 
@@ -208,6 +219,11 @@ final class AvailableSlotFinder
             'rooms' => $rooms,
             'total' => array_sum(array_column($rooms, 'slot_count')),
             'truncated' => $truncated,
+            ...($reportBlockers ? [
+                'blocking_rules' => array_keys($blockers),
+                'has_candidate_rooms' => $candidates !== [],
+                'has_candidate_times' => $starts !== [],
+            ] : []),
         ];
     }
 

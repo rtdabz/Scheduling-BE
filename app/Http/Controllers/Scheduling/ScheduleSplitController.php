@@ -16,6 +16,7 @@ use App\Support\ApiCache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
 use App\Services\Scheduling\Schedule\ScheduleAuthorizationService;
+use App\Services\Scheduling\Schedule\ApprovedCourseProtection;
 use App\Services\Scheduling\Schedule\SchedulePlottingSemester;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -109,12 +110,14 @@ class ScheduleSplitController extends Controller
                     abort_unless($this->authorization->scheduleIdsWritable($request, $ids), 403, ScheduleAuthorizationService::PROGRAM_FORBIDDEN_MESSAGE);
                     foreach ($before as $schedule) {
                         SchedulePlottingSemester::ensureTarget((int) $schedule->semester_id, $activeSemesterId);
+                        app(ApprovedCourseProtection::class)->assertCanChangeMeeting($schedule);
                         abort_unless(in_array($schedule->status, Schedule::PLOTTING_EDITABLE_STATUSES, true), 422, 'This schedule is locked at its current approval stage. Recall it or return it to revision before editing the timetable.');
                     }
                     $groups = $before->pluck('split_group_id')->push($data['split_group_id'] ?? null)->filter()->unique()->all();
                     $existingPartners = Schedule::whereHas('split', fn ($query) => $query->whereIn('split_group_id', $groups))->orderBy('id')->lockForUpdate()->get();
                     foreach ($existingPartners as $partner) {
                         SchedulePlottingSemester::ensureTarget((int) $partner->semester_id, $activeSemesterId);
+                        app(ApprovedCourseProtection::class)->assertCanChangeMeeting($partner);
                         abort_unless(in_array($partner->status, Schedule::PLOTTING_EDITABLE_STATUSES, true), 422, 'A linked meeting is locked at its current approval stage. Recall it before changing the split.');
                     }
                     if ($split !== null) {

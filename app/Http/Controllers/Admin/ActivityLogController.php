@@ -233,7 +233,8 @@ class ActivityLogController extends Controller
         $actor = ActorIdentity::recorded($metadata, $log->user_id);
         $isSemesterTransition = in_array($log->action, ['semester_activated', 'semester_ended'], true);
         $category = $this->archiveCategory($log->action, $metadata) ?? $this->schedulingCategory($log->action);
-        if ($log->history_version_id === null && ! $isSemesterTransition && $category !== 'reports') {
+        if ($log->history_version_id === null && ! $isSemesterTransition && $category !== 'reports'
+            && ! str_starts_with($log->action, 'schedule_amendment_')) {
             $metadata['legacy_history'] = true;
         }
 
@@ -302,8 +303,8 @@ class ActivityLogController extends Controller
         return match (true) {
             $event === 'login_failed' => 'failed',
             $event === 'schedule_rejected' || $event === 'room_request_rejected' || $event === 'recommendation_rejected' => 'rejected',
-            str_starts_with($event, 'schedule_returned') => 'returned',
-            str_starts_with($event, 'schedule_approved') || $event === 'room_request_approved' => 'approved',
+            str_starts_with($event, 'schedule_returned') || str_starts_with($event, 'schedule_amendment_rejected_by_') => 'returned',
+            str_starts_with($event, 'schedule_approved') || in_array($event, ['room_request_approved', 'schedule_amendment_pending_vpaa', 'schedule_amendment_approved'], true) => 'approved',
             default => 'completed',
         };
     }
@@ -344,6 +345,11 @@ class ActivityLogController extends Controller
             'schedule_rejected',
             'schedule_unlocked',
             'schedule_withdrawn',
+            'schedule_amendment_submitted',
+            'schedule_amendment_pending_vpaa',
+            'schedule_amendment_approved',
+            'schedule_amendment_rejected_by_dean',
+            'schedule_amendment_rejected_by_vpaa',
         ], true)) {
             return 'approval';
         }

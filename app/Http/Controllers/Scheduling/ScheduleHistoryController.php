@@ -74,8 +74,8 @@ class ScheduleHistoryController extends Controller
         $scopes = $versions->mapWithKeys(fn ($version) => [(int) $version->id => [
             'department_id' => (int) $version->department_id, 'rows' => $summaries[$version->id]['ownership_rows'] ?? [],
         ]])->all();
-        $reuseAccess = app(ScheduleAuthorizationService::class)->programOperationAccessAmong($request, $scopes);
         $canCreate = $user?->hasCapability('schedule.create') === true;
+        $reuseAccess = $canCreate ? app(ScheduleAuthorizationService::class)->programOperationAccessAmong($request, $scopes) : [];
 
         $data = $versions->map(function (ScheduleHistoryVersion $version) use ($summaries, $reuseAccess, $canCreate): array {
             $summary = $summaries[$version->id] ?? ['count' => 0, 'sections' => 0, 'schedule_id' => null, 'snapshot' => null, 'section_name' => null];
@@ -178,7 +178,7 @@ class ScheduleHistoryController extends Controller
             'schedule_id' => $scheduleId,
             'schedule_count' => $scheduleCount,
             'section_count' => $sectionCount,
-            'schedule_label' => $label,
+            'schedule_label' => $version->source === 'schedule_amendment' ? $label.' · Schedule Addition' : $label,
             'semester_id' => $version->semester_id,
             'academic_year' => ApprovedScheduleHistory::academicYear($version),
             'semester' => ApprovedScheduleHistory::term($version),
@@ -186,6 +186,10 @@ class ScheduleHistoryController extends Controller
             'course_id' => data_get($firstSnapshot, 'course_id'),
             'department_id' => $version->department_id,
             'action' => $version->action,
+            'schedule_amendment_id' => $metadata['schedule_amendment_id'] ?? null,
+            'original_submission_id' => $metadata['original_submission_id'] ?? null,
+            'original_approvals' => $metadata['original_approvals'] ?? [],
+            'reuse_source_version_ids' => $metadata['reuse_source_version_ids'] ?? [],
             'rejection_reason' => $metadata['rejection_reason'] ?? null,
             'snapshot' => $firstSnapshot,
             'department' => $version->department ? [

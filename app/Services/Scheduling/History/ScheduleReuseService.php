@@ -8,6 +8,7 @@ use App\Models\Departments;
 use App\Models\Rooms;
 use App\Models\Schedule;
 use App\Models\ScheduleHistoryVersion;
+use App\Models\ScheduleSubmission;
 use App\Models\SchedulingAuditLog;
 use App\Models\Sections;
 use App\Models\Semester;
@@ -112,10 +113,6 @@ final class ScheduleReuseService
     private function reuseInput(ScheduleHistoryVersion $version, Request $request): array
     {
         $this->assertDepartment($version, $request);
-        $sourceRows = ApprovedScheduleHistory::rows($version)->pluck('snapshot')->all();
-        if ($sourceRows !== [] && ! $this->authorization->programOperationRowsWritable($request, $sourceRows, (int) $version->department_id)) {
-            throw new ScheduleReuseRejected([['check' => 'program', 'message' => ScheduleAuthorizationService::PROGRAM_HEAD_MANAGED_MESSAGE]], 403);
-        }
         $validated = $request->validate([
             'expected_active_semester_id' => 'required|integer|min:1',
             'room_replacements' => 'sometimes|array',
@@ -155,6 +152,13 @@ final class ScheduleReuseService
         if (! (bool) ($active->is_enabled ?? true)) {
             throw new ScheduleReuseRejected([['check' => 'semester', 'message' => 'The active semester is disabled for scheduling.']]);
         }
+        if ((int) $version->semester_id === (int) $active->id) {
+            throw new ScheduleReuseRejected([[
+                'check' => 'semester',
+                'code' => 'same_academic_period',
+                'message' => 'This schedule already belongs to the active academic period. To reuse it, activate a different academic year for the same semester term.',
+            ]]);
+        }
 
         // The academic year may differ; the term (1st, 2nd, Summer) must match.
         $term = ApprovedScheduleHistory::term($version);
@@ -177,11 +181,15 @@ final class ScheduleReuseService
     private function plan(ScheduleHistoryVersion $version, Request $request, Semester $semester, array $replacements): array
     {
         $departmentId = (int) $version->department_id;
-        $rows = ApprovedScheduleHistory::rows($version)
-            ->filter(fn (array $row) => (int) ($row['snapshot']['department_id'] ?? $departmentId) === $departmentId)
-            ->values();
+        $rows = ApprovedScheduleHistory::rows($version);
         if ($rows->isEmpty()) {
             throw new ScheduleReuseRejected([['check' => 'schedule', 'message' => 'This history entry has no classes to reuse.']]);
+        }
+        $recordedPeriods = $rows->pluck('snapshot.semester_id')->filter()->map('intval')->unique();
+        if ($rows->contains(fn (array $row): bool => empty($row['snapshot']['section_id']))
+            || $recordedPeriods->count() > 1
+            || ($version->semester_id !== null && $recordedPeriods->isNotEmpty() && ! $recordedPeriods->contains((int) $version->semester_id))) {
+            throw new ScheduleReuseRejected([['check' => 'snapshot', 'message' => 'This history entry has classes with a missing section or an inconsistent academic period.']]);
         }
         if (! $this->authorization->programOperationRowsWritable($request, $rows->pluck('snapshot')->all(), $departmentId)) {
             throw new ScheduleReuseRejected([['check' => 'program', 'message' => ScheduleAuthorizationService::PROGRAM_HEAD_MANAGED_MESSAGE]], 403);
@@ -189,7 +197,9 @@ final class ScheduleReuseService
 
         $issues = [];
         $rows = $this->restoreLegacyHybridGroups($rows, $issues);
-        $sectionMap = $this->mapSections($rows, $departmentId, $semester, $issues);
+        $sourceRows = $rows->groupBy('snapshot.section_id')->map->first();
+        $sources = Sections::query()->whereKey($sourceRows->keys()->all())->get()->keyBy('id');
+        $sectionMap = $this->mapSections($sourceRows, $sources, $departmentId, $semester, $issues);
         $targetSectionIds = array_values(array_unique(array_filter($sectionMap)));
         if ($targetSectionIds !== [] && ! $this->authorization->sectionIdsWritable($request, $targetSectionIds)) {
             throw new ScheduleReuseRejected([['check' => 'department', 'message' => 'You can only reuse schedules for sections in your own program.']], 403);
@@ -201,7 +211,7 @@ final class ScheduleReuseService
             throw new ScheduleReuseRejected([['check' => 'program', 'message' => ScheduleAuthorizationService::PROGRAM_HEAD_MANAGED_MESSAGE]], 403);
         }
 
-        $this->checkCurricula($rows, $sectionMap, $targetSections, $issues);
+        $this->checkCurricula($sourceRows, $sources, $sectionMap, $targetSections, $issues);
         $rows = $this->resolveSeparatedCourses($rows, $sectionMap, $targetSections);
         $this->checkOccupancy($rows, $sectionMap, $targetSections, $semester, $issues);
 
@@ -351,28 +361,20 @@ final class ScheduleReuseService
      *
      * @return array<int, int|null> source section id => active-semester section id
      */
-    private function mapSections(Collection $rows, int $departmentId, Semester $semester, array &$issues): array
+    private function mapSections(Collection $sourceRows, Collection $sources, int $departmentId, Semester $semester, array &$issues): array
     {
-        $sourceIds = $rows->pluck('snapshot.section_id')->filter()->map('intval')->unique()->values();
-        $sources = Sections::query()->whereKey($sourceIds)->get()->keyBy('id');
         $candidates = Sections::query()
             ->where('department_id', $departmentId)
             ->where('semester_id', $semester->id)
-            ->get();
+            ->get()->groupBy(fn (Sections $section): string => Sections::normalizeName($section->section_name));
 
         $map = [];
-        foreach ($sourceIds as $sourceId) {
-            $row = $rows->first(fn ($row) => (int) ($row['snapshot']['section_id'] ?? 0) === $sourceId);
+        foreach ($sourceRows as $sourceId => $row) {
             $source = $sources->get($sourceId);
             $name = $row['metadata']['section_name'] ?? $source?->section_name;
             $yearLevel = $row['metadata']['section_year_level'] ?? $source?->year_level;
             $programId = $row['snapshot']['program_id'] ?? $source?->program_id;
 
-            if ($source !== null && (int) $source->semester_id === (int) $semester->id) {
-                $map[$sourceId] = (int) $source->id;
-
-                continue;
-            }
             if ($name === null) {
                 $issues[] = ['check' => 'sections', 'message' => "A section in this schedule (#{$sourceId}) has no recorded name, so it cannot be matched to the active semester."];
                 $map[$sourceId] = null;
@@ -380,13 +382,23 @@ final class ScheduleReuseService
                 continue;
             }
 
-            $match = $candidates->first(fn (Sections $candidate) => Sections::normalizeName((string) $candidate->section_name) === Sections::normalizeName((string) $name)
-                && ($programId === null || (int) $candidate->program_id === (int) $programId));
-            if ($match === null) {
+            $matches = $candidates->get(Sections::normalizeName($name), collect());
+            if ($matches->count() > 1) {
+                $issues[] = ['check' => 'sections', 'message' => "More than one destination section matches {$name}. Resolve the duplicate section names before reusing this schedule."];
+                $map[$sourceId] = null;
+
+                continue;
+            }
+            $match = $matches->first();
+            if ($match === null || ($programId !== null && (int) $match->program_id !== (int) $programId)) {
                 $issues[] = ['check' => 'sections', 'message' => sprintf(
                     'Section %s does not exist in the active semester (A.Y. %s). Create it under the same program first.',
                     $name, $semester->academic_year,
                 )];
+                $match = null;
+            } elseif ($match->program_id === null) {
+                $issues[] = ['check' => 'sections', 'message' => "Section {$name} must be assigned to a program before scheduling."];
+                $match = null;
             } elseif ($yearLevel !== null && (string) $match->year_level !== (string) $yearLevel) {
                 $issues[] = ['check' => 'sections', 'message' => sprintf(
                     'Section %s is year %s in the active semester but was year %s in this schedule.',
@@ -399,16 +411,19 @@ final class ScheduleReuseService
             }
             $map[$sourceId] = $match === null ? null : (int) $match->id;
         }
+        $mapped = array_filter($map);
+        if (count($mapped) !== count(array_unique($mapped))) {
+            $issues[] = ['check' => 'sections', 'message' => 'More than one saved section matches the same destination section. Review the section names before reusing this schedule.'];
+        }
 
         return $map;
     }
 
     /** The active section must follow the same, still-active curriculum the schedule was built on. */
-    private function checkCurricula(Collection $rows, array $sectionMap, Collection $targetSections, array &$issues): void
+    private function checkCurricula(Collection $sourceRows, Collection $sources, array $sectionMap, Collection $targetSections, array &$issues): void
     {
-        $sources = Sections::query()->whereKey(array_keys($sectionMap))->get()->keyBy('id');
         $curricula = Curriculum::query()->whereKey(
-            $rows->pluck('snapshot.curriculum_id')->merge($targetSections->pluck('curriculum_id'))->merge($sources->pluck('curriculum_id'))->filter()->unique()
+            $sourceRows->pluck('snapshot.curriculum_id')->merge($targetSections->pluck('curriculum_id'))->merge($sources->pluck('curriculum_id'))->filter()->unique()
         )->get()->keyBy('id');
         $name = fn (?int $id): string => $id === null ? 'none' : (($curriculum = $curricula->get($id)) ? ($curriculum->code ?: $curriculum->name) : "#{$id}");
 
@@ -417,7 +432,7 @@ final class ScheduleReuseService
             if ($target === null) {
                 continue;
             }
-            $row = $rows->first(fn ($row) => (int) ($row['snapshot']['section_id'] ?? 0) === (int) $sourceId);
+            $row = $sourceRows->get($sourceId);
             $recorded = $row['snapshot']['curriculum_id'] ?? $sources->get($sourceId)?->curriculum_id;
             $recorded = $recorded === null ? null : (int) $recorded;
             $current = $target->curriculum_id === null ? null : (int) $target->curriculum_id;
@@ -462,18 +477,28 @@ final class ScheduleReuseService
     /** Reuse never replaces or duplicates a class the section already has this semester. */
     private function checkOccupancy(Collection $rows, array $sectionMap, Collection $targetSections, Semester $semester, array &$issues): void
     {
-        $targetIds = array_values(array_filter($sectionMap));
+        $targetIds = $targetSections->keys()->all();
         if ($targetIds === []) {
             return;
         }
-        $existing = Schedule::query()
+        $coursesBySection = $rows->groupBy(fn (array $row) => $sectionMap[(int) $row['snapshot']['section_id']] ?? '')
+            ->map(fn (Collection $meetings) => array_fill_keys($meetings->pluck('snapshot.course_id')->filter()->all(), true));
+        $existing = Schedule::query()->without('split')
             ->where('semester_id', $semester->id)
             ->whereIn('section_id', $targetIds)
-            ->whereIn('course_id', $rows->pluck('snapshot.course_id')->filter()->unique())
             ->with('course:id,course_code')
-            ->get(['id', 'section_id', 'course_id']);
+            ->get(['id', 'section_id', 'course_id', 'status']);
 
-        foreach ($existing->unique(fn (Schedule $schedule) => $schedule->section_id.':'.$schedule->course_id) as $schedule) {
+        $locked = $existing->whereNotIn('status', Schedule::PLOTTING_EDITABLE_STATUSES)->pluck('section_id')
+            ->merge(ScheduleSubmission::claimingSections((int) $semester->id, $targetIds)->pluck('membership.section_id'))
+            ->unique();
+        foreach ($locked as $sectionId) {
+            $sectionName = $targetSections->get($sectionId)->section_name;
+            $issues[] = ['check' => 'workflow', 'code' => 'section_locked', 'message' => "Section {$sectionName} is locked by its current approval stage in the destination semester."];
+        }
+
+        $duplicates = $existing->filter(fn (Schedule $schedule): bool => isset($coursesBySection->get($schedule->section_id)[$schedule->course_id]));
+        foreach ($duplicates->unique(fn (Schedule $schedule) => $schedule->section_id.':'.$schedule->course_id) as $schedule) {
             $sectionName = $targetSections->get($schedule->section_id)?->section_name ?? "#{$schedule->section_id}";
             $courseCode = $schedule->course?->course_code ?? 'This course';
             $issues[] = [
@@ -505,14 +530,20 @@ final class ScheduleReuseService
             $issues[] = ['check' => $this->checkFor((string) ($violation['rule'] ?? 'conflict')), 'message' => $describe($violation)];
         }
 
+        $siblings = collect($operations)->groupBy(fn (array $row): string => $row['section_id'].':'.$row['course_id'], preserveKeys: true);
+        $delegatedRefusals = [];
         foreach ($operations as $index => $operation) {
-            if (($refusal = $this->delegatedCourses->refusal(
-                (int) $operation['course_id'], (int) $operation['department_id'], (int) $semester->id,
-                isset($operation['program_id']) ? (int) $operation['program_id'] : null,
-            )) !== null) {
+            $key = $operation['program_id'].':'.$operation['course_id'];
+            if (! array_key_exists($key, $delegatedRefusals)) {
+                $delegatedRefusals[$key] = $this->delegatedCourses->refusal(
+                    $operation['course_id'], $operation['department_id'], (int) $semester->id, (int) $operation['program_id'],
+                );
+            }
+            if (($refusal = $delegatedRefusals[$key]) !== null) {
                 $issues[] = ['check' => 'conflicts', 'message' => "{$labels[$index]}: {$refusal}"];
             }
-            foreach ($this->ruleEngine->validate($operation + ['ignore_schedule_id' => []]) as $violation) {
+            $otherMeetings = $siblings->get($operation['section_id'].':'.$operation['course_id'])->except($index)->values()->all();
+            foreach ($this->ruleEngine->validate($operation, $otherMeetings) as $violation) {
                 $issues[] = ['check' => $this->checkFor((string) ($violation['rule'] ?? '')), 'message' => "{$labels[$index]}: {$violation['message']}"];
             }
         }

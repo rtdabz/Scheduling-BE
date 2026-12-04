@@ -10,6 +10,7 @@ use App\Models\Curriculum;
 use App\Models\Semester;
 use App\Services\Curriculum\CurriculumCourseHours;
 use App\Services\Curriculum\CurriculumImportSettings;
+use App\Services\Scheduling\Schedule\ApprovedCourseProtection;
 use App\Services\Scheduling\Schedule\ProgramCourseVisibility;
 use App\Services\Scheduling\Schedule\ScheduleAuthorizationService;
 use App\Services\Scheduling\Submission\RevisionChangeRecorder;
@@ -263,13 +264,20 @@ class CoursesController extends Controller
             return response()->json(['message' => ScheduleAuthorizationService::PROGRAM_HEAD_MANAGED_MESSAGE], 403);
         }
 
-        $original = $course->getAttributes();
-        $course->update($validated);
-        $this->revisionChanges->recordCourseChanged($original, $course, $request->user()?->id);
-        if ($course->wasChanged(['lecture_hours', 'lab_hours'])) {
-            // Placements keep their hours per unit; their weekly minutes follow the new units.
-            CurriculumCourseHours::recalculateForCourse($course);
-        }
+        $course = DB::transaction(function () use ($request, $course, $validated): Course {
+            Semester::lockPeriods();
+            $course = Course::query()->lockForUpdate()->findOrFail($course->id);
+            app(ApprovedCourseProtection::class)->assertCanUpdate($course, $validated);
+            $original = $course->getAttributes();
+            $course->update($validated);
+            $this->revisionChanges->recordCourseChanged($original, $course, $request->user()?->id);
+            if ($course->wasChanged(['lecture_hours', 'lab_hours'])) {
+                // Placements keep their hours per unit; their weekly minutes follow the new units.
+                CurriculumCourseHours::recalculateForCourse($course);
+            }
+
+            return $course;
+        }, 3);
         ApiCache::forgetGroups(['courses.index', 'initial.data', 'curriculum.index']);
 
         return response()->json($course->load(['department', 'program']));

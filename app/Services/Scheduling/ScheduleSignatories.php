@@ -4,6 +4,7 @@ namespace App\Services\Scheduling;
 
 use App\Models\InstitutionSetting;
 use App\Models\Schedule;
+use App\Models\ScheduleAmendment;
 use App\Models\ScheduleSubmission;
 use App\Models\User;
 use App\Support\ActorIdentity;
@@ -57,7 +58,7 @@ class ScheduleSignatories
      *
      * @param  list<'reviewed'|'recommended'|'approved'>  $slots
      */
-    public function stamp(ScheduleSubmission $submission, array $slots, ?User $actor, bool $freeze, ?CarbonInterface $at = null): array
+    public function stamp(ScheduleSubmission|ScheduleAmendment $submission, array $slots, ?User $actor, bool $freeze, ?CarbonInterface $at = null): array
     {
         $at ??= now();
         $signatories = $this->refreshed($this->stored($submission), (int) $submission->department_id);
@@ -111,14 +112,14 @@ class ScheduleSignatories
      * The stored snapshot. Missing historical names cannot be reconstructed from today's officials.
      * Open legacy submissions can still follow the current officials until their workflow closes.
      */
-    public function stored(ScheduleSubmission $submission): array
+    public function stored(ScheduleSubmission|ScheduleAmendment $submission): array
     {
         $stored = $submission->signatories;
         if (is_array($stored) && array_key_exists('prepared', $stored)) {
             return $stored + ['reviewed' => null, 'recommended' => null, 'approved' => null, 'frozen' => false];
         }
 
-        if ($this->isClosed($submission)) {
+        if ($submission instanceof ScheduleAmendment || $this->isClosed($submission)) {
             return ['prepared' => [], 'reviewed' => null, 'recommended' => null, 'approved' => null, 'frozen' => true];
         }
 
@@ -156,7 +157,8 @@ class ScheduleSignatories
     public function attachToSchedules(iterable $schedules): array
     {
         $signed = collect($schedules)->reject(
-            static fn (Schedule $schedule): bool => in_array($schedule->status, self::UNSIGNED_SCHEDULE_STATUSES, true),
+            static fn (Schedule $schedule): bool => $schedule->schedule_amendment_id !== null
+                || in_array($schedule->status, self::UNSIGNED_SCHEDULE_STATUSES, true),
         );
         $latest = [];
         foreach ($signed->groupBy(static fn (Schedule $schedule): int => (int) $schedule->semester_id) as $semesterId => $rows) {
@@ -183,6 +185,24 @@ class ScheduleSignatories
             }
             $schedule->setAttribute('signatories_submission_id', (int) $submission->id);
             $resolved[(int) $submission->id] ??= $this->resolve($submission);
+        }
+
+        return $resolved + $this->attachAmendmentSignatories($schedules);
+    }
+
+    public function attachAmendmentSignatories(iterable $schedules): array
+    {
+        $rows = collect($schedules)->whereNotNull('schedule_amendment_id');
+        $amendments = ScheduleAmendment::query()->whereKey($rows->pluck('schedule_amendment_id')->unique()->all())->get()->keyBy('id');
+        $resolved = [];
+        foreach ($rows as $schedule) {
+            $amendment = $amendments->get($schedule->schedule_amendment_id);
+            if ($amendment !== null) {
+                // Amendment IDs use a separate namespace in the signature lookup.
+                $key = -(int) $amendment->id;
+                $schedule->setAttribute('signatories_submission_id', $key);
+                $resolved[$key] = $this->stored($amendment);
+            }
         }
 
         return $resolved;
