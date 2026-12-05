@@ -22,6 +22,7 @@ All routes require the existing authenticated/active-account middleware.
 |---|---|
 | GET /api/room-recovery | schedule.view; current schedule/program read scope restricted to the reader's owning department |
 | POST /api/rooms/{room}/close | schedule.view plus existing VPAA role restriction; reason required |
+| GET /api/room-recovery/rooms/{room}/occupancy | schedule.view and schedule.update; room must be reachable in the requested semester; bookings outside the viewer’s schedule scope are shown as anonymous occupied times |
 | POST /api/room-recovery/preview | schedule.update; explicit persisted ownership and program checks; at most 30 selected meetings |
 | POST /api/room-recovery/plans/{plan}/submit (or /apply compatibility alias) | schedule.update; creator-owned stored plan; the Secretary or Director submits complete groups for Dean then VPAA approval |
 | POST /api/room-recovery/plans/{plan}/approve or /reject | Department Dean plus schedule.approve_dean forwards to VPAA; VPAA plus schedule.approve_vpaa applies after Dean approval; either stage may reject with a reason |
@@ -36,6 +37,7 @@ The default recovery response scopes schedules, cases, counts, and transfers to 
 
 - Reuses SchedulingSnapshotRepository with all unchanged occupancy retained, AvailableSlotFinder, PlacementGroupValidator, BatchConflictValidator, and final RuleEngine validation.
 - Uses bounded group candidate enumeration and constrained-first batch search. Partial recovery and search-limit results are explicit; no result is not proof of impossibility.
+- When time changes are enabled, slot discovery evaluates only compatible destination rooms. The same booking, access, instructor, and linked-meeting rules apply before a proposal is saved.
 - Keeps course, instructor, ownership, duration, delivery, and group requirements. Laboratory and borrowing restrictions remain hard rules. No new capacity/equipment schema is implied.
 - Preview does not reserve destinations or modify schedules. Only exact selected group rows are ignored/replaced during validation.
 - Closure and room-request mutations acquire sorted semester scheduling locks before their transactions. Closure checks period eligibility under the same semester row locks as activation. Submission and approval lock the semester, plan, department, source/destination rooms and schedule rows before fresh validation; only approval writes schedules.

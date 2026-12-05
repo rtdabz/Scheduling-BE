@@ -596,6 +596,129 @@ class ScheduleAmendmentTest extends TestCase
         ]))->assertCreated()->assertJsonPath('meetings.0.preferred_pattern', 'consecutive:3');
     }
 
+    public function test_vpaa_modification_preserves_assignments_and_records_both_versions(): void
+    {
+        $f = $this->fixture();
+        $submission = $this->approveOriginal($f);
+        $meeting = $f['meeting']->refresh();
+        $room = Rooms::create(['room_code' => 'IT 202', 'room_type' => 'lecture', 'status' => 'available', 'department_id' => $f['department']->id]);
+        $base = "/api/schedule-submissions/{$submission->id}/modification";
+        $period = ['expected_active_semester_id' => $f['semester']->id];
+
+        foreach (['secretary', 'dean'] as $role) {
+            $this->actingAs($f[$role])->postJson($base, $period)->assertForbidden();
+        }
+        $start = $this->actingAs($f['vpaa'])->postJson($base, $period)->assertCreated()
+            ->assertJsonPath('data.schedules.0.id', $meeting->id)->assertJsonPath('data.schedules.0.day', 'Monday');
+        $draft = $base.'/'.$start->json('data.id');
+        $placement = ['id' => $meeting->id, 'day' => 'Tuesday', 'start_time' => '09:00', 'room_id' => $room->id];
+        $this->patchJson($draft, $period + ['revision' => 0, 'meeting' => $placement + ['faculty_id' => null]])
+            ->assertUnprocessable()->assertJsonValidationErrors('meeting');
+        $this->patchJson($draft, $period + ['revision' => 0, 'meeting' => $placement])->assertOk()
+            ->assertJsonPath('data.revision', 1)->assertJsonPath("data.placements.{$meeting->id}.end_time", '10:00:00');
+        $this->assertSame('Monday', $meeting->refresh()->day);
+        foreach (['secretary', 'dean'] as $role) {
+            $this->actingAs($f[$role])->getJson('/api/initial-data')->assertOk()->assertJsonPath('schedules.0.day', 'Monday');
+        }
+        $this->actingAs($f['vpaa']);
+
+        $confirmation = $period + ['reason' => 'Move to available classroom.', 'confirmed' => true];
+        $this->postJson("{$draft}/confirm", $confirmation + ['revision' => 0])->assertConflict();
+        $this->postJson("{$draft}/confirm", $period + ['revision' => 1, 'confirmed' => true])->assertUnprocessable();
+        $id = $this->postJson("{$draft}/confirm", $confirmation + ['revision' => 1])->assertOk()->json('data.history_version_id');
+        $this->postJson("{$draft}/confirm", $confirmation + ['revision' => 1])->assertConflict();
+
+        $this->assertDatabaseCount('schedules', 1);
+        $this->assertDatabaseCount('schedule_submissions', 1);
+        $this->assertDatabaseCount('schedule_modification_drafts', 0);
+        $this->assertSame('approved', $submission->refresh()->status);
+        $this->assertSame('finalized', $meeting->refresh()->status);
+        $this->assertEquals($f['instructor']->id, $meeting->faculty_id);
+        $this->assertEquals($room->id, $meeting->room_id);
+        $this->assertSame('Tuesday', $meeting->day);
+        $this->getJson("/api/schedule-submissions/{$submission->id}/review-package?stage=approved")->assertOk()
+            ->assertJsonPath('data.schedules.0.day', 'Tuesday');
+        $this->getJson('/api/schedule-history?type=approved')->assertOk()
+            ->assertJsonPath('data.0.action', 'schedule_modified_by_vpaa')
+            ->assertJsonPath('data.1.action', 'schedule_approved_by_vpaa');
+        $this->getJson("/api/schedule-history/{$id}")->assertOk()->assertJsonPath('data.modification_reason', $confirmation['reason'])
+            ->assertJsonPath('data.actor.name', $f['vpaa']->name)->assertJsonPath('data.snapshots.0.snapshot.day', 'Tuesday');
+        $this->getJson("/api/schedule-history/{$id}?placement_version=before")->assertOk()
+            ->assertJsonPath('data.snapshots.0.snapshot.day', 'Monday')
+            ->assertJsonPath('data.snapshots.0.room_name', $f['room']->room_code);
+        $this->getJson("/api/schedule-history/{$id}/export")->assertOk();
+        $department = $f['department']->id;
+        $this->getJson("/api/reports/departments/{$department}?semester_id=active")
+            ->assertOk()->assertJsonPath('schedules.0.day', 'Tuesday')->assertJsonPath('schedules.0.room_id', $room->id);
+        foreach (['secretary', 'dean'] as $role) {
+            $this->actingAs($f[$role])->getJson('/api/initial-data')->assertOk()->assertJsonPath('schedules.0.day', 'Tuesday');
+        }
+    }
+
+    public function test_modification_keeps_approved_course_addition_meetings_linked(): void
+    {
+        $f = $this->fixture();
+        $submission = $this->approveOriginal($f);
+        $this->attach($f, $f['new']);
+        $input = $this->proposal($f);
+        $first = array_replace($input['meetings'][0], ['end_time' => '10:30', 'meeting_type' => 'lecture']);
+        $addition = $this->postJson("/api/sections/{$f['section']->id}/schedule-amendments", array_replace($input, [
+            'meeting_format' => 'split', 'meetings' => [$first, array_replace($first, ['day' => 'Wednesday'])],
+        ]))->assertCreated()->json('id');
+        $this->actingAs($f['dean'])->postJson("/api/schedule-amendments/{$addition}/dean", ['decision' => 'approve'])->assertOk();
+        $this->actingAs($f['vpaa'])->postJson("/api/schedule-amendments/{$addition}/vpaa", ['decision' => 'approve'])->assertOk();
+        [$monday, $wednesday] = Schedule::where('schedule_amendment_id', $addition)->orderBy('id')->get()->all();
+
+        $base = "/api/schedule-submissions/{$submission->id}/modification";
+        $period = ['expected_active_semester_id' => $f['semester']->id];
+        $draft = $base.'/'.$this->postJson($base, $period)->assertCreated()->json('data.id');
+        $meeting = ['id' => $monday->id, 'day' => 'Monday', 'start_time' => '11:00', 'room_id' => $f['room']->id];
+        $this->patchJson($draft, $period + ['revision' => 0, 'meeting' => array_replace($meeting, ['day' => 'Tuesday'])])->assertUnprocessable();
+        $this->patchJson($draft, $period + ['revision' => 0, 'meeting' => $meeting])->assertOk()
+            ->assertJsonPath("data.placements.{$wednesday->id}.start_time", '11:00:00');
+        $this->postJson("{$draft}/confirm", $period + ['revision' => 1, 'reason' => 'Move both split classes', 'confirmed' => true])->assertOk();
+        $this->assertSame($monday->split_group_id, $monday->refresh()->split_group_id);
+        $this->getJson("/api/schedule-amendments/{$addition}/review-package")->assertOk()
+            ->assertJsonPath('data.schedules.0.id', $monday->id)->assertJsonPath('data.schedules.0.start_time', '11:00:00')
+            ->assertJsonPath('data.schedules.1.id', $wednesday->id)->assertJsonPath('data.schedules.1.start_time', '11:00:00');
+    }
+
+    public function test_modification_rechecks_conflicts_and_never_publishes_stale_or_discarded_drafts(): void
+    {
+        $f = $this->fixture();
+        $submission = $this->approveOriginal($f);
+        $base = "/api/schedule-submissions/{$submission->id}/modification";
+        $period = ['expected_active_semester_id' => $f['semester']->id];
+        $draft = $base.'/'.$this->actingAs($f['vpaa'])->postJson($base, $period)->assertCreated()->json('data.id');
+        $move = $period + ['revision' => 0, 'meeting' => [
+            'id' => $f['meeting']->id, 'day' => 'Tuesday', 'start_time' => '09:00', 'room_id' => $f['room']->id,
+        ]];
+
+        $blocker = Schedule::create(array_replace($this->row($f, $f['new']), [
+            'day' => 'Tuesday', 'start_time' => '09:00', 'end_time' => '10:00', 'status' => 'draft',
+        ]));
+        $this->patchJson($draft, $move)->assertUnprocessable()->assertJsonStructure(['violations']);
+        $blocker->deletePermanently();
+        $this->patchJson($draft, $move)->assertOk()->assertJsonPath('data.revision', 1);
+
+        $confirmation = $period + ['revision' => 1, 'reason' => 'Timetable adjustment', 'confirmed' => true];
+        $f['room']->update(['status' => 'not available']);
+        $this->postJson("{$draft}/confirm", $confirmation)->assertUnprocessable();
+        $f['room']->update(['status' => 'available']);
+        $f['vpaa']->update(['is_active' => false]);
+        $replacement = User::factory()->create(['role' => 'vpaa']);
+        $this->actingAs($replacement)->postJson("{$draft}/confirm", $confirmation)->assertConflict();
+        $replacement->update(['is_active' => false]);
+        $f['vpaa']->update(['is_active' => true]);
+        $this->actingAs($f['vpaa']);
+        $f['meeting']->update(['start_time' => '08:30', 'end_time' => '09:30']);
+        $this->postJson("{$draft}/confirm", $confirmation)->assertConflict();
+        $this->deleteJson($draft)->assertNoContent();
+        $this->postJson("{$draft}/confirm", $confirmation)->assertConflict();
+        $this->assertSame('Monday', $f['meeting']->refresh()->day);
+        $this->assertDatabaseMissing('scheduling_audit_logs', ['action' => 'schedule_modified_by_vpaa']);
+    }
+
     private function fixture(): array
     {
         $department = Departments::create(['department_name' => 'Information Technology', 'department_code' => 'CIT']);

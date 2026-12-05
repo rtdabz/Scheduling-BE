@@ -16,7 +16,7 @@ use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\DB;
 
 /**
- * All-or-nothing import of a reviewed draft into a new, deactivated curriculum.
+ * All-or-nothing import of a reviewed draft into a new active curriculum.
  */
 final class CurriculumImportService
 {
@@ -46,7 +46,12 @@ final class CurriculumImportService
 
         for ($attempt = 1; ; $attempt++) {
             try {
-                $summary = DB::transaction(fn (): array => $this->write($payload, $payloadHash, $department, $user));
+                $result = DB::transaction(function () use ($payload, $payloadHash, $department, $user): array {
+                    $locked = Departments::query()->lockForUpdate()->findOrFail($department->id);
+                    // A same-key commit may have finished while this request waited for the department lock.
+                    return $this->replay($locked, (string) $payload['request_key'], $payloadHash)
+                        ?? ['status' => 201, 'body' => $this->write($payload, $payloadHash, $locked, $user) + ['replayed' => false]];
+                });
 
                 break;
             } catch (QueryException $exception) {
@@ -67,10 +72,12 @@ final class CurriculumImportService
             }
         }
 
-        Course::syncPlacementFromCurricula(array_column($summary['rows'], 'course_id'));
-        ApiCache::forgetGroups(['curriculum.index', 'courses.index', 'initial.data']);
+        if ($result['status'] === 201) {
+            Course::syncPlacementFromCurricula(array_column($result['body']['rows'], 'course_id'));
+            ApiCache::forgetGroups(['curriculum.index', 'courses.index', 'initial.data']);
+        }
 
-        return ['status' => 201, 'body' => $summary + ['replayed' => false]];
+        return $result;
     }
 
     /** @param  array<string, mixed>  $payload */
@@ -78,6 +85,7 @@ final class CurriculumImportService
     {
         unset($payload['request_key'], $payload['fingerprint'], $payload['expected_settings_revision']);
 
+        // Replay compares the submitted draft using the same hash as historical imports.
         return CurriculumImportValidator::fingerprint($payload, 0, []);
     }
 
@@ -103,9 +111,8 @@ final class CurriculumImportService
      * @param  array<string, mixed>  $payload
      * @return array<string, mixed>
      */
-    private function write(array $payload, string $payloadHash, Departments $department, User $user): array
+    private function write(array $payload, string $payloadHash, Departments $locked, User $user): array
     {
-        $locked = Departments::query()->lockForUpdate()->findOrFail($department->id);
         if ((int) $locked->curriculum_import_settings_revision !== (int) $payload['expected_settings_revision']) {
             throw new CurriculumImportConflict('Import settings changed after this draft was validated. Validate the draft again before importing.');
         }
@@ -115,7 +122,13 @@ final class CurriculumImportService
             throw new CurriculumImportInvalid($validation);
         }
         if (! hash_equals($validation['fingerprint'], (string) $payload['fingerprint'])) {
-            throw new CurriculumImportConflict('The draft or the course catalog changed after validation. Validate the draft again before importing.');
+            throw new CurriculumImportConflict('The reviewed import outcome changed after validation. Validate the draft again before importing.');
+        }
+
+        // The course archive action locks the same rows before checking for active curricula.
+        $reusedIds = collect($validation['rows'])->where('catalog.action', 'reuse')->pluck('catalog.course_id')->unique()->all();
+        if ($reusedIds !== [] && Course::query()->whereKey($reusedIds)->orderBy('id')->lockForUpdate()->pluck('id')->count() !== count($reusedIds)) {
+            throw new CurriculumImportConflict('A course was archived after validation. Validate the draft again before importing.');
         }
 
         $metadata = $validation['metadata'];
@@ -134,7 +147,7 @@ final class CurriculumImportService
             'department_id' => $locked->id,
             'program_id' => $metadata['program_id'],
             'effective_school_year' => $metadata['effective_school_year'],
-            'status' => 'deactivated',
+            'status' => $metadata['status'],
             'description' => $metadata['description'],
         ]);
 

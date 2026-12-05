@@ -101,6 +101,10 @@ class ScheduleHistoryController extends Controller
             return response()->json(['message' => 'Only VPAA-approved schedules you can view are available.'], 404);
         }
 
+        $before = $request->validate(['placement_version' => 'sometimes|in:before'])['placement_version'] ?? null;
+        abort_if($before && $entry->action !== ApprovedScheduleHistory::VPAA_MODIFIED, 404);
+        $previousRooms = $before ? collect($entry->change_summary['placement_changes'] ?? [])->keyBy('schedule_id') : collect();
+
         $items = $entry->items;
         $rows = ApprovedScheduleHistory::rows($entry);
         $signatures = app(ArchiveSignatories::class)->resolve($entry, $rows);
@@ -122,9 +126,12 @@ class ScheduleHistoryController extends Controller
 
         return response()->json(['data' => [
             ...$this->summary($entry, $items->count(), $sectionIds->count(), $first?->original_schedule_id, $first ? $this->snapshotOf($first) : null, data_get($first?->snapshot_metadata, 'section_name')),
-            'snapshots' => $items->map(function ($item) use ($logoByCode, $versionLogo, $signatures) {
+            'snapshots' => $items->map(function ($item) use ($logoByCode, $versionLogo, $signatures, $before, $previousRooms) {
                 $metadata = $item->snapshot_metadata ?? [];
-                $snapshot = $this->snapshotOf($item);
+                $snapshot = $before ? $item->before_snapshot : $this->snapshotOf($item);
+                if ($previousRooms->has($item->original_schedule_id)) {
+                    $metadata['room_name'] = data_get($previousRooms->get($item->original_schedule_id), 'before.room_name');
+                }
                 $evidence = $signatures->get($item->id);
                 if ($evidence['status'] === 'recovered_from_approval') {
                     $snapshot['signatories'] = $evidence['signatories'];
@@ -155,9 +162,10 @@ class ScheduleHistoryController extends Controller
                     ],
                 ];
             })->values()->all(),
+            'placement_version' => $before,
             // Current accounts, used only when the entry has no recorded `signatories`.
             'users' => $users->values()->all(),
-            'can_reuse' => $user?->hasCapability('schedule.create') === true
+            'can_reuse' => ! $before && $user?->hasCapability('schedule.create') === true
                 && app(ScheduleAuthorizationService::class)->programOperationRowsWritable($request, $rows->pluck('snapshot')->all(), (int) $entry->department_id),
         ]]);
     }
@@ -186,6 +194,9 @@ class ScheduleHistoryController extends Controller
             'course_id' => data_get($firstSnapshot, 'course_id'),
             'department_id' => $version->department_id,
             'action' => $version->action,
+            'modification_reason' => $version->action === ApprovedScheduleHistory::VPAA_MODIFIED ? $version->reason : null,
+            'placement_changes' => $version->action === ApprovedScheduleHistory::VPAA_MODIFIED && $version->relationLoaded('items')
+                ? ($metadata['placement_changes'] ?? []) : [],
             'schedule_amendment_id' => $metadata['schedule_amendment_id'] ?? null,
             'original_submission_id' => $metadata['original_submission_id'] ?? null,
             'original_approvals' => $metadata['original_approvals'] ?? [],

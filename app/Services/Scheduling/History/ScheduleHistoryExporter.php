@@ -67,7 +67,14 @@ final class ScheduleHistoryExporter
             'schedule' => [
                 'history_entry_id' => (int) $version->id,
                 'event' => $version->action,
-                'event_label' => $version->action === ApprovedScheduleHistory::VPAA_APPROVED ? 'Approved by VPAA' : 'Semester snapshot',
+                'event_label' => match ($version->action) {
+                    ApprovedScheduleHistory::VPAA_APPROVED => 'Approved by VPAA',
+                    ApprovedScheduleHistory::VPAA_MODIFIED => 'Modified by VPAA',
+                    default => 'Semester snapshot',
+                },
+                'version_type' => 'historical_snapshot',
+                'modification_reason' => $version->action === ApprovedScheduleHistory::VPAA_MODIFIED ? $version->reason : null,
+                'placement_changes' => $version->change_summary['placement_changes'] ?? [],
                 'recorded_at' => $version->created_at?->toIso8601String(),
                 'reuse_source_version_ids' => $version->change_summary['reuse_source_version_ids'] ?? [],
                 'original_schedule_ids' => $rows->pluck('original_schedule_id')->filter()->values()->all(),

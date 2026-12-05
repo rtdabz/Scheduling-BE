@@ -367,8 +367,7 @@ final class RoomRecoveryService
             $candidateLimitReached = $candidateLimitReached || $groupBudget <= 0;
             if ($candidates === []) {
                 $unresolved[] = ['schedule_ids' => $rows->pluck('id')->all(), 'reason_code' => 'no_suitable_room',
-                    'reason' => 'No suitable replacement was verified within the search limit. Check room type, access, instructor availability and existing bookings.'
-                        .($allowTime ? '' : ' You can also allow day and time changes.')];
+                    'reason' => 'No suitable replacement was verified within the search limit. Check room type, access, instructor availability and existing bookings.'];
             } else {
                 $options[$key] = ['before' => $rows->map->toArray()->all(), 'candidates' => $candidates];
             }
@@ -519,13 +518,11 @@ final class RoomRecoveryService
                 $duration = SchedulingPolicy::timeToMinutes($row['end_time']) - SchedulingPolicy::timeToMinutes($row['start_time']);
                 $found = $this->slots->find($snapshot, $row['section_id'], $row['course_id'], intdiv($duration, SchedulingPolicy::SLOT_MINUTES),
                     modes: ['on-site'], tentativeSchedules: $kept, ignoreScheduleIds: $ignore,
-                    meetingType: $row['meeting_type'], searchFromDay: $row['day'], rowTemplate: $template);
+                    meetingType: $row['meeting_type'], searchFromDay: $row['day'], rowTemplate: $template,
+                    allowedRoomIds: array_column($choices[$index], 'room_id'));
                 foreach ($this->slotsAcrossDays($found['slots']) as $slot) {
                     if ($budget <= 0 || count($results) >= 20 || microtime(true) > $deadline) {
                         break;
-                    }
-                    if ($destinations !== [] && ! in_array($slot['room_id'], $destinations, true)) {
-                        continue;
                     }
                     $candidate = $original;
                     $candidate[$index] = [...$row, ...array_intersect_key($slot, array_flip(['day', 'start_time', 'end_time', 'room_id']))];
@@ -585,13 +582,11 @@ final class RoomRecoveryService
             $row = $original[0];
             $duration = SchedulingPolicy::timeToMinutes($row['end_time']) - SchedulingPolicy::timeToMinutes($row['start_time']);
             $found = $this->slots->find($snapshot, $row['section_id'], $row['course_id'], intdiv($duration, SchedulingPolicy::SLOT_MINUTES),
-                modes: ['on-site'], ignoreScheduleIds: $ignore, meetingType: $row['meeting_type'], searchFromDay: $row['day'], rowTemplate: $row);
+                modes: ['on-site'], ignoreScheduleIds: $ignore, meetingType: $row['meeting_type'], searchFromDay: $row['day'], rowTemplate: $row,
+                allowedRoomIds: array_column($choices[0], 'room_id'));
             foreach ($this->slotsAcrossDays($found['slots']) as $slot) {
                 if ($budget <= 0 || count($results) >= 20 || microtime(true) > $deadline) {
                     break;
-                }
-                if ($destinations !== [] && ! in_array($slot['room_id'], $destinations, true)) {
-                    continue;
                 }
                 $budget--;
                 $candidate = [...$row, ...array_intersect_key($slot, array_flip(['day', 'start_time', 'end_time', 'room_id']))];

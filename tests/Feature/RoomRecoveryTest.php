@@ -468,6 +468,9 @@ class RoomRecoveryTest extends TestCase
         $this->close($f);
         $this->actingAs($f['user'])->getJson('/api/room-recovery?include_schedules=1&semester_id='.$f['semester']->id)
             ->assertOk()
+            ->assertJsonPath('rooms.1.id', $f['replacement']->id)
+            ->assertJsonPath('rooms.1.department_id', $f['department']->id)
+            ->assertJsonPath('schedules.0.department_id', $f['department']->id)
             ->assertJsonPath('schedules.0.needs_attention', true)
             ->assertJsonPath('schedules.0.attention_reason', 'Temporarily online: room unavailable')
             ->assertJsonPath('schedules.0.temporarily_online', true)
@@ -947,6 +950,37 @@ class RoomRecoveryTest extends TestCase
         $this->assertDatabaseCount('schedules', 2);
     }
 
+    public function test_destination_occupancy_masks_other_programs_bookings_and_respects_room_scope(): void
+    {
+        $f = $this->fixture();
+        $sibling = Program::create(['department_id' => $f['department']->id, 'code' => 'SIB', 'name' => 'Sibling Program']);
+        $siblingSection = $f['section']->replicate()->fill(['program_id' => $sibling->id, 'section_name' => 'SIB-1']);
+        $siblingSection->save();
+        $f['replacement']->forceFill(['home_program_id' => $f['program']->id])->save();
+        $f['room']->forceFill(['home_program_id' => $sibling->id])->save();
+        $f['row']->update(['room_id' => $f['replacement']->id]);
+
+        $booking = $f['row']->replicate()->fill([
+            'program_id' => $sibling->id, 'section_id' => $siblingSection->id,
+            'day' => 'Tuesday', 'status' => 'draft',
+        ]);
+        $booking->save();
+
+        $head = $this->grantCapabilities(User::factory()->create([
+            'role' => 'program_head', 'department_id' => $f['department']->id, 'program_id' => $f['program']->id,
+        ]));
+        $occupancyUrl = fn (Rooms $room): string => '/api/room-recovery/rooms/'.$room->id.'/occupancy?semester_id='.$f['semester']->id;
+
+        $this->actingAs($head)->getJson($occupancyUrl($f['replacement']))->assertOk()->assertExactJson([
+            ['id' => $f['row']->id, 'label' => 'REC101 REC-1', 'day' => 'Monday',
+                'start_time' => $f['row']->fresh()->start_time, 'end_time' => $f['row']->fresh()->end_time],
+            ['id' => null, 'label' => 'Occupied', 'day' => 'Tuesday',
+                'start_time' => $booking->fresh()->start_time, 'end_time' => $booking->fresh()->end_time],
+        ]);
+        $this->getJson($occupancyUrl($f['room']))->assertNotFound();
+        $this->actingAs($f['dean'])->getJson($occupancyUrl($f['replacement']))->assertForbidden();
+    }
+
     public function test_laboratory_is_not_replaced_by_a_lecture_room(): void
     {
         $f = $this->fixture();
@@ -962,9 +996,15 @@ class RoomRecoveryTest extends TestCase
     public function test_new_room_exploration_does_not_write_schedules(): void
     {
         $f = $this->fixture();
+        $chosen = Rooms::create(['room_code' => 'R3', 'room_type' => 'lecture', 'status' => 'available', 'department_id' => $f['department']->id]);
         $before = $f['row']->fresh()->getAttributes();
-        $plan = $this->preview($f, ['destination_room_ids' => [$f['replacement']->id]]);
+        $plan = $this->preview($f, ['destination_room_ids' => [$chosen->id], 'allow_time_changes' => false]);
         $this->assertCount(1, $plan['groups']);
+        $proposal = $plan['groups'][0]['after'][0];
+        $this->assertSame($chosen->id, $proposal['room_id']);
+        $this->assertSame($before['day'], $proposal['day']);
+        $this->assertSame($before['start_time'], $proposal['start_time']);
+        $this->assertSame($before['end_time'], $proposal['end_time']);
         $this->assertEquals($before, $f['row']->fresh()->getAttributes());
         $this->assertReviewedHistoryCount(0);
     }

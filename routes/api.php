@@ -34,6 +34,7 @@ use App\Http\Controllers\Rooms\RoomsController;
 use App\Http\Controllers\Scheduling\DepartmentScheduleController;
 use App\Http\Controllers\Scheduling\InitialDataController;
 use App\Http\Controllers\Scheduling\ScheduleAmendmentController;
+use App\Http\Controllers\Scheduling\ScheduleModificationController;
 use App\Http\Controllers\Scheduling\ScheduleConflictController;
 use App\Http\Controllers\Scheduling\ScheduleController;
 use App\Http\Controllers\Scheduling\ScheduleHistoryController;
@@ -122,6 +123,8 @@ Route::middleware(['auth:sanctum', 'active'])->group(function () {
     Route::middleware(['capability:schedule.create', 'throttle:30,1'])->post('/schedule-history/{version}/reuse/preview', [ScheduleHistoryController::class, 'previewReuse'])->whereNumber('version');
     Route::middleware('capability:schedule.view')->get('room-recovery', [RoomRecoveryController::class, 'index']);
     Route::middleware('capability:schedule.view')->get('room-recovery/transfers', [RoomRecoveryController::class, 'transfers']);
+    Route::middleware(['capability:schedule.view', 'capability:schedule.update'])
+        ->get('room-recovery/rooms/{room}/occupancy', [RoomRecoveryController::class, 'occupancy'])->whereNumber('room');
     Route::middleware(['capability:schedule.update', 'throttle:10,1'])->group(function () {
         Route::post('room-recovery/preview', [RoomRecoveryController::class, 'preview']);
         // Program Heads reassign their own program's rooms; the office the programs without one
@@ -264,6 +267,12 @@ Route::middleware(['auth:sanctum', 'active'])->group(function () {
     });
 
     Route::middleware('capability:schedule.approve_vpaa')->group(function () {
+        Route::middleware('role:vpaa')->prefix('schedule-submissions/{submission}/modification')->where(['submission' => '[0-9]+'])->group(function () {
+            Route::post('/', [ScheduleModificationController::class, 'start']);
+            Route::patch('{draft}', [ScheduleModificationController::class, 'move'])->whereUuid('draft');
+            Route::post('{draft}/confirm', [ScheduleModificationController::class, 'confirm'])->whereUuid('draft');
+            Route::delete('{draft}', [ScheduleModificationController::class, 'discard'])->whereUuid('draft');
+        });
         Route::get('schedule-amendments/vpaa', [ScheduleAmendmentController::class, 'vpaaQueue']);
         Route::post('schedule-amendments/{amendment}/vpaa', [ScheduleAmendmentController::class, 'vpaaReview'])->whereNumber('amendment');
         Route::post('departments/{id}/approve-by-vpaa', [DepartmentScheduleController::class, 'approveByVpaa']);
@@ -319,11 +328,11 @@ Route::middleware(['auth:sanctum', 'active'])->group(function () {
 
     Route::middleware('role:vpaa')->group(function () {
         Route::post('faculties', [FacultyController::class, 'store']);
+        Route::match(['put', 'patch'], 'faculties/{faculty}', [FacultyController::class, 'update']);
         Route::delete('faculties/{faculty}', [FacultyController::class, 'destroy']);
     });
 
     Route::middleware('capability:schedule.assign_instructor')->group(function () {
-        Route::match(['put', 'patch'], 'faculties/{faculty}', [FacultyController::class, 'update']);
         Route::put('faculties/{faculty}/availabilities', [FacultyAvailabilityController::class, 'replace']);
     });
 

@@ -28,9 +28,7 @@ class CurriculumController extends Controller
     public function index(Request $request)
     {
         $query = Curriculum::with(['department', 'program'])
-            ->withCount('courses')
-            ->withCount(['sections as active_sections_count' => fn ($scope) => $scope->where('sections.status', 'active')])
-            ->withCount(['scheduledSections as scheduled_sections_count' => fn ($scope) => $scope->where('sections.status', 'active')]);
+            ->withCount(['courses', ...$this->sectionUsageCounts()]);
 
         if ($this->authorization->rejectsRequestedDepartment($request, $request->query('department_id'))) {
             return response()->json(['message' => 'You can only view curriculum for your department.'], 403);
@@ -97,8 +95,11 @@ class CurriculumController extends Controller
 
     private function rejectIfStillInUse(Curriculum $curriculum, string $targetStatus): ?\Illuminate\Http\JsonResponse
     {
-        $sections = $curriculum->scheduledSections()
-            ->where('sections.status', 'active')
+        $isDeactivation = $targetStatus === 'deactivated';
+        $usage = $isDeactivation
+            ? $curriculum->activeSemesterScheduledSections()
+            : $curriculum->scheduledSections()->where('sections.status', 'active');
+        $sections = $usage
             ->orderBy('year_level')
             ->orderBy('section_name')
             ->get(['id', 'section_name', 'year_level']);
@@ -107,22 +108,31 @@ class CurriculumController extends Controller
             return null;
         }
 
-        $verb = $targetStatus === 'archived' ? 'Archive' : 'Deactivate';
         $names = $sections->pluck('section_name')->take(5)->implode(', ');
         $overflow = $sections->count() > 5 ? sprintf(' and %d more', $sections->count() - 5) : '';
 
         return response()->json([
             'message' => sprintf(
-                'Cannot %s this curriculum: %d active section%s already ha%s a schedule plotted from it (%s%s). Archive or clear those schedules first.',
-                strtolower($verb),
+                'Cannot %s this curriculum. %d active section%s already ha%s a schedule plotted from it%s (%s%s).',
+                $isDeactivation ? 'deactivate' : 'archive',
                 $sections->count(),
                 $sections->count() === 1 ? '' : 's',
                 $sections->count() === 1 ? 's' : 've',
+                $isDeactivation ? ' in the active semester' : '',
                 $names,
                 $overflow,
             ),
             'blocking_sections' => $sections,
         ], 422);
+    }
+
+    private function sectionUsageCounts(): array
+    {
+        return [
+            'sections as active_sections_count' => fn ($scope) => $scope->where('sections.status', 'active'),
+            'scheduledSections as scheduled_sections_count' => fn ($scope) => $scope->where('sections.status', 'active'),
+            'activeSemesterScheduledSections',
+        ];
     }
 
     public function store(Request $request)
@@ -144,7 +154,7 @@ class CurriculumController extends Controller
         ];
 
         $validated = $request->validate($rules);
-        $validated['status'] = $validated['status'] ?? 'active';
+        $validated['status'] = 'active';
 
         $validated['department_id'] = $user->department_id;
         if ($user->role === 'program_head') {
@@ -173,9 +183,7 @@ class CurriculumController extends Controller
             || ! $this->authorization->curriculumBelongsToProgram($request, $curriculum->program_id)) {
             return response()->json(['message' => 'Forbidden.'], 403);
         }
-        $curriculum->loadCount('courses');
-        $curriculum->loadCount(['sections as active_sections_count' => fn ($scope) => $scope->where('sections.status', 'active')]);
-        $curriculum->loadCount(['scheduledSections as scheduled_sections_count' => fn ($scope) => $scope->where('sections.status', 'active')]);
+        $curriculum->loadCount(['courses', ...$this->sectionUsageCounts()]);
         $curriculum->load(['department', 'program']);
         $this->annotateAgainstSiblings($curriculum);
 
@@ -252,6 +260,9 @@ class CurriculumController extends Controller
         }
 
         $result = DB::transaction(function () use ($request, $curriculum, $validated) {
+            if (($validated['status'] ?? null) === 'deactivated') {
+                Semester::lockPeriods();
+            }
             $curriculum = Curriculum::query()->lockForUpdate()->findOrFail($curriculum->id);
             if (! $this->canAuthor($request, $curriculum)) {
                 return $this->authorRefusal($request, $curriculum);
@@ -277,7 +288,7 @@ class CurriculumController extends Controller
         if (! $result instanceof Curriculum) {
             return $result;
         }
-        $result->loadCount('courses');
+        $result->loadCount(['courses', ...$this->sectionUsageCounts()]);
 
         ApiCache::forgetGroups(['curriculum.index', 'courses.index', 'initial.data']);
 
@@ -357,6 +368,9 @@ class CurriculumController extends Controller
         ]);
 
         $result = DB::transaction(function () use ($request, $curriculum, $validated) {
+            if ($validated['status'] === 'deactivated') {
+                Semester::lockPeriods();
+            }
             $curriculum = Curriculum::query()->lockForUpdate()->findOrFail($curriculum->id);
             if (! $this->canAuthor($request, $curriculum)) {
                 return $this->authorRefusal($request, $curriculum);
@@ -377,7 +391,7 @@ class CurriculumController extends Controller
         if (! $result instanceof Curriculum) {
             return $result;
         }
-        $result->loadCount('courses');
+        $result->loadCount(['courses', ...$this->sectionUsageCounts()]);
 
         ApiCache::forgetGroups(['curriculum.index', 'courses.index', 'initial.data']);
 

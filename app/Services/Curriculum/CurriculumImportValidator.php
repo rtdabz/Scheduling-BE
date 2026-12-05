@@ -173,7 +173,7 @@ final class CurriculumImportValidator
 
         return [
             'valid' => $issues->blockingCount() === 0,
-            'fingerprint' => self::fingerprint($payload, (int) $department->curriculum_import_settings_revision, $catalogDecisions),
+            'fingerprint' => self::fingerprint($payload, (int) $department->curriculum_import_settings_revision, $catalogDecisions, $metadata['status']),
             'settings_revision' => (int) $department->curriculum_import_settings_revision,
             'settings' => [
                 'lecture_minutes_per_unit' => $lectureRate,
@@ -194,7 +194,7 @@ final class CurriculumImportValidator
      * @param  array<string, mixed>  $payload
      * @param  list<array{0: string, 1: string, 2: int|null}>  $catalogDecisions
      */
-    public static function fingerprint(array $payload, int $settingsRevision, array $catalogDecisions): string
+    public static function fingerprint(array $payload, int $settingsRevision, array $catalogDecisions, ?string $curriculumStatus = null): string
     {
         unset($payload['request_key'], $payload['fingerprint'], $payload['expected_settings_revision'], $payload['confirmed']);
 
@@ -202,6 +202,7 @@ final class CurriculumImportValidator
             'payload' => self::canonical($payload),
             'settings_revision' => $settingsRevision,
             'catalog' => $catalogDecisions,
+            ...($curriculumStatus === null ? [] : ['curriculum_status' => $curriculumStatus]),
         ], JSON_UNESCAPED_UNICODE | JSON_PRESERVE_ZERO_FRACTION));
     }
 
@@ -262,7 +263,7 @@ final class CurriculumImportValidator
             'cmo_series' => isset($metadata['cmo_series']) ? (int) $metadata['cmo_series'] : null,
             'description' => $metadata['description'] ?? null,
             'notes' => array_values($metadata['notes'] ?? []),
-            'status' => 'deactivated',
+            'status' => 'active',
         ];
     }
 

@@ -32,6 +32,7 @@ final class AvailableSlotFinder
      * @param  array<string, mixed>|null  $rowTemplate  Affected meeting facts for group discovery; complete-group validation follows enumeration.
      * @param  bool  $offerRoomTba  list Room TBA for a laboratory meeting at the times no laboratory room is
      *                              free (placement and recommendations); room transfers leave it off
+     * @param  list<int>|null  $allowedRoomIds  restrict physical rooms before evaluating times
      * @return array{
      *     slots: list<array<string, mixed>>,
      *     rooms: list<array{room_id: int|null, room_code: string, room_type: string, mode: string, slot_count: int}>,
@@ -57,6 +58,7 @@ final class AvailableSlotFinder
         ?array $rowTemplate = null,
         bool $offerRoomTba = false,
         bool $reportBlockers = false,
+        ?array $allowedRoomIds = null,
     ): array {
         if ($durationSlots <= 0) {
             throw new InvalidArgumentException('A meeting must be at least one slot long.');
@@ -104,7 +106,7 @@ final class AvailableSlotFinder
             && in_array('on-site', $modes, true)
             && SchedulingPolicy::allowsRoomTbaFallback($course, $departmentId, $meetingType, $snapshot->fieldCourseCodes);
         $roomFreeAt = [];
-        $candidates = $this->candidateRooms($snapshot, $modes);
+        $candidates = $this->candidateRooms($snapshot, $modes, $allowedRoomIds);
         $blockers = [];
         if ($offersRoomTba) {
             $candidates[] = ['room_id' => null, 'room_code' => 'Room TBA', 'room_type' => 'laboratory', 'mode' => 'on-site', 'tba' => true];
@@ -278,11 +280,13 @@ final class AvailableSlotFinder
 
     /**
      * @param  list<string>  $modes
+     * @param  list<int>|null  $allowedRoomIds
      * @return list<array{room_id: int|null, room_code: string, room_type: string, mode: string}>
      */
-    private function candidateRooms(SchedulingSnapshot $snapshot, array $modes): array
+    private function candidateRooms(SchedulingSnapshot $snapshot, array $modes, ?array $allowedRoomIds): array
     {
         $candidates = [];
+        $rooms = $allowedRoomIds === null ? $snapshot->roomsById : array_intersect_key($snapshot->roomsById, array_flip($allowedRoomIds));
 
         foreach ($modes as $mode) {
             if (! in_array($mode, self::MODES, true)) {
@@ -295,7 +299,7 @@ final class AvailableSlotFinder
                 continue;
             }
 
-            foreach ($snapshot->roomsById as $roomId => $room) {
+            foreach ($rooms as $roomId => $room) {
                 $roomType = (string) ($room['room_type'] ?? '');
                 $status = (string) ($room['status'] ?? 'available');
 

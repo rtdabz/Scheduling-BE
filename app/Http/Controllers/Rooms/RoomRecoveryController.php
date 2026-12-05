@@ -5,11 +5,13 @@ namespace App\Http\Controllers\Rooms;
 use App\Http\Controllers\Controller;
 use App\Models\RoomRecoveryPlan;
 use App\Models\Rooms;
+use App\Models\Schedule;
 use App\Models\Semester;
 use App\Services\RoomRecoveryService;
 use App\Services\Scheduling\Schedule\ScheduleAuthorizationService;
 use App\Services\Scheduling\Support\RoomAccessPolicy;
 use App\Services\Scheduling\Support\SchedulingPolicy;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Http\Request;
 
@@ -24,12 +26,8 @@ class RoomRecoveryController extends Controller
         $semesterId = (int) ($input['semester_id'] ?? $activeId);
         $historical = $semesterId > 0 && $semesterId !== $activeId;
         $auth = app(ScheduleAuthorizationService::class);
-        $rooms = $auth->scopeRoomsToProgram(Rooms::query()->whereNotIn('room_type', Rooms::SHARED_ROOM_TYPES), $request);
-        $departmentId = $auth->departmentScope($request);
-        if ($departmentId !== null) {
-            app(RoomAccessPolicy::class)->scopeReachableRooms($rooms, $departmentId, $semesterId);
-        }
-        $roomData = $rooms->orderBy('room_code')->get(['id', 'room_code', 'room_type', 'status', 'created_at']);
+        $roomData = $this->reachableRooms($request, $semesterId)->orderBy('room_code')
+            ->get(['id', 'room_code', 'room_type', 'status', 'department_id', 'created_at']);
         $models = $semesterId > 0
             ? $this->recovery->readable($request)->where('schedules.semester_id', $semesterId)
                 // Temporarily online classes still need a room after closure or grant revocation.
@@ -88,6 +86,45 @@ class RoomRecoveryController extends Controller
                 ->get(['id', 'academic_year', 'semester', 'is_active', 'deleted_at']),
             'rooms' => $roomData, 'new_rooms' => $roomData->filter(fn ($room) => $room->status === 'available' && $room->created_at?->gte(now()->subDays(14)))->values(),
             'schedules' => $rows]);
+    }
+
+    public function occupancy(Request $request, int $room)
+    {
+        $input = $request->validate(['semester_id' => 'required|integer|exists:semesters,id']);
+        $semesterId = (int) $input['semester_id'];
+        $this->reachableRooms($request, $semesterId)->findOrFail($room, ['id']);
+
+        $bookings = Schedule::query()->where('room_id', $room)->where('semester_id', $semesterId)
+            ->where('mode', '!=', 'online')->orderBy('day')->orderBy('start_time')->orderBy('id')
+            ->get(['id', 'day', 'start_time', 'end_time']);
+        $visible = $this->recovery->readable($request)->whereKey($bookings->modelKeys())
+            ->with(['course:id,course_code', 'section:id,section_name'])
+            ->get(['schedules.id', 'course_id', 'section_id'])->keyBy('id');
+
+        return response()->json($bookings->map(function (Schedule $booking) use ($visible): array {
+            $schedule = $visible->get($booking->id);
+            $label = trim(($schedule?->course?->course_code ?? '').' '.($schedule?->section?->section_name ?? ''));
+
+            return [
+                'id' => $schedule?->id,
+                'day' => $booking->day,
+                'start_time' => $booking->start_time,
+                'end_time' => $booking->end_time,
+                'label' => $label !== '' ? $label : 'Occupied',
+            ];
+        }));
+    }
+
+    private function reachableRooms(Request $request, int $semesterId): Builder
+    {
+        $auth = app(ScheduleAuthorizationService::class);
+        $rooms = Rooms::query()->whereNotIn('room_type', Rooms::SHARED_ROOM_TYPES);
+        $auth->scopeRoomsToProgram($rooms, $request);
+        if (($departmentId = $auth->departmentScope($request)) !== null) {
+            app(RoomAccessPolicy::class)->scopeReachableRooms($rooms, $departmentId, $semesterId);
+        }
+
+        return $rooms;
     }
 
     public function close(Request $request, Rooms $room)

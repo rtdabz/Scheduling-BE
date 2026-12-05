@@ -279,8 +279,6 @@ class DesignationManagementTest extends TestCase
         $f = $this->fixture();
         $dean = Designation::create(['name' => 'Dean', 'deload_units' => 6]);
 
-        // The secretary may still edit the load allowances; it is the
-        // designation alone that is refused.
         $this->actingAs($f['secretary'])
             ->patchJson("/api/faculties/{$f['faculty']->id}", ['designation_id' => $dean->id])
             ->assertStatus(403);

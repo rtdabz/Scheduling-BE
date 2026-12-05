@@ -241,6 +241,7 @@ class SemesterController extends Controller
                 'sections.by_department',
                 'departments.index',
                 'courses.index',
+                'curriculum.index',
                 'instructor_assignments.index',
                 'initial.data',
             ]);

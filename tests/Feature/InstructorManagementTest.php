@@ -96,20 +96,22 @@ class InstructorManagementTest extends TestCase
             ->assertJsonPath('overload_units', 15);
     }
 
-    public function test_vpaa_edits_basic_load_but_not_the_secretary_allowances(): void
+    public function test_vpaa_edits_maximum_and_overload_units(): void
     {
         $f = $this->fixture();
 
-        // Basic Load and Overload are part of the roster record the VPAA edits.
         $this->actingAs($f['vpaa'])
-            ->patchJson("/api/faculties/{$f['faculty']->id}", ['max_units' => 30])
-            ->assertOk();
-        $this->assertSame(30, (int) $f['faculty']->refresh()->max_units);
+            ->patchJson("/api/faculties/{$f['faculty']->id}", ['max_units' => 30, 'overload_units' => 6])
+            ->assertOk()
+            ->assertJsonPath('max_units', 30)
+            ->assertJsonPath('overload_units', 6)
+            ->assertJsonPath('unit_ceiling', 36);
 
-        // Deload stays with the Secretary.
-        $this->actingAs($f['vpaa'])
-            ->patchJson("/api/faculties/{$f['faculty']->id}", ['deload_units' => 3])
-            ->assertForbidden();
+        $this->assertDatabaseHas('faculties', [
+            'id' => $f['faculty']->id,
+            'max_units' => 30,
+            'overload_units' => 6,
+        ]);
     }
 
     public function test_unvalidated_columns_cannot_be_mass_assigned(): void
@@ -184,7 +186,7 @@ class InstructorManagementTest extends TestCase
         $this->actingAs($f['vpaa'])->postJson('/api/faculties', $this->payload($f))->assertCreated();
     }
 
-    public function test_a_granted_account_may_update_the_load_allowances_only(): void
+    public function test_assignment_access_does_not_grant_manual_deload_editing(): void
     {
         $f = $this->fixture();
         $secretary = $this->grantCapabilities(
@@ -193,21 +195,10 @@ class InstructorManagementTest extends TestCase
         );
 
         $this->actingAs($secretary)
-            ->patchJson("/api/faculties/{$f['faculty']->id}", [
-                'max_units' => 24,
-                'deload_units' => 3,
-                'overload_units' => 6,
-            ])
-            ->assertOk()
-            ->assertJsonPath('max_units', 24)
-            ->assertJsonPath('required_units', 21)
-            ->assertJsonPath('unit_ceiling', 27);
-
-        $this->actingAs($secretary)
-            ->patchJson("/api/faculties/{$f['faculty']->id}", ['last_name' => 'Hijacked'])
+            ->patchJson("/api/faculties/{$f['faculty']->id}", ['deload_units' => 3])
             ->assertForbidden();
 
-        $this->assertSame('Instructor', $f['faculty']->refresh()->last_name);
+        $this->assertSame(0, (int) $f['faculty']->fresh()->deload_units);
     }
 
     public function test_an_account_without_the_assignment_capability_cannot_write(): void

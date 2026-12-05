@@ -21,12 +21,41 @@ class CurriculumCreationTest extends TestCase
         return $secretary->fresh();
     }
 
-    public function test_a_new_curriculum_starts_active(): void
+    public function test_a_new_curriculum_starts_active_and_can_be_deactivated_manually(): void
+    {
+        $department = Departments::create(['department_name' => 'Business', 'department_code' => 'CBA']);
+        $program = Program::create(['department_id' => $department->id, 'code' => 'BSBA', 'name' => 'Business Administration']);
+        $secretary = $this->secretary();
+        $secretary->update(['department_id' => $department->id]);
+        $existing = Curriculum::create([
+            'name' => 'BS Business Administration 2024',
+            'code' => 'BSBA-2024',
+            'effective_school_year' => '2024-2025',
+            'department_id' => $department->id,
+            'program_id' => $program->id,
+            'status' => 'active',
+        ]);
+
+        $created = $this->actingAs($secretary->fresh())->postJson('/api/curriculum', [
+            'name' => 'BS Business Administration 2025',
+            'code' => 'BSBA-2025',
+            'effective_school_year' => '2025-2026',
+            'program_id' => $program->id,
+        ])->assertCreated()->assertJsonPath('status', 'active');
+
+        $this->assertSame('active', $existing->fresh()->status);
+        $this->patchJson('/api/curriculum/'.$created->json('id').'/status', ['status' => 'deactivated'])
+            ->assertOk()->assertJsonPath('status', 'deactivated');
+        $this->assertSame('active', $existing->fresh()->status);
+    }
+
+    public function test_manual_creation_starts_active_even_if_the_request_asks_for_deactivated(): void
     {
         $this->actingAs($this->secretary())->postJson('/api/curriculum', [
             'name' => 'BS Business Administration',
             'code' => 'BSBA-2025',
             'effective_school_year' => '2025-2026',
+            'status' => 'deactivated',
         ])->assertCreated()->assertJsonPath('status', 'active');
     }
 

@@ -13,10 +13,8 @@ use Tests\TestCase;
 /**
  * A capability the VPAA has granted must actually open the route it names.
  *
- * Faculty load, availability and the timeslot grid were gated on hardcoded role
- * names left over from before the capability system. A Program Head or Dean the
- * VPAA had granted every capability was still refused -- "access granted but
- * still locked".
+ * Availability and the timeslot grid honor granted capabilities. Editing
+ * instructor profiles and teaching load requires the VPAA role.
  */
 class GrantedCapabilityAccessTest extends TestCase
 {
@@ -71,17 +69,21 @@ class GrantedCapabilityAccessTest extends TestCase
     /** @return list<array{0: string}> */
     public static function grantedRoles(): array
     {
-        return [['secretary'], ['program_head'], ['dean']];
+        return [['secretary'], ['program_head'], ['director'], ['dean']];
     }
 
     #[\PHPUnit\Framework\Attributes\DataProvider('grantedRoles')]
-    public function test_granted_assignment_capability_opens_teaching_load_editing(string $role): void
+    public function test_granted_assignment_capability_cannot_edit_teaching_load(string $role): void
     {
         Sanctum::actingAs($this->account($role, ['schedule.view', 'schedule.assign_instructor']));
 
-        $this->putJson("/api/faculties/{$this->instructor()->id}", ['max_units' => 24])
-            ->assertOk()
-            ->assertJsonPath('max_units', 24);
+        $faculty = $this->instructor();
+
+        $this->getJson("/api/faculties/{$faculty->id}")->assertOk();
+        $this->putJson("/api/faculties/{$faculty->id}", ['max_units' => 24])->assertForbidden();
+        $this->patchJson("/api/faculties/{$faculty->id}", ['overload_units' => 6])->assertForbidden();
+
+        $this->assertSame(21, (int) $faculty->fresh()->max_units);
     }
 
     #[\PHPUnit\Framework\Attributes\DataProvider('grantedRoles')]
@@ -157,7 +159,7 @@ class GrantedCapabilityAccessTest extends TestCase
 
         Sanctum::actingAs($this->account('program_head', ['schedule.view', 'schedule.assign_instructor']));
 
-        $this->putJson("/api/faculties/{$outsider->id}", ['max_units' => 24])->assertNotFound();
+        $this->getJson("/api/faculties/{$outsider->id}")->assertNotFound();
         $this->putJson("/api/faculties/{$outsider->id}/availabilities", ['availabilities' => []])
             ->assertNotFound();
     }

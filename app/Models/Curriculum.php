@@ -4,6 +4,7 @@ namespace App\Models;
 
 use Illuminate\Database\Eloquent\Collection as EloquentCollection;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Support\Collection;
 
 class Curriculum extends Model
@@ -56,14 +57,19 @@ class Curriculum extends Model
         return $this->hasMany(Sections::class, 'curriculum_id');
     }
 
-    public function scheduledSections()
+    public function scheduledSections(bool $activeSemesterOnly = false): HasMany
     {
-        return $this->sections()->whereHas('schedules', function ($schedules): void {
+        return $this->sections()->whereHas('schedules', function ($schedules) use ($activeSemesterOnly): void {
             $schedules->where(function ($scope): void {
                 $scope->whereColumn('schedules.curriculum_id', 'sections.curriculum_id')
                     ->orWhereNull('schedules.curriculum_id');
-            });
+            })->when($activeSemesterOnly, fn ($query) => $query->whereHas('academicSemester', fn ($semester) => $semester->where('is_active', true)));
         });
+    }
+
+    public function activeSemesterScheduledSections(): HasMany
+    {
+        return $this->scheduledSections(activeSemesterOnly: true)->where('sections.status', 'active');
     }
 
     public function courses()

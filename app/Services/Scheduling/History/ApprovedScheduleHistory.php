@@ -14,8 +14,9 @@ use Illuminate\Support\Facades\DB;
 /**
  * The history versions that record an officially approved department schedule.
  *
- * Two events qualify, and nothing else does:
+ * These events qualify:
  *  - `schedule_approved_by_vpaa` (source `department_workflow`): the final approval itself.
+ *  - `schedule_modified_by_vpaa` (source `schedule_modification`): a confirmed placement change.
  *  - `schedule_semester_archived` (source `semester_change`): the end-of-semester snapshot, which
  *    only ever contains rows in a VPAA-approved status (see ScheduleSemesterArchiver).
  *
@@ -26,23 +27,26 @@ final class ApprovedScheduleHistory
 {
     public const VPAA_APPROVED = 'schedule_approved_by_vpaa';
 
+    public const VPAA_MODIFIED = 'schedule_modified_by_vpaa';
+
     public const SEMESTER_SNAPSHOT = 'schedule_semester_archived';
 
     /** Filter keys accepted by GET /schedule-history?type= */
     public const TYPES = [
-        'approved' => [self::VPAA_APPROVED],
+        'approved' => [self::VPAA_APPROVED, self::VPAA_MODIFIED],
         'archived' => [self::SEMESTER_SNAPSHOT],
     ];
 
     /** @param  list<string>|null  $actions */
     public static function query(?array $actions = null): Builder
     {
-        $actions ??= [self::VPAA_APPROVED, self::SEMESTER_SNAPSHOT];
+        $actions ??= [self::VPAA_APPROVED, self::VPAA_MODIFIED, self::SEMESTER_SNAPSHOT];
 
         return ScheduleHistoryVersion::query()
             ->whereIn('action', $actions)
             ->where(fn (Builder $query) => $query
                 ->where(fn (Builder $approval) => $approval->whereIn('source', ['department_workflow', 'schedule_amendment'])->where('action', self::VPAA_APPROVED))
+                ->orWhere(fn (Builder $modification) => $modification->where('source', 'schedule_modification')->where('action', self::VPAA_MODIFIED))
                 ->orWhere(fn (Builder $archive) => $archive->where('source', 'semester_change')->where('action', self::SEMESTER_SNAPSHOT)));
     }
 

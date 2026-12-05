@@ -13,6 +13,7 @@ use App\Models\Semester;
 use App\Models\User;
 use App\Services\Curriculum\CurriculumImportService;
 use App\Services\Curriculum\CurriculumImportSettings;
+use App\Services\Curriculum\CurriculumImportValidator;
 use Illuminate\Database\QueryException;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
@@ -154,14 +155,18 @@ class CurriculumImportTest extends TestCase
         $this->assertSame(0, Course::count());
     }
 
-    public function test_reviewed_reference_pdf_imports_atomically_into_a_deactivated_curriculum(): void
+    public function test_reviewed_reference_pdf_imports_atomically_as_active_alongside_the_existing_curriculum(): void
     {
+        $existing = Curriculum::create([
+            'name' => 'Existing BSIT', 'code' => 'BSIT-2015', 'effective_school_year' => '2015-2016',
+            'department_id' => $this->department->id, 'program_id' => $this->program->id, 'status' => 'active',
+        ]);
         $this->tccRules();
         $payload = $this->commitPayload($this->withoutErrors($this->reviewedFixture()));
 
         $response = $this->actingAs($this->secretary)->postJson('/api/curriculum-imports', $payload)
             ->assertCreated()
-            ->assertJsonPath('curriculum.status', 'deactivated')
+            ->assertJsonPath('curriculum.status', 'active')
             ->assertJsonPath('curriculum.code', 'CMO-25-2015')
             ->assertJsonPath('curriculum.cmo_number', '25')
             ->assertJsonPath('curriculum.cmo_series', 2015)
@@ -171,6 +176,8 @@ class CurriculumImportTest extends TestCase
             ->assertJsonPath('replayed', false);
 
         $curriculum = Curriculum::findOrFail($response->json('curriculum.id'));
+        $this->assertSame('active', $curriculum->status);
+        $this->assertSame('active', $existing->fresh()->status);
         $this->assertSame($this->program->id, (int) $curriculum->program_id);
         $this->assertSame(59, $curriculum->courses()->count());
         $this->assertSame([1, 2, 3], $curriculum->courses()->where('curriculum_course.year_level', 2)->pluck('curriculum_course.semester')->map(fn ($s) => (int) $s)->unique()->sort()->values()->all());
@@ -216,6 +223,18 @@ class CurriculumImportTest extends TestCase
             ->assertJsonPath('curriculum.cmo_number', '25');
     }
 
+    public function test_a_review_from_before_imports_started_active_requires_revalidation(): void
+    {
+        $this->tccRules();
+        $payload = $this->commitPayload($this->reviewedFixture());
+        $decisions = array_map(fn (array $row) => [$row['row_id'], 'create', null, null, null], $payload['rows']);
+        $payload['fingerprint'] = CurriculumImportValidator::fingerprint($payload, $payload['expected_settings_revision'], $decisions);
+
+        $this->postJson('/api/curriculum-imports', $payload)->assertConflict()
+            ->assertJsonPath('message', 'The reviewed import outcome changed after validation. Validate the draft again before importing.');
+        $this->assertSame(0, Curriculum::count());
+    }
+
     public function test_retries_replay_the_recorded_outcome_and_a_reused_key_with_another_body_conflicts(): void
     {
         $this->tccRules();
@@ -234,6 +253,30 @@ class CurriculumImportTest extends TestCase
         $this->assertSame(1, Curriculum::count());
         $this->assertSame(1, CurriculumImport::count());
         $this->assertSame(59, Course::count());
+    }
+
+    public function test_a_retry_replays_an_import_committed_while_it_waits_for_the_department_lock(): void
+    {
+        $this->tccRules();
+        $payload = $this->commitPayload($this->reviewedFixture());
+        $committed = null;
+
+        DB::listen(function ($query) use (&$committed, $payload): void {
+            if ($committed !== null || ! str_starts_with($query->sql, 'select')
+                || ! str_contains($query->sql, 'curriculum_imports') || ! str_contains($query->sql, 'request_key')) {
+                return;
+            }
+
+            // Commit the first request after the retry's initial lookup missed its record.
+            $committed = [];
+            $committed = app(CurriculumImportService::class)->commit($payload, $this->department, $this->secretary);
+        });
+
+        $retry = $this->postJson('/api/curriculum-imports', $payload)->assertOk();
+        $this->assertSame(201, $committed['status']);
+        $retry->assertJsonPath('replayed', true)->assertJsonPath('curriculum.id', $committed['body']['curriculum']['id']);
+        $this->assertSame(1, CurriculumImport::count());
+        $this->assertSame(1, Curriculum::active()->count());
     }
 
     public function test_import_confirmation_keeps_the_original_official_after_account_replacement(): void
@@ -601,7 +644,6 @@ class CurriculumImportTest extends TestCase
         $this->assertSame($receiver->id, $legacy->forSemester($semester->id)->teaching_program_id);
         $this->validateDraft($payload)->assertJsonPath('rows.0.catalog.course_id', $newCourse->id);
 
-        $curriculum->update(['status' => 'active']);
         Sections::create([
             'section_name' => 'BSIT 1A', 'year_level' => '1', 'semester' => '1st', 'department_id' => $this->department->id,
             'program_id' => $this->program->id, 'curriculum_id' => $curriculum->id, 'semester_id' => $semester->id, 'status' => 'active',

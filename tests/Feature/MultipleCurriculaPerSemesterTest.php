@@ -302,8 +302,55 @@ class MultipleCurriculaPerSemesterTest extends TestCase
             ->patchJson('/api/curriculum/'.$fixture['old']->id.'/status', ['status' => 'deactivated'])
             ->assertStatus(422)
             ->assertJsonPath('blocking_sections.0.section_name', 'IT 2A');
+        $this->putJson('/api/curriculum/'.$fixture['old']->id, ['status' => 'deactivated'])
+            ->assertUnprocessable()
+            ->assertJsonPath('blocking_sections.0.section_name', 'IT 2A');
 
         $this->assertSame('active', $fixture['old']->refresh()->status);
+    }
+
+    public function test_semester_activation_limits_deactivation_to_schedules_in_the_new_semester(): void
+    {
+        $fixture = $this->fixture();
+        $previousSchedule = $this->plot($fixture, $fixture['year2'], $fixture['old'], $fixture['oldCourse']);
+        $next = Semester::create([
+            'academic_year' => $fixture['semester']->academic_year, 'semester' => '2nd',
+            'is_active' => false, 'is_enabled' => true,
+        ]);
+        $nextSection = $fixture['year1']->replicate()->fill(['semester_id' => $next->id, 'semester' => '2nd']);
+        $nextSection->save();
+        $nextSchedule = $this->plot(array_replace($fixture, ['semester' => $next]), $nextSection, $fixture['new'], $fixture['newCourse']);
+        // Legacy schedules rely on their section's curriculum when no curriculum was stamped.
+        $nextSchedule->update(['curriculum_id' => null]);
+        $oldUrl = '/api/curriculum/'.$fixture['old']->id;
+        $newUrl = '/api/curriculum/'.$fixture['new']->id;
+        $curricula = fn () => collect($this->getJson('/api/curriculum')->assertOk()->json())->keyBy('id');
+
+        $this->actingAs($fixture['secretary']);
+        $before = $curricula();
+        $this->assertSame(1, $before[$fixture['old']->id]['active_semester_scheduled_sections_count']);
+        $this->assertSame(0, $before[$fixture['new']->id]['active_semester_scheduled_sections_count']);
+
+        $this->actingAs(User::factory()->create(['role' => 'vpaa']))
+            ->patchJson('/api/semesters/'.$next->id.'/activate')->assertOk();
+
+        $this->actingAs($fixture['secretary']);
+        $after = $curricula();
+        $this->assertSame(0, $after[$fixture['old']->id]['active_semester_scheduled_sections_count']);
+        $this->assertSame(1, $after[$fixture['new']->id]['active_semester_scheduled_sections_count']);
+        $this->assertSame(1, $after[$fixture['old']->id]['scheduled_sections_count']);
+        $this->getJson($oldUrl)->assertOk()->assertJsonPath('active_semester_scheduled_sections_count', 0);
+
+        $this->patchJson($oldUrl.'/status', ['status' => 'deactivated'])
+            ->assertOk()->assertJsonPath('status', 'deactivated');
+        $this->patchJson($newUrl.'/status', ['status' => 'deactivated'])
+            ->assertUnprocessable()->assertJsonPath('blocking_sections.0.id', $nextSection->id);
+        $this->deleteJson($oldUrl)->assertUnprocessable();
+        $this->assertDatabaseHas('schedules', [
+            'id' => $previousSchedule->id, 'curriculum_id' => $fixture['old']->id,
+            'semester_id' => $fixture['semester']->id, 'deleted_at' => null,
+        ]);
+        $this->assertSame($fixture['old']->id, $fixture['year2']->fresh()->curriculum_id);
     }
 
     public function test_a_curriculum_with_a_plotted_schedule_cannot_be_archived(): void

@@ -23,12 +23,6 @@ use Illuminate\Validation\Rule;
 
 class FacultyController extends Controller
 {
-    private const LOAD_FIELDS = ['max_units', 'deload_units', 'overload_units'];
-
-    private const SECRETARY_ONLY_LOAD_FIELDS = ['deload_units'];
-
-    private const DESIGNATION_FIELDS = ['designation_ids', 'designation_id'];
-
     private const NAME_SUFFIXES = Faculty::NAME_SUFFIXES;
 
     public function __construct(
@@ -207,7 +201,6 @@ class FacultyController extends Controller
         }
 
         $departmentId = $this->resolveDepartmentId($request);
-        $loadOnly = $this->isLoadOnlyEditor($request);
         $submitsDesignation = $this->designations->submitted($request);
 
         if ($submitsDesignation && ! ($request->user()?->hasCapability('faculty.manage_designations') ?? false)) {
@@ -217,52 +210,31 @@ class FacultyController extends Controller
             ], 403);
         }
 
-        if (! $loadOnly) {
-            $submittedLoadFields = array_intersect(array_keys($request->all()), self::SECRETARY_ONLY_LOAD_FIELDS);
-            if ($submittedLoadFields !== []) {
-                return response()->json([
-                    'message' => 'Only the Secretary may update teaching load allowances.',
-                    'errors' => ['role' => ['Not permitted to change '.implode(', ', $submittedLoadFields).'.']],
-                ], 403);
-            }
+        if (array_key_exists('deload_units', $request->all())) {
+            return response()->json([
+                'message' => 'Set deload units through instructor designations.',
+                'errors' => ['deload_units' => ['Deload units are set through instructor designations.']],
+            ], 403);
         }
 
         $rules = [
             'max_units' => 'sometimes|required|integer|min:0',
             'overload_units' => 'sometimes|nullable|integer|min:0',
-            'deload_units' => 'sometimes|nullable|integer|min:0',
+            'first_name' => 'sometimes|required|string|max:255',
+            'last_name' => 'sometimes|required|string|max:255',
+            'middle_name' => 'nullable|string|max:255',
+            'suffix' => ['nullable', Rule::in(self::NAME_SUFFIXES)],
+            ...PersonName::affixRules(),
+            'employment_type' => 'sometimes|required|in:full-time,part-time',
+            'department_id' => 'sometimes|required|exists:departments,id,deleted_at,NULL',
+            'program_id' => $this->programRule(
+                $departmentId
+                    ?? $request->input('department_id')
+                    ?? $faculty->department_id
+            ),
+            'status' => 'sometimes|required|in:active,inactive',
+            'profile_picture' => ProfilePicture::rules(sometimes: true),
         ];
-
-        if ($loadOnly) {
-            $rejected = array_diff(
-                array_keys($request->all()),
-                [...self::LOAD_FIELDS, ...self::DESIGNATION_FIELDS],
-            );
-            if ($rejected !== []) {
-                return response()->json([
-                    'message' => 'Your role may only update the teaching load allowances: '
-                        .implode(', ', self::LOAD_FIELDS).'.',
-                    'errors' => ['role' => ['Not permitted to change '.implode(', ', $rejected).'.']],
-                ], 403);
-            }
-        } else {
-            $rules += [
-                'first_name' => 'sometimes|required|string|max:255',
-                'last_name' => 'sometimes|required|string|max:255',
-                'middle_name' => 'nullable|string|max:255',
-                'suffix' => ['nullable', Rule::in(self::NAME_SUFFIXES)],
-                ...PersonName::affixRules(),
-                'employment_type' => 'sometimes|required|in:full-time,part-time',
-                'department_id' => 'sometimes|required|exists:departments,id,deleted_at,NULL',
-                'program_id' => $this->programRule(
-                    $departmentId
-                        ?? $request->input('department_id')
-                        ?? $faculty->department_id
-                ),
-                'status' => 'sometimes|required|in:active,inactive',
-                'profile_picture' => ProfilePicture::rules(sometimes: true),
-            ];
-        }
 
         $validator = Validator::make($request->all(), $rules, PersonName::affixMessages());
 
@@ -271,7 +243,7 @@ class FacultyController extends Controller
         }
 
         $payload = $validator->validated();
-        if (! $loadOnly && $departmentId !== null) {
+        if ($departmentId !== null) {
             $payload['department_id'] = $departmentId;
         }
         // A program belongs to one department; moving departments without naming a new
@@ -394,11 +366,6 @@ class FacultyController extends Controller
         }
 
         return null;
-    }
-
-    private function isLoadOnlyEditor(Request $request): bool
-    {
-        return ! ($request->user()?->isVpaa() ?? false);
     }
 
     /**

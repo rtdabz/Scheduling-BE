@@ -177,13 +177,12 @@ class ScheduleAmendmentController extends Controller
         $status = match ($amendment->status) {
             'pending_dean' => 'submitted',
             'pending_vpaa' => 'approved_by_dean',
-            'approved' => 'faculty_assignment',
             'rejected_by_dean' => 'rejected_by_dean',
             default => 'rejected',
         };
         $index = 0;
         $meetings = [];
-        foreach ($proposals as $proposal) {
+        foreach ($amendment->status === 'approved' ? [] : $proposals as $proposal) {
             $course = Arr::only($proposal->course_snapshot, ['course_code', 'course_name', 'course_category', 'lecture_hours', 'lab_hours', 'units']);
             foreach ($proposal->meetings as $meeting) {
                 $meetings[] = [
@@ -208,7 +207,11 @@ class ScheduleAmendmentController extends Controller
             'section_ids' => $proposals->pluck('section_id')->all(),
             'sections' => $proposals->pluck('section')->all(),
             'original_approvals' => $proposals->map->only(['section_id', 'original_submission_id'])->all(),
-            'schedules' => $meetings,
+            'schedules' => $amendment->status === 'approved'
+                ? Schedule::query()->where('schedule_amendment_id', $amendment->id)
+                    ->whereIn('status', SchedulingPolicy::VPAA_VISIBLE_STATUSES)->orderBy('id')->get()
+                    ->load(Schedule::RESPONSE_RELATIONS)->makeHidden(['split', 'creator_identity', 'created_at', 'updated_at', 'deleted_at'])
+                : $meetings,
             'review_token' => $canReview ? $this->amendments->reviewToken($amendment) : null,
             'signatories' => $amendment->signatories,
             'violations' => array_values(array_unique($violations)),

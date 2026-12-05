@@ -68,7 +68,7 @@ return [
             'requires' => ['schedule.view'],
             'module' => 'instructor_assignment',
             'title' => 'Assign Instructors',
-            'description' => 'Assign faculty members to courses and manage teaching load allocations.',
+            'description' => 'Assign faculty members to courses and manage instructor availability.',
         ],
         'faculty.manage_designations' => [
             'module' => 'instructor_assignment',
