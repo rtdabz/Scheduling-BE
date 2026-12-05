@@ -63,6 +63,7 @@ class RoomRecoveryController extends Controller
                     'id' => $row->id, 'course' => $row->course?->course_code, 'section' => $row->section?->section_name,
                     'room' => $row->isTemporarilyOnline() ? RoomRecoveryService::temporaryOnlineLabel($row->displacedRoom?->room_code)
                         : ($row->room?->room_code ?? 'Room TBA'),
+                    'room_id' => $row->room_id, 'displaced_room_id' => $row->displaced_room_id,
                     'mode' => $row->mode, 'temporarily_online' => $row->isTemporarilyOnline(),
                     'original_room' => $row->displacedRoom?->room_code, 'displaced_at' => $row->displaced_at?->toISOString(),
                     'day' => $row->day, 'start_time' => $row->start_time,
@@ -133,7 +134,7 @@ class RoomRecoveryController extends Controller
         abort_if(trim($input['reason']) === '', 422, 'A closure reason is required.');
         $this->recovery->close($room, trim($input['reason']), $request->user()->id);
 
-        return response()->json(['message' => 'Room marked unavailable. Its face-to-face classes now meet online until a replacement room is approved in Reassign Room Schedule.']);
+        return response()->json(['message' => 'Room marked unavailable. Its face-to-face classes now meet online until a replacement room is assigned in Reassign Room Schedule.']);
     }
 
     public function preview(Request $request)
@@ -149,9 +150,9 @@ class RoomRecoveryController extends Controller
 
     public function submit(Request $request, RoomRecoveryPlan $plan)
     {
-        $input = $request->validate(['group_keys' => 'required|array|min:1|max:30', 'group_keys.*' => 'required|string|distinct']);
+        $input = $request->validate(['group_keys' => 'required|array|min:1|max:30', 'group_keys.*' => 'required|string|distinct', 'draft_only' => 'sometimes|boolean']);
 
-        return response()->json($this->recovery->submit($request, $plan, $input['group_keys']));
+        return response()->json($this->recovery->submit($request, $plan, $input['group_keys'], (bool) ($input['draft_only'] ?? false)));
     }
 
     public function transfers(Request $request)

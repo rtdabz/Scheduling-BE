@@ -4,6 +4,7 @@ namespace App\Services\Scheduling\Schedule;
 
 use App\Models\Course;
 use App\Models\Rooms;
+use Closure;
 
 class BatchConflictValidator
 {
@@ -23,6 +24,25 @@ class BatchConflictValidator
         }
 
         return $this->pairwiseConflicts($normalized, $this->courseCodeMap($normalized), $this->roomTypes($normalized));
+    }
+
+    /** Check new rows against fixed proposals using room types from the caller's snapshot. */
+    public function against(array $proposals, array $roomTypes): Closure
+    {
+        $proposals = array_map($this->normalizeRow(...), $proposals);
+
+        return function (array $rows) use ($proposals, $roomTypes): bool {
+            foreach ($rows as $row) {
+                $row = $this->normalizeRow($row);
+                foreach ($proposals as $proposal) {
+                    if ($this->overlapRules($row, $proposal, $roomTypes) !== []) {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        };
     }
 
     public function timeToMinutes(string $time): int
@@ -59,11 +79,8 @@ class BatchConflictValidator
                 $rightIndex = $indexes[$j];
                 $right = $rows[$rightIndex];
 
-                if ($left['semester_id'] !== $right['semester_id'] || $left['day'] !== $right['day']) {
-                    continue;
-                }
-
-                if ($left['start'] >= $right['end'] || $right['start'] >= $left['end']) {
+                $rules = $this->overlapRules($left, $right, $roomTypes);
+                if ($rules === []) {
                     continue;
                 }
 
@@ -72,9 +89,7 @@ class BatchConflictValidator
                 $leftCode = $courses[$left['course_id']] ?? 'Course';
                 $rightCode = $courses[$right['course_id']] ?? 'Course';
 
-                $add = static function (string $rule) use (
-                    &$conflicts, $rightIndex, $leftIndex, $rightCode, $leftCode, $right, $overlapStart, $overlapEnd
-                ): void {
+                foreach ($rules as $rule) {
                     $conflicts[] = new BatchConflict(
                         rule: $rule,
                         index: $rightIndex,
@@ -85,26 +100,32 @@ class BatchConflictValidator
                         overlapStart: $overlapStart,
                         overlapEnd: $overlapEnd,
                     );
-                };
-
-                if ($left['section_id'] > 0 && $left['section_id'] === $right['section_id']) {
-                    $add(BatchConflict::RULE_SECTION);
-                }
-
-                if ($this->sharesExclusiveRoom($left, $right, $roomTypes)) {
-                    $add(BatchConflict::RULE_ROOM);
-                }
-
-                if (
-                    $left['faculty_id'] !== null
-                    && $left['faculty_id'] === $right['faculty_id']
-                ) {
-                    $add(BatchConflict::RULE_FACULTY);
                 }
             }
         }
 
         return $conflicts;
+    }
+
+    private function overlapRules(array $left, array $right, array $roomTypes): array
+    {
+        if ($left['semester_id'] !== $right['semester_id'] || $left['day'] !== $right['day']
+            || $left['start'] >= $right['end'] || $right['start'] >= $left['end']) {
+            return [];
+        }
+
+        $rules = [];
+        if ($left['section_id'] > 0 && $left['section_id'] === $right['section_id']) {
+            $rules[] = BatchConflict::RULE_SECTION;
+        }
+        if ($this->sharesExclusiveRoom($left, $right, $roomTypes)) {
+            $rules[] = BatchConflict::RULE_ROOM;
+        }
+        if ($left['faculty_id'] !== null && $left['faculty_id'] === $right['faculty_id']) {
+            $rules[] = BatchConflict::RULE_FACULTY;
+        }
+
+        return $rules;
     }
 
     /**

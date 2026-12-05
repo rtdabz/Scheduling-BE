@@ -218,7 +218,8 @@ class RoomRecoveryTest extends TestCase
         $this->assertSame(1, DB::table('system_notifications')->where('type', 'room_transfer_dean_approved')->count());
         $this->actingAs($f['user'])->postJson($url.'/submit', ['group_keys' => array_column($plan['groups'], 'key')])->assertOk()->assertJsonPath('status', 'pending_vpaa');
         $duplicate = $this->preview($f);
-        $this->postJson('/api/room-recovery/plans/'.$duplicate['plan_id'].'/submit', ['group_keys' => array_column($duplicate['groups'], 'key')])->assertConflict();
+        $this->assertSame([], $duplicate['groups']);
+        $this->assertSame('pending_transfer', $duplicate['unresolved'][0]['reason_code']);
         $f['admin']->syncPermissions([]);
         $this->assertFalse($f['admin']->fresh()->hasCapability('schedule.update'));
         $this->travel(1)->days(); // Submitted requests outlive the twenty-minute preview.
@@ -712,7 +713,7 @@ class RoomRecoveryTest extends TestCase
 
     public static function revisionStatuses(): array
     {
-        return array_map(fn ($status) => [$status], ['submitted', 'approved_by_dean', 'conditionally_approved', 'approved', 'reassignment', 'finalized']);
+        return array_map(fn ($status) => [$status], ['submitted', 'approved_by_dean', 'conditionally_approved', 'approved', 'finalized']);
     }
 
     #[DataProvider('revisionStatuses')]
@@ -729,11 +730,17 @@ class RoomRecoveryTest extends TestCase
         $this->assertSame('REC-1', $plan['meetings'][0]['section']);
     }
 
-    public function test_same_time_replacement_during_faculty_assignment_updates_the_original_only(): void
+    public static function facultyWorkflowStatuses(): array
+    {
+        return [['faculty_assignment'], ['reassignment']];
+    }
+
+    #[DataProvider('facultyWorkflowStatuses')]
+    public function test_same_time_replacement_during_faculty_workflow_updates_the_original_only(string $status): void
     {
         $f = $this->fixture();
         $faculty = Faculty::create(['first_name' => 'Room', 'last_name' => 'Transfer', 'employment_type' => 'full-time', 'max_units' => 18, 'department_id' => $f['department']->id, 'status' => 'active']);
-        $f['row']->update(['status' => 'faculty_assignment', 'faculty_id' => $faculty->id, 'faculty_assignment_done' => true]);
+        $f['row']->update(['status' => $status, 'faculty_id' => $faculty->id, 'faculty_assignment_done' => true]);
         $section = $f['section']->replicate()->fill(['section_name' => 'Other section']);
         $section->save();
         $unrelated = Schedule::create([...$f['row']->toArray(), 'section_id' => $section->id, 'day' => 'Tuesday', 'room_id' => $f['replacement']->id]);
@@ -741,9 +748,12 @@ class RoomRecoveryTest extends TestCase
         $untouched = $unrelated->fresh()->getAttributes();
         $this->close($f);
         $closed = $f['row']->fresh()->getAttributes();
+        $this->actingAs($f['user'])->getJson('/api/room-recovery?include_schedules=1')->assertOk()
+            ->assertJsonPath('schedules.0.revision_required', false);
 
         $plan = $this->preview($f);
         $this->assertCount(1, $plan['groups']);
+        $this->assertSame('approval', $plan['groups'][0]['workflow']);
         $after = $plan['groups'][0]['after'][0];
         foreach (['id', 'day', 'start_time', 'end_time', 'faculty_id', 'faculty_assignment_done', 'status'] as $field) {
             $this->assertEquals($before[$field], $after[$field], $field);
@@ -786,10 +796,24 @@ class RoomRecoveryTest extends TestCase
         $this->assertSame('faculty_assignment', $f['row']->fresh()->status);
     }
 
-    public function test_faculty_assignment_rechecks_time_restrictions_on_apply(): void
+    public function test_reassignment_keeps_the_original_slot_even_when_time_changes_are_requested(): void
     {
         $f = $this->fixture();
-        $f['row']->update(['status' => 'faculty_assignment']);
+        $f['row']->update(['status' => 'reassignment']);
+        $this->secondRow($f, 'faculty_assignment', 'Monday', $f['replacement']->id);
+        $this->close($f);
+
+        $plan = $this->preview($f, ['allow_time_changes' => true]);
+        $this->assertSame([], $plan['groups']);
+        $this->assertSame('no_suitable_room', $plan['unresolved'][0]['reason_code']);
+        $this->assertTemporarilyOnline($f);
+    }
+
+    #[DataProvider('facultyWorkflowStatuses')]
+    public function test_room_transfer_rechecks_time_restrictions_on_apply(string $status): void
+    {
+        $f = $this->fixture();
+        $f['row']->update(['status' => $status]);
         $this->close($f);
         $plan = $this->preview($f);
         $this->assertCount(1, $plan['groups']);
@@ -797,6 +821,7 @@ class RoomRecoveryTest extends TestCase
         $expiresAt = $stored->expires_at;
         $payload = $stored->payload;
         $payload['groups'][0]['after'][0]['day'] = 'Tuesday';
+        $payload['allow_day_time_changes'] = $status === 'reassignment';
         $stored->update(['payload' => $payload]);
         $this->assertTrue($stored->fresh()->expires_at->equalTo($expiresAt));
         $this->postJson('/api/room-recovery/plans/'.$plan['plan_id'].'/apply', ['group_keys' => array_column($plan['groups'], 'key')])->assertUnprocessable();
@@ -805,11 +830,12 @@ class RoomRecoveryTest extends TestCase
         $this->assertReviewedHistoryCount(0);
     }
 
-    public function test_linked_online_partner_is_labeled_and_unchanged_by_a_same_time_replacement(): void
+    #[DataProvider('facultyWorkflowStatuses')]
+    public function test_linked_online_partner_is_labeled_and_unchanged_by_a_same_time_replacement(string $status): void
     {
         $f = $this->fixture();
         $f['course']->update(['units' => 3, 'lecture_hours' => 3, 'course_category' => 'minor']);
-        $f['row']->update(['status' => 'faculty_assignment', 'is_hybrid' => true, 'split_group_id' => 'room-only-pair', 'meeting_type' => 'lecture', 'meeting_index' => 1, 'end_time' => '09:30']);
+        $f['row']->update(['status' => $status, 'is_hybrid' => true, 'split_group_id' => 'room-only-pair', 'meeting_type' => 'lecture', 'meeting_index' => 1, 'end_time' => '09:30']);
         $online = Schedule::create([...$f['row']->toArray(), 'day' => 'Wednesday', 'mode' => 'online', 'room_id' => null, 'meeting_index' => 2]);
         $untouched = $online->fresh()->getAttributes();
         $this->close($f);
@@ -993,20 +1019,45 @@ class RoomRecoveryTest extends TestCase
         $this->assertNotEmpty($plan['unresolved']);
     }
 
-    public function test_new_room_exploration_does_not_write_schedules(): void
+    public function test_a_room_the_vpaa_adds_to_the_department_can_be_used_for_reassignment(): void
     {
         $f = $this->fixture();
-        $chosen = Rooms::create(['room_code' => 'R3', 'room_type' => 'lecture', 'status' => 'available', 'department_id' => $f['department']->id]);
+        $f['row']->update(['status' => 'draft']);
+        $this->close($f);
+        $roomList = '/api/room-recovery?include_schedules=1';
+        $this->actingAs($f['user'])->getJson($roomList)->assertOk()->assertJsonMissing(['room_code' => 'R3']);
+
+        $roomId = $this->actingAs($f['admin'])->postJson('/api/rooms', [
+            'room_code' => 'R3', 'room_type' => 'lecture', 'status' => 'available',
+        ])->assertCreated()->json('room.id');
+        $this->patchJson('/api/rooms/'.$roomId.'/assign', ['department_id' => $f['department']->id])
+            ->assertOk()->assertJsonPath('room.department_id', $f['department']->id);
+        $this->actingAs($f['user'])->getJson($roomList)->assertOk()
+            ->assertJsonPath('rooms.2.id', $roomId)
+            ->assertJsonPath('rooms.2.department_id', $f['department']->id)
+            ->assertJsonPath('new_rooms.1.id', $roomId);
+
         $before = $f['row']->fresh()->getAttributes();
-        $plan = $this->preview($f, ['destination_room_ids' => [$chosen->id], 'allow_time_changes' => false]);
+        $suggested = $this->preview($f);
+        $this->assertSame($roomId, $suggested['groups'][0]['after'][0]['room_id']);
+        $this->assertSame('R3', $suggested['room_codes'][$roomId]);
+        $plan = $this->preview($f, ['destination_room_ids' => [(string) $roomId], 'allow_time_changes' => false]);
         $this->assertCount(1, $plan['groups']);
         $proposal = $plan['groups'][0]['after'][0];
-        $this->assertSame($chosen->id, $proposal['room_id']);
+        $this->assertSame($roomId, $proposal['room_id']);
         $this->assertSame($before['day'], $proposal['day']);
         $this->assertSame($before['start_time'], $proposal['start_time']);
         $this->assertSame($before['end_time'], $proposal['end_time']);
         $this->assertEquals($before, $f['row']->fresh()->getAttributes());
         $this->assertReviewedHistoryCount(0);
+
+        $this->postJson('/api/room-recovery/plans/'.$plan['plan_id'].'/submit', [
+            'group_keys' => array_column($plan['groups'], 'key'),
+        ])->assertOk()->assertJsonPath('applied', true);
+        $this->assertDatabaseHas('schedules', [
+            'id' => $f['row']->id, 'room_id' => $roomId, 'mode' => 'on-site', 'day' => $before['day'],
+            'start_time' => $before['start_time'], 'end_time' => $before['end_time'],
+        ]);
     }
 
     public function test_joint_preview_does_not_double_book_one_destination(): void
@@ -1025,6 +1076,47 @@ class RoomRecoveryTest extends TestCase
         $plan = $this->preview($f, ['schedule_ids' => [$f['row']->id, $second->id]]);
         $this->assertCount(1, $plan['groups']);
         $this->assertCount(1, $plan['unresolved']);
+    }
+
+    public function test_fixed_time_search_includes_the_latest_room_beyond_ten_older_matches(): void
+    {
+        $f = $this->fixture();
+        $this->close($f);
+        $ids = [$f['row']->id];
+        for ($i = 1; $i <= 10; $i++) {
+            $section = $f['section']->replicate()->fill(['section_name' => 'Concurrent '.$i]);
+            $section->save();
+            $row = $f['row']->replicate()->fill(['section_id' => $section->id, 'room_id' => null]);
+            $row->save();
+            $ids[] = $row->id;
+            if ($i < 10) {
+                Rooms::create(['room_code' => 'Old Room '.$i, 'room_type' => 'lecture', 'status' => 'available', 'department_id' => $f['department']->id]);
+            }
+        }
+        $before = $this->preview($f);
+        $this->assertCount(1, $before['groups']);
+        $this->assertCount(10, $before['room_matches']);
+
+        $roomId = $this->actingAs($f['admin'])->postJson('/api/rooms', [
+            'room_code' => 'Newest Room', 'room_type' => 'lecture', 'status' => 'available', 'department_id' => $f['department']->id,
+        ])->assertCreated()->json('room.id');
+        $this->actingAs($f['admin'])->putJson('/api/rooms/'.$roomId, ['room_code' => 'Renamed Room'])->assertOk();
+
+        $after = $this->preview($f, ['schedule_ids' => $ids]);
+        $this->assertCount(11, $after['groups']);
+        $assignedRoomIds = collect($after['groups'])->pluck('after.0.room_id')->all();
+        $this->assertContains($roomId, $assignedRoomIds);
+        $this->assertCount(11, array_unique($assignedRoomIds));
+        $this->assertCount(11, $after['room_matches']);
+        $this->assertSame('Renamed Room', $after['room_codes'][$roomId]);
+        $this->assertSame([], $after['unresolved']);
+
+        $this->actingAs($f['admin'])->postJson('/api/rooms/'.$roomId.'/close', ['reason' => 'Maintenance'])->assertOk();
+        $this->assertNotContains($roomId, array_column($this->preview($f)['room_matches'], 'id'));
+
+        $this->actingAs($f['admin'])->putJson('/api/rooms/'.$roomId, ['room_type' => 'laboratory', 'status' => 'available'])->assertOk();
+        $changed = $this->preview($f);
+        $this->assertNotContains($roomId, array_column($changed['room_matches'], 'id'));
     }
 
     public function test_linked_meetings_are_recovered_as_one_complete_group(): void
@@ -1573,6 +1665,50 @@ class RoomRecoveryTest extends TestCase
         $this->assertSame('approval', $this->preview($f)['groups'][0]['workflow']);
     }
 
+    public function test_automatic_reassignment_applies_only_drafts_and_keeps_other_suggestions_for_review(): void
+    {
+        $f = $this->fixture();
+        $draft = $this->secondRow($f, 'draft');
+        $this->close($f);
+        $plan = $this->preview($f, ['schedule_ids' => [$f['row']->id, $draft->id], 'allow_time_changes' => false]);
+        $keys = array_column($plan['groups'], 'key', 'workflow');
+        $url = '/api/room-recovery/plans/'.$plan['plan_id'].'/submit';
+        $this->postJson($url, ['group_keys' => array_values($keys), 'draft_only' => true])->assertConflict();
+        $this->assertNull($draft->fresh()->room_id);
+        $this->assertTemporarilyOnline($f);
+
+        $body = ['group_keys' => [$keys['apply']], 'draft_only' => true];
+        $remaining = $this->postJson($url, $body)->assertOk()->assertJsonPath('applied', true)->json('remaining_plan_id');
+        $this->assertNotSame($plan['plan_id'], $remaining);
+        $this->postJson($url, $body)->assertOk()->assertJsonPath('remaining_plan_id', $remaining);
+        $this->assertReviewedHistoryCount(1);
+        $this->assertDatabaseHas('schedules', [
+            'id' => $draft->id, 'room_id' => $f['replacement']->id, 'mode' => 'on-site', 'displaced_room_id' => null,
+            'day' => $draft->day, 'start_time' => $draft->start_time, 'end_time' => $draft->end_time,
+        ]);
+        $this->assertTemporarilyOnline($f);
+        $this->assertDatabaseMissing('system_notifications', ['type' => 'room_transfer_submitted']);
+        $this->assertDatabaseHas('room_recovery_plans', ['id' => $remaining, 'status' => 'preview']);
+
+        $this->postJson('/api/room-recovery/plans/'.$remaining.'/submit', ['group_keys' => [$keys['approval']]])
+            ->assertOk()->assertJsonPath('status', 'pending_dean');
+        $this->approveByDean($f, ['plan_id' => $remaining]);
+        $this->actingAs($f['admin'])->postJson('/api/room-recovery/plans/'.$remaining.'/approve')->assertOk();
+        $this->assertEquals($f['replacement']->id, $f['row']->fresh()->room_id);
+    }
+
+    public function test_automatic_reassignment_refuses_to_move_a_draft_that_has_a_valid_room(): void
+    {
+        $f = $this->fixture();
+        $f['row']->update(['status' => 'draft']);
+        $plan = $this->preview($f, ['destination_room_ids' => [$f['replacement']->id]]);
+
+        $this->postJson('/api/room-recovery/plans/'.$plan['plan_id'].'/submit', [
+            'group_keys' => array_column($plan['groups'], 'key'), 'draft_only' => true,
+        ])->assertConflict()->assertJsonPath('message', 'A class no longer needs a replacement room. Refresh recommendations.');
+        $this->assertEquals($f['room']->id, $f['row']->fresh()->room_id);
+    }
+
     public function test_mixed_selection_applies_drafts_and_routes_submitted_classes_for_approval(): void
     {
         $f = $this->fixture();
@@ -1607,16 +1743,25 @@ class RoomRecoveryTest extends TestCase
         $this->close($f);
         $pending = $this->secondRow($f, 'faculty_assignment', 'Monday', $f['replacement']->id);
         $pending->update(['room_id' => null]);
-        $request = $this->actingAs($f['user'])->postJson('/api/room-recovery/preview', ['schedule_ids' => [$pending->id]])->assertOk()->json();
-        $this->postJson('/api/room-recovery/plans/'.$request['plan_id'].'/submit', ['group_keys' => array_column($request['groups'], 'key')])
-            ->assertOk()->assertJsonPath('status', 'pending_dean');
-
+        $request = $this->preview($f, ['schedule_ids' => [$pending->id]]);
         $f['row']->update(['status' => 'draft']);
         $plan = $this->preview($f);
         $this->assertSame('apply', $plan['groups'][0]['workflow']);
+        $this->postJson('/api/room-recovery/plans/'.$request['plan_id'].'/submit', ['group_keys' => array_column($request['groups'], 'key')])
+            ->assertOk()->assertJsonPath('status', 'pending_dean');
+
         $this->postJson('/api/room-recovery/plans/'.$plan['plan_id'].'/submit', ['group_keys' => array_column($plan['groups'], 'key')])
             ->assertConflict();
         $this->assertTemporarilyOnline($f);
         $this->assertDatabaseHas('room_recovery_plans', ['id' => $plan['plan_id'], 'status' => 'preview']);
+
+        $whilePending = $this->preview($f);
+        $this->assertSame([], $whilePending['groups']);
+        $roomId = $this->actingAs($f['admin'])->postJson('/api/rooms', [
+            'room_code' => 'New Department Room', 'room_type' => 'lecture', 'status' => 'available', 'department_id' => $f['department']->id,
+        ])->assertCreated()->json('room.id');
+        $new = $this->preview($f);
+        $this->assertSame($roomId, $new['groups'][0]['after'][0]['room_id']);
+        $this->assertSame([$roomId], array_column($new['room_matches'], 'id'));
     }
 }

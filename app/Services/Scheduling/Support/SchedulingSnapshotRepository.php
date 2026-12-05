@@ -52,6 +52,7 @@ final class SchedulingSnapshotRepository
         array $courseIds = [],
         bool $includeFaculties = true,
         ?array $replacedClasses = null,
+        bool $preferRecentlyUpdatedDepartmentRooms = false,
     ): SchedulingSnapshot {
         $queryCountBefore = $this->queryCounter->total();
         $startedAt = microtime(true);
@@ -141,7 +142,7 @@ final class SchedulingSnapshotRepository
         $referencedRoomIds = $schedules->pluck('room_id')->filter()->map('intval')->unique()->values()->all();
         $grantWindows = app(RoomAccessPolicy::class)->grantWindowsFor($departmentId, $semesterId);
         $grantedRoomIds = array_keys($grantWindows);
-        $rooms = Rooms::query()
+        $roomQuery = Rooms::query()
             ->where(function ($query) use ($departmentId, $referencedRoomIds, $grantedRoomIds): void {
                 $query->whereNull('department_id')->orWhere('department_id', $departmentId);
                 if ($grantedRoomIds !== []) {
@@ -150,9 +151,14 @@ final class SchedulingSnapshotRepository
                 if ($referencedRoomIds !== []) {
                     $query->orWhereIn('id', $referencedRoomIds);
                 }
-            })
-            ->orderBy('id')
-            ->get();
+            });
+        if ($preferRecentlyUpdatedDepartmentRooms) {
+            $roomQuery->orderByRaw('CASE WHEN department_id = ? THEN 0 ELSE 1 END', [$departmentId])
+                ->orderByDesc('updated_at')->orderByDesc('id');
+        } else {
+            $roomQuery->orderBy('id');
+        }
+        $rooms = $roomQuery->get();
 
         $faculties = $includeFaculties
             ? Faculty::query()->with('availabilities')->orderBy('id')->get()
@@ -183,7 +189,7 @@ final class SchedulingSnapshotRepository
 
         $fieldCourseCodes = DepartmentCourseRules::fieldCourseCodes($departmentId);
 
-        $roomRecords = $this->withVirtualRooms($this->roomRecords($rooms, $grantWindows));
+        $roomRecords = $this->withVirtualRooms($this->roomRecords($rooms, $grantWindows), $preferRecentlyUpdatedDepartmentRooms);
         foreach (app(ProgramRoomShares::class)->forDepartment($departmentId, $semesterId) as $roomId => $days) {
             if (isset($roomRecords[$roomId])) {
                 $roomRecords[$roomId]['program_days'] = $days;
@@ -356,7 +362,7 @@ final class SchedulingSnapshotRepository
      * @param  array<int, array<string, mixed>>  $rooms
      * @return array<int, array<string, mixed>>
      */
-    private function withVirtualRooms(array $rooms): array
+    private function withVirtualRooms(array $rooms, bool $preserveRoomOrder): array
     {
         $types = array_column($rooms, 'room_type');
         foreach (['online' => 99998, 'field' => 99999] as $type => $id) {
@@ -376,7 +382,9 @@ final class SchedulingSnapshotRepository
             ];
         }
 
-        ksort($rooms);
+        if (! $preserveRoomOrder) {
+            ksort($rooms);
+        }
 
         return $rooms;
     }

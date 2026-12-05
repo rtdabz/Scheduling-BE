@@ -39,8 +39,9 @@ use Symfony\Component\HttpKernel\Exception\HttpException;
 
 final class RoomRecoveryService
 {
-    // Reviewed recovery can relocate classes during faculty assignment while retaining their instructors.
-    private const TRANSFER_EDITABLE_STATUSES = [...Schedule::PLOTTING_EDITABLE_STATUSES, 'faculty_assignment'];
+    private const ROOM_ONLY_STATUS = 'reassignment';
+
+    private const TRANSFER_EDITABLE_STATUSES = [...Schedule::PLOTTING_EDITABLE_STATUSES, 'faculty_assignment', self::ROOM_ONLY_STATUS];
 
     public const WORKFLOW_APPLY = 'apply';
 
@@ -84,7 +85,7 @@ final class RoomRecoveryService
     }
 
     /**
-     * Face-to-face classes in a closed room meet online until a replacement room is approved.
+     * Face-to-face classes in a closed room meet online until a replacement room is assigned.
      * The closed room is kept on each row so these classes stay distinct from ones planned online.
      *
      * @return list<int>
@@ -101,7 +102,7 @@ final class RoomRecoveryService
             $first = $group->first();
             $this->history->record('room_closed_online', $before, Schedule::whereIn('id', $group->pluck('id'))->orderBy('id')->get(), $actor,
                 (int) $first->semester_id, (int) $first->department_id, 'room_recovery',
-                'Room unavailable. Classes meet online until a replacement room is approved.', ['room_id' => $roomId, 'reason' => $reason]);
+                'Room unavailable. Classes meet online until a replacement room is assigned.', ['room_id' => $roomId, 'reason' => $reason]);
         }
 
         return $rows->pluck('id')->map('intval')->all();
@@ -128,7 +129,7 @@ final class RoomRecoveryService
                     app(SystemNotificationService::class)->notifyRoles(
                         ['secretary', 'program_head'], 'room_recovery', 'Room or laboratory needs attention',
                         $case->trigger === 'room_closed'
-                            ? 'A room was marked unavailable. Its face-to-face classes meet online until a replacement room is approved in Facilities > Reassign Room Schedule.'
+                            ? 'A room was marked unavailable. Its face-to-face classes meet online until a replacement room is assigned in Facilities > Reassign Room Schedule.'
                             : 'Room availability changed. Review affected schedules in Facilities > Reassign Room Schedule.',
                         departmentId: $case->department_id, semesterId: $case->semester_id,
                         remarks: $case->reason, metadata: ['recovery_case_id' => $case->id, 'room_id' => $case->room_id, 'semester_id' => $case->semester_id,
@@ -264,7 +265,7 @@ final class RoomRecoveryService
         return self::WORKFLOW_APPLY;
     }
 
-    public function authorizeRows(Request $request, Collection $rows, array $proposed = [], bool $allowTimeChanges = false, bool $reviewing = false): void
+    public function authorizeRows(Request $request, Collection $rows, bool $reviewing = false): void
     {
         $ids = $rows->pluck('id')->map('intval')->all();
         $programWritable = $reviewing || $this->authorization->programOperationRowsWritable($request, $rows->map(fn ($row) => $row->getAttributes())->all(), (int) $rows->first()?->department_id);
@@ -283,25 +284,16 @@ final class RoomRecoveryService
         abort_unless($canChange, 403, 'You cannot change these schedules.');
         abort_if($rows->contains(fn ($row) => $this->requiresRevision($row)), 422,
             'An affected meeting requires the existing revision workflow before reassignment.');
-        if ($proposed !== [] && ! $allowTimeChanges) {
-            $byId = collect($proposed)->keyBy('id');
-            foreach ($rows as $row) {
-                $after = $byId->get($row->id);
-                abort_unless($after && $row->day === $after['day']
-                    && SchedulingPolicy::normalizeTime($row->start_time) === SchedulingPolicy::normalizeTime($after['start_time'])
-                    && SchedulingPolicy::normalizeTime($row->end_time) === SchedulingPolicy::normalizeTime($after['end_time']),
-                    422, 'Day and time changes were not enabled for this transfer. Refresh recommendations with that option enabled.');
-            }
-        }
     }
 
-    private function snapshot(Collection $rows): SchedulingSnapshot
+    private function snapshot(Collection $rows, bool $preferRecentlyUpdatedDepartmentRooms = false): SchedulingSnapshot
     {
         $first = $rows->first();
 
         return $this->snapshots->capture((int) $first->semester_id, (int) $first->department_id,
             $rows->pluck('section_id')->unique()->sort()->values()->all(),
-            $rows->pluck('course_id')->unique()->sort()->values()->all(), replacedClasses: []);
+            $rows->pluck('course_id')->unique()->sort()->values()->all(), replacedClasses: [],
+            preferRecentlyUpdatedDepartmentRooms: $preferRecentlyUpdatedDepartmentRooms);
     }
 
     private function withSundayClasses(SchedulingSnapshot $snapshot): SchedulingSnapshot
@@ -311,6 +303,12 @@ final class RoomRecoveryService
             'fingerprint' => hash('sha256', $snapshot->fingerprint.'|room-transfer-sunday'),
             'department_settings' => [...$snapshot->departmentSettings, 'sunday_classes_enabled' => true],
         ]);
+    }
+
+    private function hasFlexibleSundayTransfer(Collection $groups): bool
+    {
+        return $groups->contains(fn ($group) => ! collect($group['before'])->contains('status', self::ROOM_ONLY_STATUS)
+            && in_array('Sunday', array_column($group['after'], 'day'), true));
     }
 
     public function preview(Request $request, array $input): array
@@ -335,59 +333,90 @@ final class RoomRecoveryService
             $groups[$key] = collect([$target, ...$this->partners->groupPartnersFor($target)])->sortBy('id')->values();
         }
         $all = collect($groups)->flatten(1)->unique('id')->values();
-        $snapshot = $this->snapshot($all);
-        $sourceFingerprint = $snapshot->fingerprint;
-        $includeSunday = (bool) ($input['allow_time_changes'] ?? false);
-        if ($includeSunday) {
-            $snapshot = $this->withSundayClasses($snapshot);
-        }
+        $destinationIds = array_map('intval', $input['destination_room_ids'] ?? []);
+        $fixedTimeSnapshot = $this->snapshot($all, preferRecentlyUpdatedDepartmentRooms: $destinationIds === []);
+        $sourceFingerprint = $fixedTimeSnapshot->fingerprint;
+        $includeSunday = (bool) ($input['allow_time_changes'] ?? false)
+            && collect($groups)->contains(fn ($rows) => ! $rows->contains('status', self::ROOM_ONLY_STATUS));
+        $snapshot = $includeSunday ? $this->withSundayClasses($fixedTimeSnapshot) : $fixedTimeSnapshot;
         // Linked meetings moved online by the same closure are restored together.
         $targetIds = $all->filter(fn ($row) => $targets->contains('id', $row->id) || $row->isTemporarilyOnline())->pluck('id')->all();
+        $targetRooms = $all->whereIn('id', $targetIds)->pluck('room_id', 'id')->all();
+        $pending = $this->pendingPlans($snapshot->semesterId)->flatMap(fn ($plan) => collect($plan->payload['groups'])->whereIn('key', $plan->selected_groups));
+        $pendingIds = $pending->flatMap(fn ($group) => array_column($group['before'], 'id'))->all();
+        $batchValidator = app(BatchConflictValidator::class);
+        $roomTypes = array_column($snapshot->roomsById, 'room_type', 'id');
+        $conflictsWithPending = $pendingIds === [] ? null
+            : $batchValidator->against($pending->flatMap(fn ($group) => $group['after'])->values()->all(), $roomTypes);
         $options = [];
+        $matchedRoomIds = [];
         $unresolved = [];
-        $budget = 1600;
+        // A fixed-time search can check the full room pool even when the batch contains many classes.
+        $budget = $includeSunday ? 1600 : max(1600, count($snapshot->roomsById) * count($groups));
         $deadline = microtime(true) + 12;
         $candidateDeadline = $deadline - 3;
         $groupsLeft = count($groups);
         $candidateLimitReached = false;
         foreach ($groups as $key => $rows) {
             $share = max(0, intdiv($budget, max(1, $groupsLeft--)));
+            $ids = $rows->pluck('id')->all();
+            if (array_intersect($ids, $pendingIds) !== []) {
+                $unresolved[] = ['schedule_ids' => $ids, 'reason_code' => 'pending_transfer',
+                    'reason' => 'A room schedule reassignment for these schedules is already awaiting approval.'];
+
+                continue;
+            }
             try {
                 $this->authorizeRows($request, $rows);
             } catch (HttpException $e) {
-                $unresolved[] = ['schedule_ids' => $rows->pluck('id')->all(), 'reason' => $e->getMessage(),
+                $unresolved[] = ['schedule_ids' => $ids, 'reason' => $e->getMessage(),
                     'reason_code' => $e->getStatusCode() === 403 ? 'permission_denied' : 'revision_required'];
 
                 continue;
             }
-            $allowTime = (bool) ($input['allow_time_changes'] ?? false);
             $groupBudget = $share;
-            $candidates = $this->candidates($rows, $snapshot, $targetIds, $input['destination_room_ids'] ?? [], $allowTime, $groupBudget, $candidateDeadline);
+            $candidateLimit = false;
+            $allowGroupTimeChanges = $includeSunday && ! $rows->contains('status', self::ROOM_ONLY_STATUS);
+            $candidates = $this->candidates($rows, $allowGroupTimeChanges ? $snapshot : $fixedTimeSnapshot, $targetIds, $destinationIds, $allowGroupTimeChanges,
+                $groupBudget, $candidateDeadline, $candidateLimit, conflictsWithPending: $conflictsWithPending);
             $budget -= $share - $groupBudget;
-            $candidateLimitReached = $candidateLimitReached || $groupBudget <= 0;
+            $candidateLimitReached = $candidateLimitReached || $candidateLimit;
             if ($candidates === []) {
-                $unresolved[] = ['schedule_ids' => $rows->pluck('id')->all(), 'reason_code' => 'no_suitable_room',
-                    'reason' => 'No suitable replacement was verified within the search limit. Check room type, access, instructor availability and existing bookings.'];
+                $unresolved[] = ['schedule_ids' => $ids, 'reason_code' => 'no_suitable_room',
+                    'reason' => $candidateLimit
+                        ? 'No suitable replacement was verified within the search limit. Try selecting fewer classes.'
+                        : 'No suitable replacement was found. Check room type, access, instructor availability, bookings and pending transfers.'];
             } else {
                 $options[$key] = ['before' => $rows->map->toArray()->all(), 'candidates' => $candidates];
+                foreach ($candidates as $candidate) {
+                    foreach ($candidate as $row) {
+                        if ($row['room_id'] !== null && array_key_exists($row['id'], $targetRooms) && $row['room_id'] !== $targetRooms[$row['id']]) {
+                            $matchedRoomIds[$row['room_id']] = true;
+                        }
+                    }
+                }
             }
         }
         uasort($options, fn ($a, $b) => count($a['candidates']) <=> count($b['candidates']));
         $keys = array_keys($options);
         $best = [];
         $nodes = 0;
-        $search = function (int $index, array $selected) use (&$search, &$best, &$nodes, $keys, $options, $snapshot, $deadline): void {
+        $search = function (int $index, array $selected) use (&$search, &$best, &$nodes, $keys, $options, $snapshot, $deadline, $batchValidator, $roomTypes): void {
             if (++$nodes > 2000 || microtime(true) > $deadline) {
                 return;
             }
-            if (count($selected) > count($best) && $this->validBatch($snapshot, $selected)) {
+            if (count($selected) > count($best)) {
                 $best = $selected;
             }
             if ($index >= count($keys) || count($selected) + count($keys) - $index <= count($best)) {
                 return;
             }
             $key = $keys[$index];
+            $conflictsWithSelected = $batchValidator->against(array_merge(...array_values($selected)), $roomTypes);
             foreach ($options[$key]['candidates'] as $candidate) {
+                if ($conflictsWithSelected($candidate)) {
+                    continue;
+                }
                 $next = [...$selected, $key => $candidate];
                 if ($this->validBatch($snapshot, $next)) {
                     $search($index + 1, $next);
@@ -409,9 +438,19 @@ final class RoomRecoveryService
                     'workflow' => self::groupWorkflow($option['before'])];
             }
         }
+        $roomCodes = [];
+        foreach ($planGroups as $group) {
+            foreach ($group['after'] as $row) {
+                $roomId = $row['room_id'];
+                if ($roomId !== null && isset($snapshot->roomsById[$roomId])) {
+                    $roomCodes[$roomId] = $snapshot->roomsById[$roomId]['room_code'];
+                }
+            }
+        }
         $meetings = $this->readable($request)->whereIn('schedules.id', $all->pluck('id'))->with(['course', 'section', 'room', 'displacedRoom'])->orderBy('schedules.id')->get()
             ->map(fn ($row) => ['id' => $row->id, 'course' => $row->course?->course_code ?? 'Unknown course',
                 'section' => $row->section?->section_name ?? 'Unknown section', 'mode' => $row->mode,
+                'room_id' => $row->room_id, 'displaced_room_id' => $row->displaced_room_id,
                 'temporarily_online' => $row->isTemporarilyOnline(), 'displaced_room' => $row->displacedRoom?->room_code,
                 'room' => $row->isTemporarilyOnline() ? self::temporaryOnlineLabel($row->displacedRoom?->room_code)
                     : ($row->mode === 'online' ? 'Online' : ($row->room?->room_code ?? 'Room TBA')),
@@ -423,7 +462,11 @@ final class RoomRecoveryService
                 'allow_day_time_changes' => (bool) ($input['allow_time_changes'] ?? false),
                 'include_sunday' => $includeSunday, 'groups' => $planGroups, 'meetings' => $meetings]]);
 
-        return ['plan_id' => $plan->id, 'groups' => $planGroups, 'meetings' => $meetings, 'unresolved' => $unresolved, 'expires_at' => $plan->expires_at,
+        $matchedRooms = array_intersect_key($snapshot->roomsById, $matchedRoomIds);
+        $roomMatches = array_values(array_map(fn ($room) => array_intersect_key($room, array_flip(['id', 'room_code', 'room_type', 'status'])), $matchedRooms));
+
+        return ['plan_id' => $plan->id, 'groups' => $planGroups, 'room_codes' => $roomCodes, 'room_matches' => $roomMatches,
+            'meetings' => $meetings, 'unresolved' => $unresolved, 'expires_at' => $plan->expires_at,
             'bounded_search' => true, 'search_limit_reached' => $candidateLimitReached || $budget <= 0 || $nodes > 2000 || microtime(true) > $candidateDeadline];
     }
 
@@ -463,11 +506,16 @@ final class RoomRecoveryService
         }
     }
 
-    private function candidates(Collection $models, SchedulingSnapshot $snapshot, array $targets, array $destinations, bool $allowTime, int &$budget, float $deadline, ?Closure $passes = null): array
+    private function candidates(Collection $models, SchedulingSnapshot $snapshot, array $targets, array $destinations, bool $allowTime,
+        int &$budget, float $deadline, bool &$limitReached, ?Closure $passes = null, ?Closure $conflictsWithPending = null, ?int $maxResults = null): array
     {
         $original = $models->map(fn ($model) => $this->asFaceToFace($model->toArray()))->values()->all();
         $ignore = $models->pluck('id')->map('intval')->all();
         $passes ??= $this->validator->forContext($snapshot, ignoreIds: $ignore);
+        if ($conflictsWithPending !== null) {
+            $passes = fn ($rows) => ! $conflictsWithPending($rows) && $passes($rows);
+        }
+        $maxResults ??= $allowTime ? 10 : PHP_INT_MAX;
         $choices = [];
         foreach ($original as $row) {
             if (! in_array($row['id'], $targets, true) || $row['mode'] !== 'on-site') {
@@ -478,26 +526,51 @@ final class RoomRecoveryService
             $course = $snapshot->coursesById[$row['course_id']] ?? null;
             $rooms = array_values(array_filter($snapshot->roomsById, fn ($room) => is_array($course) && $room['status'] === 'available'
                 && ! Rooms::isSharedType($room['room_type']) && (empty($destinations) || in_array((int) $room['id'], $destinations, true))
+                && ($room['department_id'] === null || (int) $room['department_id'] === (int) $row['department_id'] || ! empty($room['grant_windows']))
                 && RoomTypeRule::mismatch($course, $room, $row['mode'], $row['meeting_type'],
                     $row['department_id'], $snapshot->fieldCourseCodes) === null));
             $choices[] = array_map(fn ($room) => [...$row, 'room_id' => (int) $room['id']], $rooms);
         }
         $results = [];
-        $walk = function (int $index, array $rows) use (&$walk, &$results, &$budget, $deadline, $choices, $original, $passes): void {
-            if ($budget <= 0 || count($results) >= 10 || microtime(true) > $deadline) {
+        $checked = [];
+        $roomOnly = $models->contains('status', self::ROOM_ONLY_STATUS);
+        $consider = function (array $rows) use (&$results, &$budget, &$checked, $original, $passes, $roomOnly): void {
+            $key = implode(',', array_column($rows, 'room_id'));
+            if (isset($checked[$key])) {
+                return;
+            }
+            $checked[$key] = true;
+            $budget--;
+            if (! $roomOnly) {
+                $rows = $this->transferPattern($rows);
+            }
+            if ($rows !== $original && $passes($rows)) {
+                $results[] = $rows;
+            }
+        };
+        // For linked meetings, try combinations across the whole room pool before exploring each room's permutations.
+        $counts = array_map('count', $choices);
+        if ($maxResults === PHP_INT_MAX && count(array_filter($counts, fn ($count) => $count > 1)) > 1 && min($counts) > 0) {
+            for ($offset = 0; $offset < max($counts) && $budget > 0 && microtime(true) <= $deadline; $offset++) {
+                $consider(array_map(fn ($rows) => $rows[$offset % count($rows)], $choices));
+            }
+        }
+        $walk = function (int $index, array $rows) use (&$walk, &$results, &$budget, &$limitReached, $deadline, $choices, $consider, $maxResults): void {
+            if ($budget <= 0 || count($results) >= $maxResults || microtime(true) > $deadline) {
+                $limitReached = true;
+
                 return;
             }
             if ($index === count($choices)) {
-                $budget--;
-                $rows = $this->transferPattern($rows);
-                if ($rows !== $original && $passes($rows)) {
-                    $results[] = $rows;
-                }
+                $consider($rows);
 
                 return;
             }
             foreach ($choices[$index] as $row) {
                 $walk($index + 1, [...$rows, $row]);
+                if ($limitReached) {
+                    break;
+                }
             }
         };
         $walk(0, []);
@@ -574,7 +647,9 @@ final class RoomRecoveryService
                     if ($shifted->contains(null)) {
                         continue;
                     }
-                    $results = array_slice([...$results, ...$this->candidates($shifted, $snapshot, $targets, $destinations, false, $budget, $deadline, $passes)], 0, 20);
+                    $shiftLimit = false;
+                    $results = [...$results, ...$this->candidates($shifted, $snapshot, $targets, $destinations, false,
+                        $budget, $deadline, $shiftLimit, $passes, maxResults: min(10, 20 - count($results)))];
                 }
             }
         }
@@ -636,8 +711,35 @@ final class RoomRecoveryService
     /** Recheck the proposal against current bookings and rules; unrelated activity elsewhere in the semester does not invalidate it. */
     private function assertProposalCurrent(RoomRecoveryPlan $plan, Collection $groups, Collection $source, string $nextStep): void
     {
+        $allowTimeChanges = (bool) ($plan->payload['allow_day_time_changes'] ?? false);
+        $sourceById = $source->keyBy('id');
+        foreach ($groups as $group) {
+            $rows = $sourceById->only(array_column($group['before'], 'id'));
+            $roomOnly = $rows->contains('status', self::ROOM_ONLY_STATUS);
+            if (! $roomOnly && $allowTimeChanges) {
+                continue;
+            }
+
+            $proposed = collect($group['after'])->keyBy('id');
+            foreach ($rows as $row) {
+                $after = $proposed->get($row->id);
+                abort_unless($after && $row->day === $after['day']
+                    && SchedulingPolicy::normalizeTime($row->start_time) === SchedulingPolicy::normalizeTime($after['start_time'])
+                    && SchedulingPolicy::normalizeTime($row->end_time) === SchedulingPolicy::normalizeTime($after['end_time']), 422,
+                    $roomOnly ? 'Classes in Reassignment must keep their scheduled day and time.'
+                        : 'Day and time changes were not enabled for this transfer. Refresh recommendations with that option enabled.');
+                if ($roomOnly) {
+                    $mode = $row->isTemporarilyOnline() ? 'on-site' : $row->mode;
+                    abort_unless($after['mode'] === $mode && ($after['preferred_pattern'] ?? null) === $row->preferred_pattern
+                        && (int) ($after['faculty_id'] ?? 0) === (int) $row->faculty_id
+                        && ($mode !== 'online' || $after['room_id'] === $row->room_id), 422,
+                        'Classes in Reassignment can only change their physical room.');
+                }
+            }
+        }
+
         $snapshot = $this->snapshot($source);
-        if ($plan->payload['include_sunday'] ?? false) {
+        if (($plan->payload['include_sunday'] ?? false) && $this->hasFlexibleSundayTransfer($groups)) {
             $snapshot = $this->withSundayClasses($snapshot);
         }
         abort_unless($this->validBatch($snapshot, $groups->pluck('after')->all()), 409,
@@ -656,7 +758,7 @@ final class RoomRecoveryService
         };
     }
 
-    public function submit(Request $request, RoomRecoveryPlan $plan, array $selected): array
+    public function submit(Request $request, RoomRecoveryPlan $plan, array $selected, bool $draftOnly = false): array
     {
         // Program ownership decides who reassigns: the Program Head for their program, the office for
         // programs without one. processTransfer re-checks every row with authorizeRows.
@@ -664,7 +766,7 @@ final class RoomRecoveryService
             'Only the department Secretary, Director or Program Head can submit room schedule reassignments.');
         abort_unless((int) $plan->created_by === (int) $request->user()->id, 404);
 
-        return $this->processTransfer($request, $plan, $selected, false);
+        return $this->processTransfer($request, $plan, $selected, false, $draftOnly);
     }
 
     public function approve(Request $request, RoomRecoveryPlan $plan): array
@@ -709,10 +811,10 @@ final class RoomRecoveryService
         return $stage;
     }
 
-    private function processTransfer(Request $request, RoomRecoveryPlan $plan, array $selected, bool $approving): array
+    private function processTransfer(Request $request, RoomRecoveryPlan $plan, array $selected, bool $approving, bool $draftOnly = false): array
     {
-        $result = $this->lock->execute([(int) $plan->semester_id], function () use ($request, $plan, $selected, $approving) {
-            return DB::transaction(function () use ($request, $plan, $selected, $approving) {
+        $result = $this->lock->execute([(int) $plan->semester_id], function () use ($request, $plan, $selected, $approving, $draftOnly) {
+            return DB::transaction(function () use ($request, $plan, $selected, $approving, $draftOnly) {
                 RoomWorkflowSemester::assertActive((int) $plan->semester_id);
                 $plan = RoomRecoveryPlan::whereKey($plan->id)->lockForUpdate()->firstOrFail();
                 if ($approving) {
@@ -724,10 +826,13 @@ final class RoomRecoveryService
                 } else {
                     sort($selected);
                     if ($plan->status === self::STATUS_APPLIED_DRAFT && $plan->selected_groups === $selected) {
-                        return ['message' => 'These room schedule reassignments were already applied.', 'status' => self::STATUS_APPLIED_DRAFT, 'applied' => true];
+                        abort_if($draftOnly && ! array_key_exists('remaining_plan_id', $plan->payload), 409, 'This plan was already submitted. Refresh recommendations.');
+
+                        return ['message' => 'These room schedule reassignments were already applied.', 'status' => self::STATUS_APPLIED_DRAFT, 'applied' => true]
+                            + ($draftOnly ? ['remaining_plan_id' => $plan->payload['remaining_plan_id']] : []);
                     }
                     if ($plan->status !== 'preview') {
-                        abort_unless(in_array($plan->status, ['pending_dean', 'pending_vpaa'], true) && $plan->selected_groups === $selected,
+                        abort_unless(! $draftOnly && in_array($plan->status, ['pending_dean', 'pending_vpaa'], true) && $plan->selected_groups === $selected,
                             409, 'This plan has already been submitted or reviewed. Create a new preview to change the selection.');
 
                         return ['message' => 'This transfer is already awaiting approval. Existing schedules are unchanged.', 'status' => $plan->status, 'applied' => false];
@@ -745,8 +850,7 @@ final class RoomRecoveryService
                 $current = Schedule::whereIn('id', $ids)->lockForUpdate()->get();
                 abort_unless($current->count() === count($ids), 409, 'Schedules changed. '.$nextStep);
                 $source = $this->unchangedSource($plan, $nextStep);
-                $this->authorizeRows($request, $current, $groups->flatMap(fn ($group) => $group['after'])->all(),
-                    (bool) ($plan->payload['allow_day_time_changes'] ?? false), $approving);
+                $this->authorizeRows($request, $current, reviewing: $approving);
                 $this->assertProposalCurrent($plan, $groups, $source, $nextStep);
                 if ($approving) {
                     $enableSunday = $this->applyGroups($request, $plan, $groups, $current, $department, 'room_recovery_applied', 'Reviewed room reassignment');
@@ -764,9 +868,22 @@ final class RoomRecoveryService
                 $byWorkflow = $groups->groupBy(fn ($group) => self::groupWorkflow(array_map(fn ($row) => $byId[$row['id']], $group['before'])));
                 $direct = $byWorkflow->get(self::WORKFLOW_APPLY, collect())->values();
                 $review = $byWorkflow->get(self::WORKFLOW_APPROVAL, collect())->values();
+                $draftResult = [];
+                if ($draftOnly) {
+                    abort_unless($review->isEmpty(), 409, 'Only draft schedules can be reassigned automatically. Refresh recommendations.');
+                    // A stale list can still select a draft whose room was already fixed when the preview started.
+                    $problems = $this->roomProblems($current);
+                    foreach ($direct as $group) {
+                        $moved = collect($group['after'])->filter(fn ($row) => $row['room_id'] !== $byId[$row['id']]->room_id);
+                        abort_unless($moved->isNotEmpty() && $moved->every(fn ($row) => $problems[$row['id']]),
+                            409, 'A class no longer needs a replacement room. Refresh recommendations.');
+                    }
+                    $remaining = collect($plan->payload['groups'])->whereNotIn('key', $selected)->values();
+                    $draftResult = ['remaining_plan_id' => $remaining->isEmpty() ? null : $this->splitPlan($plan, $remaining, $source)->id];
+                }
                 if ($review->isNotEmpty()) {
                     // Split before applying drafts so the request's source fingerprint covers only its own, still unchanged, schedules.
-                    $requestPlan = $direct->isEmpty() ? $plan : $this->splitReviewPlan($plan, $review, $current);
+                    $requestPlan = $direct->isEmpty() ? $plan : $this->splitPlan($plan, $review, $current);
                     $reviewIds = $review->flatMap(fn ($group) => array_column($group['before'], 'id'))->unique()->values()->all();
                     $reviewKeys = $review->pluck('key')->sort()->values()->all();
                     $requestPlan->update(['status' => 'pending_dean', 'selected_groups' => $reviewKeys, 'submitted_at' => now()]);
@@ -784,7 +901,7 @@ final class RoomRecoveryService
                 $enableSunday = $this->applyGroups($request, $plan, $direct, $current, $department,
                     'room_recovery_applied_draft', 'Room reassignment applied to draft schedule');
                 $plan->update(['status' => self::STATUS_APPLIED_DRAFT, 'selected_groups' => $selected, 'submitted_at' => now(),
-                    'applied_at' => now(), 'applied_groups' => $directKeys]);
+                    'applied_at' => now(), 'applied_groups' => $directKeys, 'payload' => $plan->payload + $draftResult]);
                 $sunday = $enableSunday ? ' Sunday classes were enabled for your department.' : '';
                 if ($review->isNotEmpty()) {
                     return ['message' => count($directKeys).' draft '.Str::plural('class', count($directKeys)).' reassigned. '
@@ -793,7 +910,7 @@ final class RoomRecoveryService
                 }
 
                 return ['message' => 'Room schedule reassignment applied to the draft schedule.'.$sunday,
-                    'status' => self::STATUS_APPLIED_DRAFT, 'applied' => true];
+                    'status' => self::STATUS_APPLIED_DRAFT, 'applied' => true] + $draftResult;
             });
         });
         $this->refreshCaches();
@@ -804,8 +921,7 @@ final class RoomRecoveryService
     /** Pending requests do not book rooms, so new changes must not touch their schedules or claim the same room, section or instructor time. */
     private function assertNoPendingOverlap(RoomRecoveryPlan $plan, array $ids, array $proposed): void
     {
-        $pending = RoomRecoveryPlan::where('semester_id', $plan->semester_id)->whereIn('status', ['pending_dean', 'pending_vpaa'])->get();
-        foreach ($pending as $other) {
+        foreach ($this->pendingPlans((int) $plan->semester_id) as $other) {
             $otherGroups = collect($other->payload['groups'])->whereIn('key', $other->selected_groups);
             $otherIds = $otherGroups->flatMap(fn ($group) => array_column($group['before'], 'id'))->all();
             abort_if(array_intersect($ids, $otherIds) !== [], 409, 'A room schedule reassignment for these schedules is already awaiting approval.');
@@ -815,16 +931,22 @@ final class RoomRecoveryService
         }
     }
 
-    /** Carve the submitted groups of a mixed selection into their own approval request. */
-    private function splitReviewPlan(RoomRecoveryPlan $plan, Collection $review, Collection $current): RoomRecoveryPlan
+    private function pendingPlans(int $semesterId): Collection
     {
-        $ids = $review->flatMap(fn ($group) => array_column($group['before'], 'id'))->map('intval')->unique()->sort()->values()->all();
+        return RoomRecoveryPlan::where('semester_id', $semesterId)->whereIn('status', ['pending_dean', 'pending_vpaa'])
+            ->get(['payload', 'selected_groups']);
+    }
+
+    /** Carve the submitted groups of a mixed selection into their own approval request. */
+    private function splitPlan(RoomRecoveryPlan $plan, Collection $groups, Collection $current): RoomRecoveryPlan
+    {
+        $ids = $groups->flatMap(fn ($group) => array_column($group['before'], 'id'))->map('intval')->unique()->sort()->values()->all();
         $payload = $plan->payload;
 
         return RoomRecoveryPlan::create(['id' => (string) Str::uuid(), 'created_by' => $plan->created_by,
             'semester_id' => $plan->semester_id, 'department_id' => $plan->department_id, 'expires_at' => $plan->expires_at,
             'payload' => [...$payload, 'source_ids' => $ids, 'source_hash' => $this->sourceHash($current->whereIn('id', $ids)),
-                'groups' => $review->all(), 'meetings' => array_values(array_filter($payload['meetings'] ?? [], fn ($row) => in_array((int) $row['id'], $ids, true))),
+                'groups' => $groups->all(), 'meetings' => array_values(array_filter($payload['meetings'] ?? [], fn ($row) => in_array((int) $row['id'], $ids, true))),
                 'split_from' => $plan->id]]);
     }
 
@@ -833,7 +955,7 @@ final class RoomRecoveryService
     {
         $ids = $groups->flatMap(fn ($group) => array_column($group['before'], 'id'))->unique()->values()->all();
         $enableSunday = ($plan->payload['include_sunday'] ?? false) && ! $department->sunday_classes_enabled
-            && $groups->flatMap(fn ($group) => $group['after'])->contains('day', 'Sunday');
+            && $this->hasFlexibleSundayTransfer($groups);
         if ($enableSunday) {
             // Keep the confirmed timetable valid in every existing scheduling validator.
             $department->forceFill(['sunday_classes_enabled' => true])->save();
@@ -842,9 +964,11 @@ final class RoomRecoveryService
         $before = $rows->map->toArray()->values()->all();
         $byId = $rows->keyBy('id');
         foreach ($groups as $group) {
+            $roomOnly = $byId->only(array_column($group['before'], 'id'))->contains('status', self::ROOM_ONLY_STATUS);
+            $fields = $roomOnly ? ['room_id', 'mode'] : ['room_id', 'mode', 'day', 'start_time', 'end_time', 'preferred_pattern'];
             foreach ($group['after'] as $row) {
                 $model = $byId[$row['id']];
-                $model->fill(array_intersect_key($row, array_flip(['room_id', 'mode', 'day', 'start_time', 'end_time', 'preferred_pattern'])));
+                $model->fill(array_intersect_key($row, array_flip($fields)));
                 if ($model->isDirty()) {
                     $model->save();
                 }
@@ -1043,7 +1167,7 @@ final class RoomRecoveryService
                 'reviewed_at' => $plan->reviewed_at?->toISOString(), 'rejection_reason' => $plan->rejection_reason,
                 'schedule_ids' => $groups->flatMap(fn ($group) => array_column($group['before'], 'id'))->unique()->values()->all(),
                 'enables_sunday' => in_array($plan->status, ['pending_dean', 'pending_vpaa'], true) && ($plan->payload['include_sunday'] ?? false)
-                    && ! $plan->department?->sunday_classes_enabled && $groups->flatMap(fn ($group) => $group['after'])->contains('day', 'Sunday'),
+                    && ! $plan->department?->sunday_classes_enabled && $this->hasFlexibleSundayTransfer($groups),
                 'changes' => $changes, 'preview_schedules' => $previewSchedules];
         })->all();
     }
