@@ -73,11 +73,11 @@ class FacultyUnitCeilingTest extends TestCase
             ->assertJsonPath('released_loads.0.projected_units', 15);
     }
 
-    public function test_going_past_the_ceiling_is_refused(): void
+    public function test_a_two_unit_course_is_refused_at_36_of_36_units(): void
     {
-        $fixture = $this->fixture();
-        $this->carryLoad($fixture, 18);
-        $target = $this->assignable($fixture, 3);
+        $fixture = $this->fixture(['max_units' => 39]);
+        $this->carryLoad($fixture, 36);
+        $target = $this->assignable($fixture, 2);
 
         $this->actingAs($fixture['user'])
             ->patchJson("/api/instructor-assignments/{$target->id}", [
@@ -88,10 +88,11 @@ class FacultyUnitCeilingTest extends TestCase
             ->assertJsonCount(1, 'unit_ceiling_exceeded.instructors')
             ->assertJsonPath('unit_ceiling_exceeded.instructors.0.faculty_id', $fixture['faculty']->id)
             ->assertJsonPath('unit_ceiling_exceeded.instructors.0.tier', 'beyond_ceiling')
-            ->assertJsonPath('unit_ceiling_exceeded.instructors.0.current_units', 18)
-            ->assertJsonPath('unit_ceiling_exceeded.instructors.0.added_units', 3)
-            ->assertJsonPath('unit_ceiling_exceeded.instructors.0.projected_units', 21)
-            ->assertJsonPath('unit_ceiling_exceeded.instructors.0.unit_ceiling', 18)
+            ->assertJsonPath('unit_ceiling_exceeded.instructors.0.current_units', 36)
+            ->assertJsonPath('unit_ceiling_exceeded.instructors.0.added_units', 2)
+            ->assertJsonPath('unit_ceiling_exceeded.instructors.0.projected_units', 38)
+            ->assertJsonPath('unit_ceiling_exceeded.instructors.0.unit_ceiling', 36)
+            ->assertJsonMissingPath('pro_bono_confirmation_required')
             ->assertJsonPath(
                 'unit_ceiling_exceeded.instructors.0.assignment_label',
                 "{$target->course->course_code} — {$target->section->section_name}",
@@ -100,17 +101,18 @@ class FacultyUnitCeilingTest extends TestCase
         $this->assertNull($target->refresh()->faculty_id);
     }
 
-    public function test_a_final_class_can_exceed_the_ceiling_by_two_units_with_confirmation(): void
+    public function test_a_final_course_can_exceed_the_ceiling_by_its_units_that_do_not_fit(): void
     {
         $fixture = $this->fixture(['max_units' => 33]);
         $existing = $this->carryLoad($fixture, 29);
-        $target = $this->assignable($fixture, 3);
+        $target = $this->assignable($fixture, 4);
         $path = "/api/instructor-assignments/{$target->id}";
         $payload = ['faculty_id' => $fixture['faculty']->id];
 
         $warning = $this->actingAs($fixture['user'])->patchJson($path, $payload)
             ->assertStatus(422)
-            ->assertJsonPath('pro_bono_confirmation_required.instructors.0.projected_units', 32)
+            ->assertJsonPath('pro_bono_confirmation_required.instructors.0.projected_units', 33)
+            ->assertJsonPath('pro_bono_confirmation_required.instructors.0.pro_bono_class.units', 4)
             ->assertJsonPath('pro_bono_confirmation_required.instructors.0.unit_ceiling', 30);
 
         $this->assertNull($target->refresh()->faculty_id);
@@ -128,19 +130,15 @@ class FacultyUnitCeilingTest extends TestCase
     {
         $fixture = $this->fixture();
         $existing = $this->carryLoad($fixture, 15);
-        $exact = $this->assignable($fixture, 3);
-        $proBono = $this->assignable($fixture, 2);
+        $proBono = $this->assignable($fixture, 4);
         $next = $this->assignable($fixture, 3);
         $payload = ['faculty_id' => $fixture['faculty']->id];
 
-        $this->actingAs($fixture['user'])
-            ->patchJson("/api/instructor-assignments/{$exact->id}", $payload)
-            ->assertOk()->assertJsonPath('schedule.pro_bono_confirmed', false);
         $path = "/api/instructor-assignments/{$proBono->id}";
-        $token = $this->patchJson($path, $payload)->assertStatus(422)->json('pro_bono_confirmation_required.token');
+        $token = $this->actingAs($fixture['user'])->patchJson($path, $payload)
+            ->assertStatus(422)->json('pro_bono_confirmation_required.token');
         $this->patchJson($path, $payload + ['pro_bono_confirmation' => $token])
             ->assertOk()->assertJsonPath('schedule.pro_bono_confirmed', true);
-        $this->assertFalse($exact->refresh()->pro_bono);
 
         $this->patchJson("/api/instructor-assignments/{$existing->id}", ['faculty_id' => null])->assertOk();
 
@@ -231,9 +229,9 @@ class FacultyUnitCeilingTest extends TestCase
     public function test_a_batch_confirmation_covers_only_its_last_class_and_exact_payload(): void
     {
         $fixture = $this->fixture();
-        $this->carryLoad($fixture, 14);
-        $first = $this->assignable($fixture, 3);
-        $last = $this->assignable($fixture, 3);
+        $this->carryLoad($fixture, 13);
+        $first = $this->assignable($fixture, 4);
+        $last = $this->assignable($fixture, 4);
         $payload = ['assignments' => [[
             'schedule_ids' => [$first->id, $last->id],
             'faculty_id' => $fixture['faculty']->id,
@@ -241,6 +239,7 @@ class FacultyUnitCeilingTest extends TestCase
         $path = '/api/schedules/batch-faculty';
         $warning = $this->actingAs($fixture['user'])->patchJson($path, $payload)
             ->assertStatus(422)
+            ->assertJsonPath('pro_bono_confirmation_required.instructors.0.projected_units', 21)
             ->assertJsonPath('pro_bono_confirmation_required.instructors.0.pro_bono_class.section_id', $last->section_id);
         $token = $warning->json('pro_bono_confirmation_required.token');
 

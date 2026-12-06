@@ -10,8 +10,6 @@ use Illuminate\Support\Facades\DB;
 
 class FacultyLoadService
 {
-    public const MAX_PRO_BONO_OVERAGE = 2;
-
     public function get(?int $departmentId, ?int $semesterId, ?int $programId = null, bool $includeStaffingLoad = false): Collection
     {
         $faculties = $this->faculties($departmentId, $programId);
@@ -182,7 +180,7 @@ class FacultyLoadService
         $finalClass = end($newClasses) ?: null;
         $pastCeiling = $overage > 0 && ($projected > $current || $finalClass !== null);
         $canConfirm = $pastCeiling && ! $hasConfirmedProBono && $finalClass !== null
-            && $overage <= self::MAX_PRO_BONO_OVERAGE && $finalClass['units'] >= $overage;
+            && $projected - $finalClass['units'] < $ceiling;
 
         $refusalReason = match (true) {
             $hasConfirmedProBono && $finalClass !== null => 'pro_bono_used',

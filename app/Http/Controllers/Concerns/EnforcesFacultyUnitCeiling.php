@@ -4,7 +4,6 @@ namespace App\Http\Controllers\Concerns;
 
 use App\Models\Course;
 use App\Models\Schedule;
-use App\Services\FacultyLoadService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
@@ -90,8 +89,8 @@ trait EnforcesFacultyUnitCeiling
                 $name,
             ),
             default => sprintf(
-                '%s would carry %d of %d units. Only one final class may take the load up to %d units over the limit. Choose another instructor.',
-                $name, $projected, $ceiling, FacultyLoadService::MAX_PRO_BONO_OVERAGE,
+                '%s would carry %d of %d units. A final Pro-Bono class can only be added while the load is below the limit. Choose another instructor.',
+                $name, $projected, $ceiling,
             ),
         };
     }
