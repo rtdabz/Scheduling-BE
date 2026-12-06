@@ -14,8 +14,9 @@ use App\Services\Scheduling\Schedule\ApprovedCourseProtection;
 use App\Services\Scheduling\Schedule\ScheduleAuthorizationService;
 use App\Services\Scheduling\Support\SchedulingPolicy;
 use App\Support\ApiCache;
-use Illuminate\Http\Request;
 use Illuminate\Http\Exceptions\HttpResponseException;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
@@ -93,13 +94,9 @@ class CurriculumController extends Controller
         $curriculum->setAttribute('lifecycle_label', $match?->lifecycle_label);
     }
 
-    private function rejectIfStillInUse(Curriculum $curriculum, string $targetStatus): ?\Illuminate\Http\JsonResponse
+    private function rejectIfStillInUse(Curriculum $curriculum, string $targetStatus): ?JsonResponse
     {
-        $isDeactivation = $targetStatus === 'deactivated';
-        $usage = $isDeactivation
-            ? $curriculum->activeSemesterScheduledSections()
-            : $curriculum->scheduledSections()->where('sections.status', 'active');
-        $sections = $usage
+        $sections = $curriculum->activeSemesterScheduledSections()
             ->orderBy('year_level')
             ->orderBy('section_name')
             ->get(['id', 'section_name', 'year_level']);
@@ -113,12 +110,11 @@ class CurriculumController extends Controller
 
         return response()->json([
             'message' => sprintf(
-                'Cannot %s this curriculum. %d active section%s already ha%s a schedule plotted from it%s (%s%s).',
-                $isDeactivation ? 'deactivate' : 'archive',
+                'Cannot %s this curriculum. %d active section%s already ha%s a schedule plotted from it in the active semester (%s%s).',
+                $targetStatus === 'deactivated' ? 'deactivate' : 'archive',
                 $sections->count(),
                 $sections->count() === 1 ? '' : 's',
                 $sections->count() === 1 ? 's' : 've',
-                $isDeactivation ? ' in the active semester' : '',
                 $names,
                 $overflow,
             ),
@@ -260,7 +256,7 @@ class CurriculumController extends Controller
         }
 
         $result = DB::transaction(function () use ($request, $curriculum, $validated) {
-            if (($validated['status'] ?? null) === 'deactivated') {
+            if (in_array($validated['status'] ?? null, ['deactivated', 'archived'], true)) {
                 Semester::lockPeriods();
             }
             $curriculum = Curriculum::query()->lockForUpdate()->findOrFail($curriculum->id);
@@ -269,7 +265,7 @@ class CurriculumController extends Controller
             }
 
             $newStatus = $validated['status'] ?? $curriculum->status;
-            if ($newStatus !== 'active' && $curriculum->status === 'active'
+            if ($newStatus !== 'active' && $newStatus !== $curriculum->status
                 && ($blocked = $this->rejectIfStillInUse($curriculum, $newStatus)) !== null) {
                 return $blocked;
             }
@@ -300,11 +296,10 @@ class CurriculumController extends Controller
         if (! $this->canAuthor($request, $curriculum)) {
             return $this->authorRefusal($request, $curriculum);
         }
-        if (($blocked = $this->rejectIfStillInUse($curriculum, 'archived')) !== null) {
-            return $blocked;
+        $result = $this->changeStatus($request, $curriculum, 'archived');
+        if (! $result instanceof Curriculum) {
+            return $result;
         }
-
-        $curriculum->update(['status' => 'archived']);
 
         ApiCache::forgetGroups(['curriculum.index', 'courses.index', 'initial.data']);
 
@@ -367,27 +362,7 @@ class CurriculumController extends Controller
             'status' => 'required|string|in:active,deactivated,archived',
         ]);
 
-        $result = DB::transaction(function () use ($request, $curriculum, $validated) {
-            if ($validated['status'] === 'deactivated') {
-                Semester::lockPeriods();
-            }
-            $curriculum = Curriculum::query()->lockForUpdate()->findOrFail($curriculum->id);
-            if (! $this->canAuthor($request, $curriculum)) {
-                return $this->authorRefusal($request, $curriculum);
-            }
-
-            if ($validated['status'] === 'active' && $curriculum->status !== 'active') {
-                $this->ensureCoursesAvailableForActivation($curriculum);
-            }
-            if ($validated['status'] !== 'active'
-                && ($blocked = $this->rejectIfStillInUse($curriculum, $validated['status'])) !== null) {
-                return $blocked;
-            }
-
-            $curriculum->update(['status' => $validated['status']]);
-
-            return $curriculum;
-        }, 3);
+        $result = $this->changeStatus($request, $curriculum, $validated['status']);
         if (! $result instanceof Curriculum) {
             return $result;
         }
@@ -396,6 +371,31 @@ class CurriculumController extends Controller
         ApiCache::forgetGroups(['curriculum.index', 'courses.index', 'initial.data']);
 
         return response()->json($result);
+    }
+
+    private function changeStatus(Request $request, Curriculum $curriculum, string $status): Curriculum|JsonResponse
+    {
+        return DB::transaction(function () use ($request, $curriculum, $status) {
+            if ($status !== 'active') {
+                Semester::lockPeriods();
+            }
+            $curriculum = Curriculum::query()->lockForUpdate()->findOrFail($curriculum->id);
+            if (! $this->canAuthor($request, $curriculum)) {
+                return $this->authorRefusal($request, $curriculum);
+            }
+
+            if ($status === 'active' && $curriculum->status !== 'active') {
+                $this->ensureCoursesAvailableForActivation($curriculum);
+            }
+            if ($status !== 'active'
+                && ($blocked = $this->rejectIfStillInUse($curriculum, $status)) !== null) {
+                return $blocked;
+            }
+
+            $curriculum->update(['status' => $status]);
+
+            return $curriculum;
+        }, 3);
     }
 
     private function ensureCoursesAvailableForActivation(Curriculum $curriculum): void

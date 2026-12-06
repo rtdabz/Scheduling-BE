@@ -309,7 +309,8 @@ class MultipleCurriculaPerSemesterTest extends TestCase
         $this->assertSame('active', $fixture['old']->refresh()->status);
     }
 
-    public function test_semester_activation_limits_deactivation_to_schedules_in_the_new_semester(): void
+    #[DataProvider('curriculumArchiveRequests')]
+    public function test_semester_activation_allows_archiving_with_only_earlier_schedules(string $method, string $suffix, array $payload): void
     {
         $fixture = $this->fixture();
         $previousSchedule = $this->plot($fixture, $fixture['year2'], $fixture['old'], $fixture['oldCourse']);
@@ -345,7 +346,8 @@ class MultipleCurriculaPerSemesterTest extends TestCase
             ->assertOk()->assertJsonPath('status', 'deactivated');
         $this->patchJson($newUrl.'/status', ['status' => 'deactivated'])
             ->assertUnprocessable()->assertJsonPath('blocking_sections.0.id', $nextSection->id);
-        $this->deleteJson($oldUrl)->assertUnprocessable();
+        $this->json($method, $oldUrl.$suffix, $payload)->assertOk();
+        $this->assertSame('archived', $fixture['old']->refresh()->status);
         $this->assertDatabaseHas('schedules', [
             'id' => $previousSchedule->id, 'curriculum_id' => $fixture['old']->id,
             'semester_id' => $fixture['semester']->id, 'deleted_at' => null,
@@ -353,17 +355,33 @@ class MultipleCurriculaPerSemesterTest extends TestCase
         $this->assertSame($fixture['old']->id, $fixture['year2']->fresh()->curriculum_id);
     }
 
+    public static function curriculumArchiveRequests(): array
+    {
+        return [
+            'status endpoint' => ['PATCH', '/status', ['status' => 'archived']],
+            'update endpoint' => ['PUT', '', ['status' => 'archived']],
+            'delete endpoint' => ['DELETE', '', []],
+        ];
+    }
+
     public function test_a_curriculum_with_a_plotted_schedule_cannot_be_archived(): void
     {
         $fixture = $this->fixture();
         $this->plot($fixture, $fixture['year2'], $fixture['old'], $fixture['oldCourse']);
+        $url = '/api/curriculum/'.$fixture['old']->id;
 
         $this->actingAs($fixture['secretary'])
-            ->patchJson('/api/curriculum/'.$fixture['old']->id.'/status', ['status' => 'archived'])
-            ->assertStatus(422)
+            ->patchJson($url.'/status', ['status' => 'archived'])
+            ->assertUnprocessable()
             ->assertJsonPath('blocking_sections.0.section_name', 'IT 2A');
 
         $this->assertSame('active', $fixture['old']->refresh()->status);
+
+        $fixture['old']->update(['status' => 'deactivated']);
+
+        $this->putJson($url, ['status' => 'archived'])->assertUnprocessable();
+        $this->deleteJson($url)->assertUnprocessable();
+        $this->assertSame('deactivated', $fixture['old']->refresh()->status);
     }
 
     /**
