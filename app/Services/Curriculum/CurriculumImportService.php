@@ -26,7 +26,6 @@ final class CurriculumImportService
 
     public function __construct(
         private readonly CurriculumImportValidator $validator,
-        private readonly CurriculumImportSettings $settings,
     ) {}
 
     /**
@@ -73,7 +72,6 @@ final class CurriculumImportService
         }
 
         if ($result['status'] === 201) {
-            Course::syncPlacementFromCurricula(array_column($result['body']['rows'], 'course_id'));
             ApiCache::forgetGroups(['curriculum.index', 'courses.index', 'initial.data']);
         }
 
@@ -113,7 +111,8 @@ final class CurriculumImportService
      */
     private function write(array $payload, string $payloadHash, Departments $locked, User $user): array
     {
-        if ((int) $locked->curriculum_import_settings_revision !== (int) $payload['expected_settings_revision']) {
+        $settingsRevision = $payload['draft_settings']['basis_revision'] ?? $locked->curriculum_import_settings_revision;
+        if ((int) $settingsRevision !== (int) $payload['expected_settings_revision']) {
             throw new CurriculumImportConflict('Import settings changed after this draft was validated. Validate the draft again before importing.');
         }
 
@@ -123,12 +122,6 @@ final class CurriculumImportService
         }
         if (! hash_equals($validation['fingerprint'], (string) $payload['fingerprint'])) {
             throw new CurriculumImportConflict('The reviewed import outcome changed after validation. Validate the draft again before importing.');
-        }
-
-        // The course archive action locks the same rows before checking for active curricula.
-        $reusedIds = collect($validation['rows'])->where('catalog.action', 'reuse')->pluck('catalog.course_id')->unique()->all();
-        if ($reusedIds !== [] && Course::query()->whereKey($reusedIds)->orderBy('id')->lockForUpdate()->pluck('id')->count() !== count($reusedIds)) {
-            throw new CurriculumImportConflict('A course was archived after validation. Validate the draft again before importing.');
         }
 
         $metadata = $validation['metadata'];
@@ -152,17 +145,8 @@ final class CurriculumImportService
         ]);
 
         $courseIds = [];
-        $created = 0;
-        $reused = 0;
         foreach ($validation['rows'] as $row) {
-            if ($row['catalog']['action'] === 'reuse') {
-                $courseIds[$row['row_id']] = (int) $row['catalog']['course_id'];
-                $reused++;
-
-                continue;
-            }
-
-            $course = Course::create([
+            $course = new Course([
                 'course_code' => $row['code'],
                 'course_name' => $row['title'],
                 // Legacy fields keep holding credits, so existing scheduling derives durations exactly as for manual encoding.
@@ -181,8 +165,9 @@ final class CurriculumImportService
                 'program_id' => $metadata['program_id'],
                 'status' => 'active',
             ]);
+            $course->import_curriculum_scope = $curriculum->id;
+            $course->save();
             $courseIds[$row['row_id']] = (int) $course->id;
-            $created++;
         }
 
         $draftRows = collect($payload['rows'])->keyBy('row_id');
@@ -218,7 +203,7 @@ final class CurriculumImportService
             'row_id' => $row['row_id'],
             'course_id' => $courseIds[$row['row_id']],
             'code' => $row['code'],
-            'action' => $row['catalog']['action'] === 'reuse' ? 'reused' : 'created',
+            'action' => 'created',
         ], $validation['rows']);
 
         $summary = [
@@ -234,8 +219,8 @@ final class CurriculumImportService
                 'status' => $curriculum->status,
                 'notes' => $curriculum->notes,
             ],
-            'created_count' => $created,
-            'reused_count' => $reused,
+            'created_count' => count($courseIds),
+            'reused_count' => 0,
             'rows' => $mapping,
             'groups' => $validation['groups'],
             'totals' => $validation['totals'],
@@ -277,8 +262,6 @@ final class CurriculumImportService
                 'confirmation' => $summary['confirmation'],
                 'settings' => $validation['settings'] + [
                     'revision' => $validation['settings_revision'],
-                    'rules' => $this->settings->rules((int) $locked->id)
-                        ->map(fn ($rule): array => $rule->only(['id', 'match_kind', 'match_value', 'category', 'enabled']))->values()->all(),
                 ],
             ],
             'summary' => $summary,

@@ -268,6 +268,14 @@ class CoursesController extends Controller
             Semester::lockPeriods();
             $course = Course::query()->lockForUpdate()->findOrFail($course->id);
             app(ApprovedCourseProtection::class)->assertCanUpdate($course, $validated);
+            if (isset($validated['course_code']) && $validated['course_code'] !== $course->course_code
+                && DB::table('curriculum_course as current_placement')
+                    ->join('curriculum_course as other_placement', 'other_placement.curriculum_id', '=', 'current_placement.curriculum_id')
+                    ->join('courses as other_course', 'other_course.id', '=', 'other_placement.course_id')
+                    ->where('current_placement.course_id', $course->id)
+                    ->where('other_course.id', '!=', $course->id)->where('other_course.course_code', $validated['course_code'])->exists()) {
+                throw ValidationException::withMessages(['course_code' => 'A course code can only be placed once in a curriculum.']);
+            }
             $original = $course->getAttributes();
             $course->update($validated);
             $this->revisionChanges->recordCourseChanged($original, $course, $request->user()?->id);

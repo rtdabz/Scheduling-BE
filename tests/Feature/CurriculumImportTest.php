@@ -8,6 +8,7 @@ use App\Models\CurriculumClassificationRule;
 use App\Models\CurriculumImport;
 use App\Models\Departments;
 use App\Models\Program;
+use App\Models\Schedule;
 use App\Models\Sections;
 use App\Models\Semester;
 use App\Models\User;
@@ -491,7 +492,7 @@ class CurriculumImportTest extends TestCase
             ->assertJsonMissingPath('acknowledged');
     }
 
-    public function test_the_review_compares_each_field_once_and_never_implies_a_reused_course_changes(): void
+    public function test_the_review_compares_each_field_once_using_the_current_draft(): void
     {
         $this->tccRules();
         $existing = Course::create([
@@ -510,23 +511,22 @@ class CurriculumImportTest extends TestCase
         $code = $changes->firstWhere('original', 'I1 125');
         $this->assertSame(['code', 'IT 125', 'correction', ['suspicious_code']], [$code['field'], $code['imported'], $code['kind'], $code['flags']]);
 
-        // The reused course keeps its catalog title; a spacing/case difference is information only.
         $gec = collect($response->json('rows'))->firstWhere('code', 'GEC 1');
-        $this->assertSame('reuse', $gec['catalog']['action']);
+        $this->assertSame('create', $gec['catalog']['action']);
+        $this->assertSame('Understanding the Self', $gec['title']);
         $title = $changes->first(fn (array $change): bool => $change['row_id'] === $gec['row_id'] && $change['field'] === 'title');
-        $this->assertSame(['catalog', 'understanding  the SELF', true], [$title['kind'], $title['imported'], $title['formatting']]);
-        $this->assertStringContainsString('reused unchanged', $title['note']);
+        $this->assertNull($title);
 
         $category = $changes->first(fn (array $change): bool => $change['code'] === 'IT 101' && $change['field'] === 'category');
         $this->assertSame(['Rule suggests Major (prefix "IT")', 'Minor'], [$category['original'], $category['imported']]);
         $this->assertSame([], collect($response->json('issues'))->whereIn('code', ['category_override', 'catalog_title_mismatch', 'extraction_flag', 'source_correction'])->values()->all());
 
-        $this->actingAs($this->secretary)->postJson('/api/curriculum-imports', $this->commitPayload($payload))->assertCreated()->assertJsonPath('reused_count', 1);
+        $this->actingAs($this->secretary)->postJson('/api/curriculum-imports', $this->commitPayload($payload))->assertCreated()->assertJsonPath('reused_count', 0);
         $this->assertSame('understanding  the SELF', $existing->fresh()->course_name);
         $this->assertSame('minor', Course::where('course_code', 'IT 101')->value('course_category'));
     }
 
-    public function test_a_catalog_title_edit_after_validation_makes_the_reviewed_reuse_stale(): void
+    public function test_a_catalog_title_edit_after_validation_does_not_change_the_reviewed_draft(): void
     {
         $this->tccRules();
         $existing = Course::create([
@@ -537,8 +537,10 @@ class CurriculumImportTest extends TestCase
         $payload = $this->commitPayload($this->withoutErrors($this->reviewedFixture()));
         $existing->update(['course_name' => 'Self and Society']);
 
-        $this->actingAs($this->secretary)->postJson('/api/curriculum-imports', $payload)->assertStatus(409);
-        $this->assertSame(0, Curriculum::count());
+        $result = $this->actingAs($this->secretary)->postJson('/api/curriculum-imports', $payload)->assertCreated();
+        $curriculum = Curriculum::findOrFail($result->json('curriculum.id'));
+        $this->assertSame('Understanding the Self', $curriculum->courses()->where('course_code', 'GEC 1')->sole()->course_name);
+        $this->assertSame('Self and Society', $existing->fresh()->course_name);
     }
 
     public function test_historical_imports_with_reasons_stay_readable_and_replay(): void
@@ -561,7 +563,7 @@ class CurriculumImportTest extends TestCase
         $this->assertSame(1, Curriculum::count());
     }
 
-    public function test_catalog_changes_after_validation_reject_the_stale_preview(): void
+    public function test_a_catalog_course_created_after_validation_does_not_block_import(): void
     {
         $this->tccRules();
         $payload = $this->commitPayload($this->withoutErrors($this->reviewedFixture()));
@@ -572,9 +574,8 @@ class CurriculumImportTest extends TestCase
             'program_id' => $this->program->id,
         ]);
 
-        $this->actingAs($this->secretary)->postJson('/api/curriculum-imports', $payload)->assertStatus(409);
-        $this->assertSame(0, Curriculum::count());
-        $this->assertSame(1, Course::count());
+        $this->actingAs($this->secretary)->postJson('/api/curriculum-imports', $payload)->assertCreated();
+        $this->assertSame(2, Course::where('course_code', 'GEC 1')->count());
     }
 
     public function test_settings_changed_since_validation_reject_the_commit(): void
@@ -587,33 +588,85 @@ class CurriculumImportTest extends TestCase
         $this->assertSame(0, Curriculum::count());
     }
 
-    public function test_compatible_catalog_courses_are_reused_unchanged_and_mismatches_block(): void
+    public function test_same_program_imports_keep_their_own_rules_courses_and_approved_schedule(): void
     {
-        $this->tccRules();
-        $teaching = Departments::create(['department_name' => 'General Education', 'department_code' => 'GE']);
-        $existing = Course::create([
-            'course_code' => 'GEC 1', 'course_name' => 'Understanding the Self', 'lecture_hours' => 3, 'lab_hours' => 0, 'units' => 3,
-            'course_category' => 'minor', 'year_level' => '1', 'semester' => '1st', 'department_id' => $this->department->id,
-            'teaching_department_id' => $teaching->id,
+        $this->saveRules([['match_value' => 'GEE', 'category' => 'minor']]);
+        $rows = collect($this->fixture()['rows']);
+        $payload = $this->fixture();
+        $payload['rows'] = [$rows->firstWhere('code', 'GEE 4')];
+        $payload['groups'] = [];
+        $payload['notes'] = [];
+        $payload['draft_settings'] = [
+            'basis_revision' => (int) $this->department->fresh()->curriculum_import_settings_revision,
+            'lecture_minutes_per_unit' => 60,
+            'laboratory_minutes_per_unit' => 180,
+            'rules' => [['match_kind' => 'prefix', 'match_value' => 'GEE', 'category' => 'minor']],
+        ];
+        $previousImport = $this->postJson('/api/curriculum-imports', $this->commitPayload($payload))->assertCreated();
+        $previousCurriculum = Curriculum::findOrFail($previousImport->json('curriculum.id'));
+        $previousCourse = $previousCurriculum->courses()->sole();
+        $semester = Semester::create(['academic_year' => '2026-2027', 'semester' => '1st', 'is_active' => true, 'is_enabled' => true]);
+        $section = Sections::create([
+            'section_name' => 'BSIT 1A', 'year_level' => '1', 'semester' => '1st', 'status' => 'active',
+            'department_id' => $this->department->id, 'program_id' => $this->program->id,
+            'semester_id' => $semester->id, 'curriculum_id' => $previousCurriculum->id,
         ]);
-        $conflict = Course::create([
-            'course_code' => 'GEC 2', 'course_name' => 'Readings in Philippine History', 'lecture_hours' => 2, 'lab_hours' => 1, 'units' => 3,
-            'course_category' => 'minor', 'year_level' => '1', 'semester' => '2nd', 'department_id' => $this->department->id,
-        ]);
+        $schedule = Schedule::create([
+            'course_id' => $previousCourse->id, 'semester_id' => $semester->id, 'section_id' => $section->id,
+            'department_id' => $this->department->id, 'program_id' => $this->program->id, 'curriculum_id' => $previousCurriculum->id,
+            'day' => 'Monday', 'start_time' => '08:00', 'end_time' => '09:00', 'status' => 'faculty_assignment',
+        ])->refresh();
+        $previousRecord = CurriculumImport::findOrFail($previousImport->json('import_id'))->record;
 
-        $payload = $this->reviewedFixture();
-        $payload['metadata']['program_id'] = null;
-        $validation = $this->validateDraft($payload);
-        $issues = collect($validation->json('issues'));
-        $rows = collect($validation->json('rows'))->keyBy('code');
-        $this->assertSame('reuse', $rows['GEC 1']['catalog']['action']);
-        $this->assertSame($existing->id, $rows['GEC 1']['catalog']['course_id']);
-        $this->assertSame('blocked', $rows['GEC 2']['catalog']['action']);
-        $this->assertTrue($issues->contains('code', 'catalog_credit_mismatch'));
+        $payload['draft_settings']['rules'][0]['category'] = 'major';
+        $payload['draft_settings']['lecture_minutes_per_unit'] = 90;
+        $this->validateDraft($payload)->assertJsonPath('valid', true)
+            ->assertJsonPath('rows.0.category', 'major')->assertJsonPath('rows.0.lecture_minutes', 270)
+            ->assertJsonPath('rows.0.catalog.action', 'create');
+        $commit = $this->commitPayload($payload, 'import-same-program-draft-two');
+        $edited = $commit;
+        $edited['draft_settings']['rules'][0]['category'] = 'minor';
+        $this->postJson('/api/curriculum-imports', $edited)->assertConflict();
 
-        $this->assertSame([2, 1, 3], [(int) $conflict->fresh()->lecture_hours, (int) $conflict->fresh()->lab_hours, (int) $conflict->fresh()->units]);
-        $this->assertSame($teaching->id, (int) $existing->fresh()->teaching_department_id);
+        // A change to the shared defaults after review cannot change this draft.
+        $this->saveRules([['match_value' => 'GEE', 'category' => 'minor']], 120, 180);
+        $import = $this->postJson('/api/curriculum-imports', $commit)->assertCreated()
+            ->assertJsonPath('created_count', 1)->assertJsonPath('reused_count', 0);
+        $newCurriculum = Curriculum::findOrFail($import->json('curriculum.id'));
+        $newCourse = $newCurriculum->courses()->sole();
+        $this->assertNotSame($previousCourse->id, $newCourse->id);
+        $this->assertSame('GEE 4', $newCourse->course_code);
+        $this->assertSame('major', $newCourse->course_category);
+        $this->assertSame(270, (int) $newCourse->pivot->lecture_minutes);
+        $this->assertSame('minor', $previousCourse->fresh()->course_category);
+        $this->assertSame(180, (int) $previousCurriculum->courses()->sole()->pivot->lecture_minutes);
+        $this->assertSame($previousRecord, CurriculumImport::findOrFail($previousImport->json('import_id'))->record);
+        $this->assertSame($schedule->getAttributes(), $schedule->fresh()->getAttributes());
+        $record = CurriculumImport::findOrFail($import->json('import_id'))->record;
+        $this->assertSame('major', $record['settings']['rules'][0]['category']);
+        $this->assertSame(90, $record['settings']['lecture_minutes_per_unit']);
+
+        unset($payload['draft_settings']);
+        $this->validateDraft($payload)->assertJsonPath('rows.0.category', 'minor')
+            ->assertJsonPath('rows.0.lecture_minutes', 360)->assertJsonPath('rows.0.catalog.action', 'create');
     }
+
+    public function test_invalid_draft_classification_settings_are_rejected(): void
+    {
+        $payload = $this->fixture();
+        $payload['draft_settings'] = [
+            'basis_revision' => 1,
+            'lecture_minutes_per_unit' => 60,
+            'laboratory_minutes_per_unit' => 180,
+            'rules' => [
+                ['match_kind' => 'prefix', 'match_value' => 'GEE', 'category' => 'major'],
+                ['match_kind' => 'prefix', 'match_value' => ' gee ', 'category' => 'minor'],
+            ],
+        ];
+        $this->actingAs($this->secretary)->postJson('/api/curriculum-imports/validate', $payload)
+            ->assertUnprocessable()->assertJsonValidationErrors('draft_settings.rules.1.match_value');
+    }
+
 
     public function test_new_program_import_is_independent_of_a_legacy_course_handoff(): void
     {
@@ -649,7 +702,7 @@ class CurriculumImportTest extends TestCase
         $this->assertFalse($newCourse->teachingAssignments()->exists());
         $this->assertSame($legacy->id, $legacyCurriculum->courses()->sole()->id);
         $this->assertSame($receiver->id, $legacy->forSemester($semester->id)->teaching_program_id);
-        $this->validateDraft($payload)->assertJsonPath('rows.0.catalog.course_id', $newCourse->id);
+        $this->validateDraft($payload)->assertJsonPath('rows.0.catalog.action', 'create');
 
         Sections::create([
             'section_name' => 'BSIT 1A', 'year_level' => '1', 'semester' => '1st', 'department_id' => $this->department->id,
@@ -904,12 +957,19 @@ class CurriculumImportTest extends TestCase
         $before = DB::table('curriculum_course')->orderBy('id')->get()->map(fn ($row) => (array) $row)->all();
         $courses = Course::query()->orderBy('id')->get(['id', 'lecture_hours', 'lab_hours', 'units', 'course_category'])->toArray();
 
-        $this->saveRules([['match_value' => 'IT', 'category' => 'minor']], 90, 120);
+        $head = $this->createProgramHead();
+        $settings = $this->actingAs($head)->getJson('/api/curriculum-import-settings')->assertOk()->json();
+        $this->putJson('/api/curriculum-import-settings', [
+            'expected_revision' => $settings['revision'],
+            'lecture_minutes_per_unit' => 90,
+            'laboratory_minutes_per_unit' => 120,
+            'rules' => $settings['rules'],
+        ])->assertOk();
 
         $this->assertSame($before, DB::table('curriculum_course')->orderBy('id')->get()->map(fn ($row) => (array) $row)->all());
         $this->assertSame($courses, Course::query()->orderBy('id')->get(['id', 'lecture_hours', 'lab_hours', 'units', 'course_category'])->toArray());
 
-        $copy = $this->actingAs($this->secretary)->postJson('/api/curriculum/'.$curriculumId.'/duplicate')->assertCreated();
+        $copy = $this->postJson('/api/curriculum/'.$curriculumId.'/duplicate')->assertCreated();
         $copied = DB::table('curriculum_course')->where('curriculum_id', $copy->json('id'))->get()->keyBy('course_id');
         foreach (DB::table('curriculum_course')->where('curriculum_id', $curriculumId)->get() as $original) {
             $this->assertSame($original->conversion_snapshot, $copied[$original->course_id]->conversion_snapshot);

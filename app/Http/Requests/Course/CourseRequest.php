@@ -66,10 +66,11 @@ abstract class CourseRequest extends FormRequest
         ];
     }
 
-    protected function uniqueCourseCode(mixed $departmentId, mixed $programId): Unique
+    protected function uniqueCourseCode(mixed $departmentId, mixed $programId, int $importScope = 0): Unique
     {
         return Rule::unique('courses', 'course_code')->where(
-            fn ($query) => $query->where('department_id', $departmentId)->where('program_id', $programId),
+            fn ($query) => $query->where('department_id', $departmentId)
+                ->where('program_id', $programId)->where('import_curriculum_scope', $importScope),
         );
     }
 

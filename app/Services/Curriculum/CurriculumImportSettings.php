@@ -50,7 +50,7 @@ final class CurriculumImportSettings
     /**
      * An exact match wins, otherwise use the longest matching prefix.
      *
-     * @param  Collection<int, CurriculumClassificationRule>  $rules
+     * @param  Collection<int, object>  $rules
      * @return array{id: int|null, match_kind: string, match_value: string, category: string}|null
      */
     public static function classify(string $normalizedCode, Collection $rules): ?array
@@ -145,28 +145,26 @@ final class CurriculumImportSettings
     }
 
     /**
-     * Replaces the department's rates and rules atomically.
-     * Existing placements, courses, and schedules are never recalculated.
-     *
-     * @param  array{expected_revision: int, lecture_minutes_per_unit: int, laboratory_minutes_per_unit: int, rules: list<array<string, mixed>>, acknowledge_overlaps?: bool}  $input
+     * @param  list<array<string, mixed>>  $inputRules
+     * @return list<array{match_kind: string, match_value: string, category: string, enabled: bool}>
      */
-    public function update(Departments $department, array $input): Departments
+    public static function normalizeRules(array $inputRules, string $field = 'rules'): array
     {
         $rules = [];
         $errors = [];
         $seen = [];
-        foreach ($input['rules'] as $index => $rule) {
+        foreach ($inputRules as $index => $rule) {
             $kind = $rule['match_kind'] ?? CurriculumClassificationRule::KIND_PREFIX;
             $value = self::normalizeCode($rule['match_value'] ?? '');
             $maxLength = $kind === CurriculumClassificationRule::KIND_EXACT ? self::MAX_EXACT_LENGTH : self::MAX_PREFIX_LENGTH;
             $label = $kind === CurriculumClassificationRule::KIND_EXACT ? 'exact code' : 'prefix';
             if ($value === '' || mb_strlen($value) > $maxLength || preg_match('/\p{Cc}/u', $value)) {
-                $errors["rules.$index.match_value"] = sprintf('Enter a %s of 1 to %d printable characters.', $label, $maxLength);
+                $errors["$field.$index.match_value"] = sprintf('Enter a %s of 1 to %d printable characters.', $label, $maxLength);
 
                 continue;
             }
             if (isset($seen[$kind][$value])) {
-                $errors["rules.$index.match_value"] = sprintf('The %s "%s" is listed more than once.', $label, $value);
+                $errors["$field.$index.match_value"] = sprintf('The %s "%s" is listed more than once.', $label, $value);
 
                 continue;
             }
@@ -182,6 +180,17 @@ final class CurriculumImportSettings
             throw ValidationException::withMessages($errors);
         }
 
+        return $rules;
+    }
+
+    /**
+     * Replaces the department's default rates and rules atomically.
+     *
+     * @param  array{expected_revision: int, lecture_minutes_per_unit: int, laboratory_minutes_per_unit: int, rules: list<array<string, mixed>>, acknowledge_overlaps?: bool}  $input
+     */
+    public function update(Departments $department, array $input): Departments
+    {
+        $rules = self::normalizeRules($input['rules']);
         $overlaps = self::overlaps($rules);
         if ($overlaps !== [] && ! ($input['acknowledge_overlaps'] ?? false)) {
             throw ValidationException::withMessages([

@@ -47,7 +47,7 @@ class UpdateCourseRequest extends CourseRequest
             ...$rules,
             'course_code' => [
                 ...$rules['course_code'],
-                $this->uniqueCourseCode($departmentId, $this->targetProgramId())->ignore($course->id),
+                $this->uniqueCourseCode($departmentId, $this->targetProgramId(), (int) $course->import_curriculum_scope)->ignore($course->id),
             ],
             'room_type_required' => 'sometimes|required|in:lecture,laboratory,field,online',
             'year_level' => 'sometimes|required|in:1,2,3,4',

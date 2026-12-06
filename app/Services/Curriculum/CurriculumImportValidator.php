@@ -2,7 +2,6 @@
 
 namespace App\Services\Curriculum;
 
-use App\Models\Course;
 use App\Models\Departments;
 use App\Models\Program;
 use App\Models\User;
@@ -45,6 +44,7 @@ final class CurriculumImportValidator
     {
         $maxLecture = SchedulingPolicy::maxHoursPerComponent();
         $maxLab = SchedulingPolicy::maxHoursPerComponent();
+        $draftRate = ['required_with:draft_settings', 'integer', 'min:0', 'max:'.CurriculumImportSettings::MAX_MINUTES_PER_UNIT, 'multiple_of:'.SchedulingPolicy::SLOT_MINUTES];
 
         return [
             'request_key' => [$commit ? 'required' : 'nullable', 'string', 'min:8', 'max:100', 'regex:/^[A-Za-z0-9_-]+$/'],
@@ -52,6 +52,16 @@ final class CurriculumImportValidator
             'expected_settings_revision' => [$commit ? 'required' : 'nullable', 'integer', 'min:1'],
             // The single final confirmation of the reviewed outcome named by `fingerprint`.
             'confirmed' => $commit ? ['required', 'accepted'] : ['prohibited'],
+
+            'draft_settings' => 'sometimes|required|array:basis_revision,lecture_minutes_per_unit,laboratory_minutes_per_unit,rules',
+            'draft_settings.basis_revision' => 'required_with:draft_settings|integer|min:1',
+            'draft_settings.lecture_minutes_per_unit' => $draftRate,
+            'draft_settings.laboratory_minutes_per_unit' => $draftRate,
+            'draft_settings.rules' => 'present_with:draft_settings|array|list|max:'.CurriculumImportSettings::MAX_RULES,
+            'draft_settings.rules.*' => 'array:match_kind,match_value,category',
+            'draft_settings.rules.*.match_kind' => 'required|string|in:prefix,exact',
+            'draft_settings.rules.*.match_value' => 'required|string|max:'.CurriculumImportSettings::MAX_EXACT_LENGTH,
+            'draft_settings.rules.*.category' => 'required|string|in:major,minor',
 
             'source' => 'required|array',
             'source.filename' => 'required|string|max:255',
@@ -140,9 +150,13 @@ final class CurriculumImportValidator
     {
         $issues = new IssueList;
         $changes = [];
-        $rules = $this->settings->rules((int) $department->id);
-        $lectureRate = (int) $department->lecture_minutes_per_unit;
-        $labRate = (int) $department->laboratory_minutes_per_unit;
+        $draftSettings = $payload['draft_settings'] ?? null;
+        $rules = $draftSettings === null
+            ? $this->settings->rules((int) $department->id)
+            : collect(CurriculumImportSettings::normalizeRules($draftSettings['rules'], 'draft_settings.rules'))->map(fn (array $rule): object => (object) $rule);
+        $lectureRate = (int) ($draftSettings['lecture_minutes_per_unit'] ?? $department->lecture_minutes_per_unit);
+        $labRate = (int) ($draftSettings['laboratory_minutes_per_unit'] ?? $department->laboratory_minutes_per_unit);
+        $settingsRevision = (int) ($draftSettings['basis_revision'] ?? $department->curriculum_import_settings_revision);
 
         $metadata = $this->validateMetadata($payload['metadata'], $department, $user, $issues);
 
@@ -151,33 +165,30 @@ final class CurriculumImportValidator
             $byCode[CurriculumImportSettings::normalizeCode($row['code'])][] = $row['row_id'];
         }
 
-        $catalog = Course::withTrashed()
-            ->forCurriculumCatalog((int) $department->id, $metadata['program_id'])
-            ->get()
-            ->groupBy(fn (Course $course): string => CurriculumImportSettings::normalizeCode($course->course_code));
-
         $resolved = [];
         foreach ($payload['rows'] as $row) {
-            $resolved[$row['row_id']] = $this->validateRow($row, $byCode, $catalog, $rules, $lectureRate, $labRate, $issues);
-            array_push($changes, ...$this->rowChanges($row, $resolved[$row['row_id']]));
+            $result = $this->validateRow($row, $byCode, $rules, $lectureRate, $labRate, $issues);
+            $resolved[$row['row_id']] = $result;
+            array_push($changes, ...$this->rowChanges($row, $result));
         }
 
         [$groups, $totals] = $this->validateGroups($payload['groups'], $payload['rows'], $issues);
         $notes = CurriculumNotes::validate($payload, $issues);
 
-        // What is reused is part of the reviewed outcome: a catalog edit after validation makes it stale.
-        $catalogDecisions = array_map(
-            fn (array $row): array => [$row['row_id'], $row['catalog']['action'], $row['catalog']['course_id'], $row['catalog']['course']['title'] ?? null, $row['catalog']['course']['status'] ?? null],
-            array_values($resolved),
-        );
-
         return [
             'valid' => $issues->blockingCount() === 0,
-            'fingerprint' => self::fingerprint($payload, (int) $department->curriculum_import_settings_revision, $catalogDecisions, $metadata['status']),
-            'settings_revision' => (int) $department->curriculum_import_settings_revision,
+            'fingerprint' => self::fingerprint($payload, $settingsRevision, [], $metadata['status']),
+            'settings_revision' => $settingsRevision,
             'settings' => [
                 'lecture_minutes_per_unit' => $lectureRate,
                 'laboratory_minutes_per_unit' => $labRate,
+                'rules' => $rules->map(fn (object $rule): array => [
+                    'id' => $rule->id ?? null,
+                    'match_kind' => $rule->match_kind,
+                    'match_value' => $rule->match_value,
+                    'category' => $rule->category,
+                    'enabled' => $rule->enabled,
+                ])->values()->all(),
             ],
             'metadata' => $metadata,
             'counts' => $issues->counts(),
@@ -270,10 +281,9 @@ final class CurriculumImportValidator
     /**
      * @param  array<string, mixed>  $row
      * @param  array<string, list<string>>  $byCode
-     * @param  \Illuminate\Support\Collection<string, \Illuminate\Support\Collection<int, Course>>  $catalog
      * @return array<string, mixed>
      */
-    private function validateRow(array $row, array $byCode, $catalog, $rules, int $lectureRate, int $labRate, IssueList $issues): array
+    private function validateRow(array $row, array $byCode, $rules, int $lectureRate, int $labRate, IssueList $issues): array
     {
         $id = $row['row_id'];
         $code = CurriculumImportSettings::normalizeCode($row['code']);
@@ -300,10 +310,7 @@ final class CurriculumImportValidator
             $issues->add(self::SEVERITY_ERROR, 'unclassified', 'unclassified:'.$id, sprintf('%s matches no classification rule. Choose Major or Minor.', $label), $id, 'category');
         }
 
-        $catalogDecision = $this->catalogDecision($id, $label, $code, $title, $lec, $lab, $tu, $category, $catalog->get($code), $issues);
-
-        // Every course meets weekly for the time its credits give; a block of hours in the title is not a separate basis.
-        // A rate set for this course in Configure replaces the department rate for that component.
+        // A rate set for this course in Configure replaces the draft rate for that component.
         $custom = isset($row['lecture_minutes_per_unit']) || isset($row['laboratory_minutes_per_unit']);
         $lectureRate = isset($row['lecture_minutes_per_unit']) ? (int) $row['lecture_minutes_per_unit'] : $lectureRate;
         $labRate = isset($row['laboratory_minutes_per_unit']) ? (int) $row['laboratory_minutes_per_unit'] : $labRate;
@@ -326,7 +333,7 @@ final class CurriculumImportValidator
             'total_credits' => $lec + $lab,
             'category' => $category,
             'rule' => $match,
-            'catalog' => $catalogDecision,
+            'catalog' => ['action' => 'create', 'course_id' => null, 'course' => null],
             'lecture_minutes_per_unit' => $lectureRate,
             'laboratory_minutes_per_unit' => $labRate,
             'hours_source' => $custom ? CurriculumCourseHours::SOURCE_CUSTOM : CurriculumCourseHours::SOURCE_IMPORT,
@@ -338,8 +345,7 @@ final class CurriculumImportValidator
 
     /**
      * The review comparison for one row: every field whose imported value differs from the source, or that the
-     * extractor flagged, appears once, with its flags. A reused catalog course shows the catalog value it keeps,
-     * never the draft value as if it would overwrite the course.
+     * extractor flagged, appears once, with its flags.
      *
      * @param  array<string, mixed>  $row  draft row
      * @param  array<string, mixed>  $resolved  validated row
@@ -350,7 +356,6 @@ final class CurriculumImportValidator
         $source = is_array($row['source'] ?? null) ? $row['source'] : [];
         $flags = array_values(array_unique(array_map('strval', $source['flags'] ?? [])));
         $flagsFor = fn (string $field): array => array_values(array_filter($flags, fn (string $flag): bool => (self::FLAG_FIELDS[$flag] ?? 'row') === $field));
-        $reused = $resolved['catalog']['action'] === 'reuse' ? $resolved['catalog']['course'] : null;
         $flat = fn (string $text): string => mb_strtolower(trim((string) preg_replace('/\s+/u', ' ', $text)));
 
         $entries = [];
@@ -377,20 +382,11 @@ final class CurriculumImportValidator
                 $entry('code', $sourceCode, $resolved['code'], $same ? 'unchanged' : 'correction', ['flags' => $codeFlags, 'formatting' => $same && $codeFlags === []]);
             }
         }
-        if ($reused !== null && $reused['code'] !== $resolved['code']) {
-            $entry('code', $resolved['code'], (string) $reused['code'], 'catalog', ['formatting' => true, 'note' => 'Existing course reused unchanged.']);
-        }
-
-        $draftTitle = (string) $resolved['title'];
-        $sourceTitle = array_key_exists('title', $source) ? (string) $source['title'] : null;
-        $original = $sourceTitle ?? $draftTitle;
-        $final = $reused !== null ? (string) $reused['title'] : $draftTitle;
-        if ($original !== $final) {
-            $draft = $sourceTitle !== null && $draftTitle !== $sourceTitle && $draftTitle !== $final ? $draftTitle : null;
-            $entry('title', $original, $final, $reused !== null ? 'catalog' : 'correction', [
-                'draft' => $draft,
-                'formatting' => $flat($original) === $flat($final) && ($draft === null || $flat($draft) === $flat($final)),
-                'note' => $reused !== null ? 'Existing course reused unchanged: its catalog title is kept.' : null,
+        $title = (string) $resolved['title'];
+        $original = (string) ($source['title'] ?? $title);
+        if ($original !== $title) {
+            $entry('title', $original, $title, 'correction', [
+                'formatting' => $flat($original) === $flat($title),
             ]);
         }
 
@@ -424,50 +420,6 @@ final class CurriculumImportValidator
         }
 
         return $entries;
-    }
-
-    /**
-     * @param  \Illuminate\Support\Collection<int, Course>|null  $matches
-     * @return array{action: string, course_id: int|null, course: array<string, mixed>|null}
-     */
-    private function catalogDecision(string $id, string $label, string $code, string $title, int $lec, int $lab, int $tu, ?string $category, $matches, IssueList $issues): array
-    {
-        if ($matches === null || $matches->isEmpty()) {
-            return ['action' => 'create', 'course_id' => null, 'course' => null];
-        }
-
-        $live = $matches->first(fn (Course $course): bool => ! $course->trashed());
-        if ($live === null) {
-            $issues->add(self::SEVERITY_ERROR, 'catalog_archived', 'catalog_archived:'.$id, sprintf('%s matches an archived course in this catalog. Ask the VPAA to restore it from Archives, or use a different code.', $label), $id, 'code');
-
-            return ['action' => 'blocked', 'course_id' => (int) $matches->first()->id, 'course' => null];
-        }
-
-        $course = [
-            'id' => (int) $live->id,
-            'code' => $live->course_code,
-            'title' => $live->course_name,
-            'lecture_units' => (int) $live->lecture_hours,
-            'lab_units' => (int) $live->lab_hours,
-            'total_units' => (int) $live->units,
-            'category' => $live->course_category,
-            'status' => $live->status,
-        ];
-
-        $blocked = false;
-        if ($category !== null && $live->course_category !== $category) {
-            $blocked = true;
-            $issues->add(self::SEVERITY_ERROR, 'catalog_category_mismatch', 'catalog_category_mismatch:'.$id, sprintf('%s already exists as a %s course. Import does not reclassify existing courses; match its category or use a different code.', $label, ucfirst((string) $live->course_category)), $id, 'category');
-        }
-        if ((int) $live->lecture_hours !== $lec || (int) $live->lab_hours !== $lab || (int) $live->units !== $tu) {
-            $blocked = true;
-            $issues->add(self::SEVERITY_ERROR, 'catalog_credit_mismatch', 'catalog_credit_mismatch:'.$id, sprintf('%s already exists with %d/%d/%d credits; the draft has %d/%d/%d. Import does not change existing course credits.', $label, $live->lecture_hours, $live->lab_hours, $live->units, $lec, $lab, $tu), $id, 'total_units');
-        }
-        if ($live->status !== 'active') {
-            $issues->add(self::SEVERITY_NOTICE, 'catalog_inactive', 'catalog_inactive:'.$id, sprintf('%s matches an inactive course, which is reused unchanged and stays inactive.', $label), $id, 'code');
-        }
-
-        return ['action' => $blocked ? 'blocked' : 'reuse', 'course_id' => (int) $live->id, 'course' => $course];
     }
 
     /**

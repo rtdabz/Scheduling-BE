@@ -14,7 +14,7 @@ class Course extends Model
 
     protected $table = 'courses';
 
-    protected $hidden = ['teachingAssignments', 'code_program_scope', 'split_from_course_id'];
+    protected $hidden = ['teachingAssignments', 'code_program_scope', 'split_from_course_id', 'import_curriculum_scope'];
 
     public function replicate(?array $except = null)
     {
@@ -110,7 +110,8 @@ class Course extends Model
     public function scopeForCurriculumCatalog($query, int $departmentId, ?int $programId)
     {
         return $query->where('courses.department_id', $departmentId)
-            ->where('courses.program_id', $programId);
+            ->where('courses.program_id', $programId)
+            ->where('courses.import_curriculum_scope', 0);
     }
 
     /**
