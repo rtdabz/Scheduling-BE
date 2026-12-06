@@ -70,7 +70,7 @@ class InstructorAssignmentController extends Controller
             'program_id' => $programId,
             'active_semester_id' => $activeSemester?->id,
             'active_semester_revision' => $activeSemester?->getRawOriginal('updated_at'),
-            'version' => 10,
+            'version' => 12,
         ]);
 
         $data = Cache::remember($cacheKey, ApiCache::LOOKUP_TTL_SECONDS, function () use ($departmentId, $programId, $activeSemester) {
@@ -264,7 +264,7 @@ class InstructorAssignmentController extends Controller
                 $this->assignmentLabelForSchedule($schedule),
             );
 
-            $refusal = $this->unitCeilingRefusal([$projection]);
+            $refusal = $this->unitCeilingRefusal($request, [$projection]);
             if ($refusal !== null) {
                 return $refusal;
             }
@@ -283,11 +283,14 @@ class InstructorAssignmentController extends Controller
             $before = Schedule::query()->whereIn('id', $linkedScheduleIds)->get();
             // Removing the instructor also releases the handoff's "done" lock, so the class
             // is open for reassignment instead of staying done with nobody assigned.
-            Schedule::query()
-                ->whereIn('id', $linkedScheduleIds)
-                ->update($facultyId === null
+            foreach ($before as $meeting) {
+                (clone $meeting)->update($facultyId === null
                     ? ['faculty_id' => null, 'faculty_assignment_done' => false]
                     : ['faculty_id' => $facultyId]);
+            }
+            if ($projection !== null) {
+                $this->facultyLoad->markProBonoAssignment((int) $before->first()->semester_id, $projection);
+            }
 
             $after = Schedule::query()->whereIn('id', $linkedScheduleIds)->get();
             $action = $facultyId === null ? 'instructor_assignment_released' : 'instructor_assigned';
@@ -326,25 +329,25 @@ class InstructorAssignmentController extends Controller
             $this->notifications->notifyInstructorAssignmentProgress($updatedSchedules->first(), $request->user(), $updatedSchedules->modelKeys());
         }
 
-        $load = $faculty === null
-            ? null
-            : $this->facultyLoad->projectLoad($faculty->refresh(), $activeSemesterId, []);
-
+        $releasedFacultyIds = $linkedSchedules->pluck('faculty_id')->filter()->map('intval')->unique()
+            ->reject(fn (int $id): bool => $id === $facultyId)->values()->all();
+        $released = Faculty::query()->whereKey($releasedFacultyIds)->where('department_id', $departmentId)
+            ->when($request->user()?->role === 'program_head', fn ($query) => $query->where('program_id', $request->user()->program_id))
+            ->get();
+        $this->facultyLoad->decorateMany($released, $activeSemesterId, true);
+        $releasedLoads = $released->map(fn (Faculty $row): array => [
+            'faculty_id' => (int) $row->id,
+            'projected_units' => (int) $row->assigned_units,
+            'has_confirmed_pro_bono' => (bool) $row->has_confirmed_pro_bono,
+        ])->all();
         $proBonoNotice = $projection === null ? null : $this->proBonoNotice($projection);
-        if ($load !== null && $proBonoNotice !== null) {
-            $load = array_merge($load, [
-                'tier' => SchedulingPolicy::LOAD_TIER_PRO_BONO,
-                'tier_label' => SchedulingPolicy::loadTierLabel(SchedulingPolicy::LOAD_TIER_PRO_BONO),
-                'pro_bono' => true,
-                'pro_bono_units' => (int) $projection['pro_bono_units'],
-            ]);
-        }
 
         return response()->json(array_filter([
             'schedule' => $updatedSchedules->first(),
             'schedules' => $updatedSchedules,
             'warnings' => [],
-            'load' => $load,
+            'load' => $projection === null ? null : array_replace($projection, ['pro_bono_confirmation_required' => false]),
+            'released_loads' => $releasedLoads,
             'message' => $proBonoNotice,
         ], static fn ($value, string $key): bool => $key !== 'message' || $value !== null, ARRAY_FILTER_USE_BOTH));
     }
@@ -457,7 +460,7 @@ class InstructorAssignmentController extends Controller
             $sectionIds,
         ) {
             $before = Schedule::query()->whereIn('id', $scheduleIds)->get();
-            Schedule::query()->whereIn('id', $scheduleIds)->update(['faculty_id' => null]);
+            Schedule::query()->whereIn('id', $scheduleIds)->update(['faculty_id' => null, 'pro_bono' => false, 'pro_bono_confirmed' => false]);
             $after = Schedule::query()->whereIn('id', $scheduleIds)->get();
             $version = $this->historyRecorder->record(
                 'instructor_assignment_released',
@@ -593,6 +596,8 @@ class InstructorAssignmentController extends Controller
                 'section_teaching_program_id' => null,
                 'section_teaching_assigned_at' => null,
                 'faculty_id' => null,
+                'pro_bono' => false,
+                'pro_bono_confirmed' => false,
                 'faculty_assignment_done' => false,
             ]);
             // Returning a section-level handoff must not remove a different course-level target.

@@ -83,22 +83,10 @@ class RoomRecoveryTest extends TestCase
             ['group_keys' => array_column($plan['groups'], 'key')])->assertOk()->assertJsonPath('status', 'pending_dean')->assertJsonPath('applied', false);
         $this->assertSame($before, Schedule::orderBy('id')->get()->map->getRawOriginal()->all(), 'Submission must preserve every schedule.');
         $this->assertSame($sunday, $f['department']->fresh()->sunday_classes_enabled, 'Submission must not enable Sunday.');
-        $this->approveByDean($f, $plan);
-        $response = $this->actingAs($f['admin'])->postJson('/api/room-recovery/plans/'.$plan['plan_id'].'/approve');
+        $response = $this->actingAs($f['dean'])->postJson('/api/room-recovery/plans/'.$plan['plan_id'].'/approve');
         $this->actingAs($f['user']);
 
         return $response;
-    }
-
-    private function approveByDean(array $f, array $plan): void
-    {
-        $before = Schedule::orderBy('id')->get()->map->getRawOriginal()->all();
-        $sunday = $f['department']->fresh()->sunday_classes_enabled;
-        $this->actingAs($f['dean'])->postJson('/api/room-recovery/plans/'.$plan['plan_id'].'/approve')
-            ->assertOk()->assertJsonPath('status', 'pending_vpaa')->assertJsonPath('applied', false);
-        $this->assertSame($before, Schedule::orderBy('id')->get()->map->getRawOriginal()->all(), 'Dean approval must preserve every schedule.');
-        $this->assertSame($sunday, $f['department']->fresh()->sunday_classes_enabled, 'Dean approval must not enable Sunday.');
-        $this->actingAs($f['user']);
     }
 
     public function test_edit_cannot_bypass_closure_capture_for_a_non_active_term(): void
@@ -162,8 +150,7 @@ class RoomRecoveryTest extends TestCase
         $this->postJson('/api/room-recovery/plans/'.$plan['plan_id'].'/apply', $body)->assertOk()->assertJsonPath('applied', false);
         $this->postJson('/api/room-recovery/plans/'.$plan['plan_id'].'/apply', $body)->assertOk()->assertJsonPath('status', 'pending_dean');
         $this->assertTemporarilyOnline($f);
-        $this->approveByDean($f, $plan);
-        $this->actingAs($f['admin'])->postJson('/api/room-recovery/plans/'.$plan['plan_id'].'/approve')->assertOk();
+        $this->actingAs($f['dean'])->postJson('/api/room-recovery/plans/'.$plan['plan_id'].'/approve')->assertOk()->assertJsonPath('applied', true);
         $this->postJson('/api/room-recovery/plans/'.$plan['plan_id'].'/approve')->assertOk();
         $this->assertEquals($f['replacement']->id, $f['row']->fresh()->room_id);
         $this->assertDatabaseHas('schedule_history_versions', ['action' => 'room_recovery_applied']);
@@ -198,41 +185,58 @@ class RoomRecoveryTest extends TestCase
             ->assertJsonPath('transfers.0.changes.0.before.room', 'Online (temporary, R1 unavailable)')->assertJsonPath('transfers.0.changes.0.after.room', 'R2');
     }
 
-    public function test_review_requires_secretary_then_department_dean_then_vpaa_without_authoring_permissions(): void
+    public function test_only_the_department_dean_approves_and_applies_without_authoring_permissions(): void
     {
         $f = $this->fixture();
         $this->close($f);
         $plan = $this->preview($f);
         $url = '/api/room-recovery/plans/'.$plan['plan_id'];
-        $this->actingAs($f['admin'])->postJson($url.'/approve')->assertConflict();
+        $this->actingAs($f['dean'])->postJson($url.'/approve')->assertConflict();
         $this->actingAs($f['user'])->postJson($url.'/submit', ['group_keys' => array_column($plan['groups'], 'key')])->assertOk();
         $this->postJson($url.'/approve')->assertForbidden();
         $this->postJson($url.'/reject', ['reason' => 'No'])->assertForbidden();
-        $this->actingAs($f['admin'])->postJson($url.'/approve')->assertConflict();
-        $this->postJson($url.'/reject', ['reason' => 'Too early'])->assertConflict();
+        $this->actingAs($f['admin'])->postJson($url.'/approve')->assertForbidden();
+        $this->postJson($url.'/reject', ['reason' => 'Unauthorized'])->assertForbidden();
         $this->assertFalse($f['dean']->hasCapability('schedule.update'));
-        $this->approveByDean($f, $plan);
-        $this->actingAs($f['dean'])->postJson($url.'/approve')->assertOk()->assertJsonPath('status', 'pending_vpaa');
-        $this->postJson($url.'/reject', ['reason' => 'Too late'])->assertConflict();
-        $this->assertDatabaseHas('system_notifications', ['user_id' => $f['admin']->id, 'type' => 'room_transfer_dean_approved']);
-        $this->assertSame(1, DB::table('system_notifications')->where('type', 'room_transfer_dean_approved')->count());
-        $this->actingAs($f['user'])->postJson($url.'/submit', ['group_keys' => array_column($plan['groups'], 'key')])->assertOk()->assertJsonPath('status', 'pending_vpaa');
+        $this->actingAs($f['user'])->postJson($url.'/submit', ['group_keys' => array_column($plan['groups'], 'key')])->assertOk()->assertJsonPath('status', 'pending_dean');
         $duplicate = $this->preview($f);
         $this->assertSame([], $duplicate['groups']);
         $this->assertSame('pending_transfer', $duplicate['unresolved'][0]['reason_code']);
-        $f['admin']->syncPermissions([]);
-        $this->assertFalse($f['admin']->fresh()->hasCapability('schedule.update'));
         $this->travel(1)->days(); // Submitted requests outlive the twenty-minute preview.
-        $this->actingAs($f['admin']->fresh())->postJson($url.'/approve')->assertOk()->assertJsonPath('status', 'approved');
+        $this->actingAs($f['dean'])->postJson($url.'/approve')->assertOk()->assertJsonPath('status', 'approved')->assertJsonPath('applied', true);
         $this->postJson($url.'/approve')->assertOk();
         $this->postJson($url.'/reject', ['reason' => 'Too late'])->assertConflict();
         $this->assertEquals($f['replacement']->id, $f['row']->fresh()->room_id);
         $this->assertDatabaseHas('room_recovery_plans', ['id' => $plan['plan_id'], 'status' => 'approved',
-            'reviewed_by' => $f['admin']->id, 'dean_reviewed_by' => $f['dean']->id]);
+            'reviewed_by' => $f['dean']->id, 'dean_reviewed_by' => $f['dean']->id]);
         $this->assertReviewedHistoryCount(1);
-        // The requester and the forwarding Dean both learn the final decision.
-        $this->assertDatabaseHas('system_notifications', ['user_id' => $f['dean']->id, 'type' => 'room_transfer_approved']);
-        $this->assertSame(2, DB::table('system_notifications')->where('type', 'room_transfer_approved')->count());
+        $this->assertDatabaseMissing('system_notifications', ['type' => 'room_transfer_dean_approved']);
+        $this->assertDatabaseHas('system_notifications', ['user_id' => $f['user']->id, 'type' => 'room_transfer_approved']);
+        $this->assertSame(1, DB::table('system_notifications')->where('type', 'room_transfer_approved')->count());
+    }
+
+    public function test_legacy_request_awaiting_vpaa_returns_to_the_dean_and_preserves_the_original_review(): void
+    {
+        $f = $this->fixture();
+        $this->close($f);
+        $plan = $this->preview($f);
+        $url = '/api/room-recovery/plans/'.$plan['plan_id'];
+        $this->postJson($url.'/submit', ['group_keys' => array_column($plan['groups'], 'key')])->assertOk();
+        $legacy = RoomRecoveryPlan::findOrFail($plan['plan_id']);
+        $legacy->update(['status' => 'pending_vpaa', 'dean_reviewed_by' => $f['dean']->id, 'dean_reviewed_at' => now()->subDay()]);
+        $originalReview = $legacy->dean_reviewed_at->toISOString();
+
+        $this->actingAs($f['admin'])->getJson('/api/room-recovery/transfers')->assertOk()->assertJsonPath('transfers', []);
+        $this->postJson($url.'/approve')->assertForbidden();
+        $this->assertTemporarilyOnline($f);
+        $this->actingAs($f['dean'])->getJson('/api/room-recovery/transfers')->assertOk()
+            ->assertJsonPath('transfers.0.status', 'pending_dean')->assertJsonPath('transfers.0.dean_reviewed_at', null);
+        $this->postJson($url.'/approve')->assertOk()->assertJsonPath('applied', true);
+        $this->assertSame($originalReview, $legacy->fresh()->dean_reviewed_at->toISOString());
+        $this->assertEquals($f['replacement']->id, $f['row']->fresh()->room_id);
+        $this->getJson('/api/room-recovery/transfers')->assertOk()->assertJsonPath('transfers.0.dean_only', true)
+            ->assertJsonPath('transfers.0.signatories.reviewed.user_id', $f['dean']->id)
+            ->assertJsonPath('transfers.0.signatories.recommended', null);
     }
 
     public function test_foreign_dean_and_reviewers_without_their_stage_permission_are_denied(): void
@@ -285,23 +289,19 @@ class RoomRecoveryTest extends TestCase
         $this->assertTemporarilyOnline($f);
     }
 
-    #[DataProvider('reviewStages')]
-    public function test_failed_decision_notification_rolls_back_the_whole_stage(string $stage): void
+    public function test_failed_decision_notification_rolls_back_dean_approval(): void
     {
         $f = $this->fixture();
         $this->close($f);
         $plan = $this->preview($f);
         $url = '/api/room-recovery/plans/'.$plan['plan_id'];
         $this->postJson($url.'/submit', ['group_keys' => array_column($plan['groups'], 'key')])->assertOk();
-        if ($stage === 'vpaa') {
-            $this->approveByDean($f, $plan);
-        }
         $before = $f['row']->fresh()->getRawOriginal();
-        $this->mock(SystemNotificationService::class)->shouldReceive($stage === 'dean' ? 'notifyRoles' : 'createForUsers')
+        $this->mock(SystemNotificationService::class)->shouldReceive('createForUsers')
             ->once()->andThrow(new \RuntimeException('Notification write failed'));
-        $this->actingAs($stage === 'dean' ? $f['dean'] : $f['admin'])->postJson($url.'/approve')->assertStatus(500);
+        $this->actingAs($f['dean'])->postJson($url.'/approve')->assertStatus(500);
         $this->assertSame($before, $f['row']->fresh()->getRawOriginal());
-        $this->assertDatabaseHas('room_recovery_plans', ['id' => $plan['plan_id'], 'status' => 'pending_'.$stage, 'applied_at' => null, 'reviewed_at' => null]);
+        $this->assertDatabaseHas('room_recovery_plans', ['id' => $plan['plan_id'], 'status' => 'pending_dean', 'applied_at' => null, 'reviewed_at' => null]);
         $this->assertReviewedHistoryCount(0);
     }
 
@@ -323,16 +323,10 @@ class RoomRecoveryTest extends TestCase
         $this->assertSame($before, $f['row']->fresh()->getRawOriginal());
         $this->assertDatabaseHas('room_recovery_plans', ['id' => $plan['plan_id'], 'status' => 'pending_dean', 'dean_reviewed_at' => null]);
         $this->assertDatabaseHas('system_notifications', ['user_id' => $f['dean']->id, 'type' => 'room_transfer_submitted']);
-        $this->actingAs($f['admin'])->postJson('/api/room-recovery/plans/'.$plan['plan_id'].'/approve')->assertConflict();
+        $this->actingAs($f['admin'])->postJson('/api/room-recovery/plans/'.$plan['plan_id'].'/approve')->assertForbidden();
     }
 
-    public static function reviewStages(): array
-    {
-        return [['dean'], ['vpaa']];
-    }
-
-    #[DataProvider('reviewStages')]
-    public function test_rejection_preserves_original_schedule_and_notifies_the_requester(string $stage): void
+    public function test_dean_rejection_preserves_original_schedule_and_notifies_the_requester(): void
     {
         $f = $this->fixture();
         $this->close($f);
@@ -341,20 +335,17 @@ class RoomRecoveryTest extends TestCase
         $url = '/api/room-recovery/plans/'.$plan['plan_id'];
         $body = ['group_keys' => array_column($plan['groups'], 'key')];
         $this->postJson($url.'/submit', $body)->assertOk();
-        if ($stage === 'vpaa') {
-            $this->approveByDean($f, $plan);
-        }
-        $reviewer = $stage === 'dean' ? $f['dean'] : $f['admin'];
+        $reviewer = $f['dean'];
         $this->actingAs($reviewer)->postJson($url.'/reject', ['reason' => ' '])->assertUnprocessable();
-        $this->postJson($url.'/reject', ['reason' => 'Use the original room after maintenance'])->assertOk()->assertJsonPath('status', 'rejected_by_'.$stage);
+        $this->postJson($url.'/reject', ['reason' => 'Use the original room after maintenance'])->assertOk()->assertJsonPath('status', 'rejected_by_dean');
         $this->postJson($url.'/reject', ['reason' => 'Retry'])->assertOk();
         $this->postJson($url.'/approve')->assertConflict();
         $this->assertSame($before, $f['row']->fresh()->getRawOriginal());
         $this->assertReviewedHistoryCount(0);
-        $this->assertDatabaseHas('room_recovery_plans', ['id' => $plan['plan_id'], 'status' => 'rejected_by_'.$stage,
+        $this->assertDatabaseHas('room_recovery_plans', ['id' => $plan['plan_id'], 'status' => 'rejected_by_dean',
             'rejection_reason' => 'Use the original room after maintenance', 'applied_at' => null, 'reviewed_by' => $reviewer->id]);
         $this->assertDatabaseHas('system_notifications', ['user_id' => $f['user']->id, 'type' => 'room_transfer_rejected', 'remarks' => 'Use the original room after maintenance']);
-        $this->assertSame($stage === 'vpaa' ? 2 : 1, DB::table('system_notifications')->where('type', 'room_transfer_rejected')->count());
+        $this->assertSame(1, DB::table('system_notifications')->where('type', 'room_transfer_rejected')->count());
         $this->actingAs($f['user'])->postJson($url.'/submit', $body)->assertConflict();
         $new = $this->preview($f);
         $this->postJson('/api/room-recovery/plans/'.$new['plan_id'].'/submit', ['group_keys' => array_column($new['groups'], 'key')])->assertOk();
@@ -373,7 +364,6 @@ class RoomRecoveryTest extends TestCase
         $plan = $this->preview($f);
         $url = '/api/room-recovery/plans/'.$plan['plan_id'];
         $this->postJson($url.'/submit', ['group_keys' => array_column($plan['groups'], 'key')])->assertOk();
-        $this->approveByDean($f, $plan);
         if ($change === 'source') {
             $f['row']->update(['day' => 'Tuesday']);
         } elseif ($change === 'booking') {
@@ -387,9 +377,9 @@ class RoomRecoveryTest extends TestCase
             $f['replacement']->update(['department_id' => $owner->id]);
         }
         $before = Schedule::orderBy('id')->get()->map->getRawOriginal()->all();
-        $this->actingAs($f['admin'])->postJson($url.'/approve')->assertConflict();
+        $this->actingAs($f['dean'])->postJson($url.'/approve')->assertConflict();
         $this->assertSame($before, Schedule::orderBy('id')->get()->map->getRawOriginal()->all());
-        $this->assertDatabaseHas('room_recovery_plans', ['id' => $plan['plan_id'], 'status' => 'pending_vpaa', 'reviewed_at' => null, 'applied_at' => null]);
+        $this->assertDatabaseHas('room_recovery_plans', ['id' => $plan['plan_id'], 'status' => 'pending_dean', 'reviewed_at' => null, 'applied_at' => null]);
         $this->assertReviewedHistoryCount(0);
         $this->assertDatabaseMissing('system_notifications', ['type' => 'room_transfer_approved']);
         // A stale request can still be rejected, allowing the requester to prepare a fresh proposal.
@@ -451,8 +441,7 @@ class RoomRecoveryTest extends TestCase
         $this->postJson($url.'/submit', ['group_keys' => array_column($plan['groups'], 'key')])->assertConflict();
         $this->assertTemporarilyOnline($f);
         $this->assertEquals($f['room']->id, $second->fresh()->displaced_room_id);
-        $this->approveByDean($f, $plan);
-        $this->actingAs($f['admin'])->postJson($url.'/approve')->assertOk();
+        $this->actingAs($f['dean'])->postJson($url.'/approve')->assertOk();
         $selectedId = $selected['before'][0]['id'];
         foreach ([$f['row'], $second] as $row) {
             $row = $row->fresh();
@@ -539,7 +528,6 @@ class RoomRecoveryTest extends TestCase
         $plan = $this->preview($f);
         $url = '/api/room-recovery/plans/'.$plan['plan_id'];
         $this->postJson($url.'/submit', ['group_keys' => array_column($plan['groups'], 'key')])->assertOk();
-        $this->actingAs($f['dean'])->postJson($url.'/approve')->assertOk();
         $old = $f['semester'];
         $next = Semester::create(['academic_year' => $old->academic_year, 'semester' => '2nd', 'is_enabled' => true]);
         $this->actingAs($f['admin'])->patchJson("/api/semesters/{$next->id}/activate")->assertOk();
@@ -548,7 +536,7 @@ class RoomRecoveryTest extends TestCase
             ->assertJsonPath('semester_id', $next->id)->assertJsonPath('pending_count', 0)
             ->assertJsonPath('cases', [])->assertJsonPath('transfers', [])->assertJsonPath('schedules', []);
         $this->postJson('/api/room-recovery/preview', ['schedule_ids' => [$f['row']->id]])->assertConflict();
-        $this->actingAs($f['admin'])->getJson('/api/room-recovery/transfers')->assertOk()->assertJsonPath('transfers', []);
+        $this->actingAs($f['dean'])->getJson('/api/room-recovery/transfers')->assertOk()->assertJsonPath('transfers', []);
         $this->postJson($url.'/approve')->assertConflict();
 
         $old->delete();
@@ -556,7 +544,7 @@ class RoomRecoveryTest extends TestCase
             ->assertJsonPath('transfers.0.preview_semester.id', $old->id);
         $this->actingAs($f['user'])->getJson("/api/room-recovery?semester_id={$old->id}&include_schedules=1")->assertOk()
             ->assertJsonPath('cases.0.semester_id', $old->id)->assertJsonPath('schedules.0.can_reassign', false)
-            ->assertJsonPath('transfers.0.id', $plan['plan_id'])->assertJsonPath('transfers.0.status', 'pending_vpaa');
+            ->assertJsonPath('transfers.0.id', $plan['plan_id'])->assertJsonPath('transfers.0.status', 'pending_dean');
         $next->update(['is_active' => false]);
         $this->getJson('/api/room-recovery')->assertOk()->assertJsonPath('cases', [])->assertJsonPath('transfers', []);
     }
@@ -761,7 +749,6 @@ class RoomRecoveryTest extends TestCase
         $this->assertEquals($f['replacement']->id, $after['room_id']);
         $this->assertEquals($closed, $f['row']->fresh()->getAttributes(), 'Preview must not save.');
         $this->approveTransfer($f, $plan)->assertOk();
-        $this->actingAs($f['admin'])->postJson('/api/room-recovery/plans/'.$plan['plan_id'].'/approve')->assertOk();
         $saved = $f['row']->fresh()->getAttributes();
         $this->assertEquals($f['replacement']->id, $saved['room_id']);
         unset($before['room_id'], $before['updated_at'], $saved['room_id'], $saved['updated_at']);
@@ -894,10 +881,9 @@ class RoomRecoveryTest extends TestCase
             $this->assertContains($online->id, $details->json('transfers.0.schedule_ids'));
         }
         $this->assertCount(2, RoomRecoveryPlan::findOrFail($plan['plan_id'])->payload['groups'][0]['after']);
-        $this->approveByDean($f, $plan);
         $this->assertSame($closed, Schedule::orderBy('id')->get()->map->getRawOriginal()->all());
-        $this->actingAs($f['admin'])->getJson('/api/room-recovery/transfers')->assertOk()
-            ->assertJsonCount(2, 'transfers.0.changes')->assertJsonPath('transfers.0.status', 'pending_vpaa');
+        $this->actingAs($f['dean'])->getJson('/api/room-recovery/transfers')->assertOk()
+            ->assertJsonCount(2, 'transfers.0.changes')->assertJsonPath('transfers.0.status', 'pending_dean');
         $this->postJson($url.'/approve')->assertOk()->assertJsonPath('applied', true);
         $this->assertEquals($f['replacement']->id, $f['row']->fresh()->room_id);
         $this->assertSame($before[1], $online->fresh()->getRawOriginal());
@@ -923,19 +909,18 @@ class RoomRecoveryTest extends TestCase
             $officials = collect($response->json('transfers.0.preview_users'))->keyBy('id');
             $response->assertJsonPath('transfers.0.submitted_by', $f['user']->name)
                 ->assertJsonPath('transfers.0.changes.0.preview_schedule.section.program_id', $f['program']->id);
-            foreach ([$head, $f['user'], $f['dean'], $f['admin']] as $official) {
+            foreach ([$head, $f['user'], $f['dean']] as $official) {
                 $this->assertSame($official->only(['id', 'name', 'role', 'department_id', 'program_id']), $officials[$official->id]);
             }
-            $this->assertCount(4, $officials);
+            $this->assertCount(3, $officials);
             $this->assertFalse($officials->has($foreignDean->id));
             $this->assertFalse($officials->has($inactiveDean->id));
         }
 
-        $this->approveByDean($f, $plan);
-        $response = $this->actingAs($f['admin'])->getJson('/api/room-recovery/transfers')->assertOk();
-        $this->assertEqualsCanonicalizing([$head->id, $f['user']->id, $f['dean']->id, $f['admin']->id],
+        $this->actingAs($f['dean'])->postJson('/api/room-recovery/plans/'.$plan['plan_id'].'/approve')->assertOk()->assertJsonPath('applied', true);
+        $response = $this->getJson('/api/room-recovery/transfers')->assertOk();
+        $this->assertEqualsCanonicalizing([$head->id, $f['user']->id, $f['dean']->id],
             array_column($response->json('transfers.0.preview_users'), 'id'));
-        $this->postJson('/api/room-recovery/plans/'.$plan['plan_id'].'/approve')->assertOk()->assertJsonPath('applied', true);
     }
 
     public function test_new_destination_booking_after_preview_prevents_writes(): void
@@ -1005,6 +990,41 @@ class RoomRecoveryTest extends TestCase
         ]);
         $this->getJson($occupancyUrl($f['room']))->assertNotFound();
         $this->actingAs($f['dean'])->getJson($occupancyUrl($f['replacement']))->assertForbidden();
+    }
+
+    public function test_dean_can_preview_only_the_proposed_classroom_with_scoped_bookings(): void
+    {
+        $f = $this->fixture();
+        $f['replacement']->update(['building' => 'Building 3']);
+        $this->close($f);
+        $plan = $this->preview($f);
+        $url = '/api/room-recovery/plans/'.$plan['plan_id'];
+        $this->postJson($url.'/submit', ['group_keys' => array_column($plan['groups'], 'key')])->assertOk();
+
+        $other = Departments::create(['department_name' => 'Other', 'department_code' => 'OTH']);
+        $otherDean = User::factory()->create(['role' => 'dean', 'department_id' => $other->id]);
+        $roomUrl = $url.'/rooms/'.$f['replacement']->id;
+        $this->actingAs($otherDean)->getJson($roomUrl)->assertForbidden();
+        $this->actingAs($f['user'])->getJson($roomUrl)->assertForbidden();
+        $this->actingAs($f['dean'])->getJson($url.'/rooms/'.$f['room']->id)->assertNotFound();
+
+        $existing = $f['row']->replicate()->fill(['room_id' => $f['replacement']->id, 'day' => 'Tuesday', 'mode' => 'on-site', 'meeting_type' => 'lecture']);
+        $existing->save();
+        $foreignBooking = $existing->replicate()->fill(['department_id' => $other->id, 'day' => 'Wednesday']);
+        $foreignBooking->save();
+        // The pending proposal replaces its own meeting rather than showing it twice in the classroom.
+        $f['row']->update(['room_id' => $f['replacement']->id, 'mode' => 'on-site']);
+
+        $this->getJson($roomUrl)->assertOk()
+            ->assertJsonPath('room.room_code', $f['replacement']->room_code)
+            ->assertJsonPath('room.building', 'Building 3')->assertJsonPath('room.department.department_code', 'REC')
+            ->assertJsonCount(2, 'schedules')->assertJsonPath('schedules.0.id', $existing->id)
+            ->assertJsonPath('schedules.0.meeting_type', 'lecture')
+            ->assertJsonPath('schedules.0.course.course_code', 'REC101')->assertJsonPath('schedules.0.is_masked', false)
+            ->assertJsonPath('schedules.1.day', 'Wednesday')->assertJsonPath('schedules.1.id', null)
+            ->assertJsonPath('schedules.1.department_id', null)->assertJsonPath('schedules.1.course', null)
+            ->assertJsonPath('schedules.1.section', null)->assertJsonPath('schedules.1.faculty', null)
+            ->assertJsonPath('schedules.1.is_masked', true);
     }
 
     public function test_laboratory_is_not_replaced_by_a_lecture_room(): void
@@ -1474,12 +1494,11 @@ class RoomRecoveryTest extends TestCase
         }
     }
 
-    private function submitForVpaa(array $f, Schedule $row): string
+    private function submitForDean(array $f, Schedule $row): string
     {
         $plan = $this->actingAs($f['user'])->postJson('/api/room-recovery/preview', ['schedule_ids' => [$row->id]])->assertOk()->json();
         $this->assertCount(1, $plan['groups']);
         $this->postJson('/api/room-recovery/plans/'.$plan['plan_id'].'/submit', ['group_keys' => array_column($plan['groups'], 'key')])->assertOk();
-        $this->approveByDean($f, $plan);
 
         return $plan['plan_id'];
     }
@@ -1500,9 +1519,9 @@ class RoomRecoveryTest extends TestCase
         $f = $this->fixture();
         $second = $this->secondClosedMeeting($f, 'Tuesday');
         $this->close($f);
-        $first = $this->submitForVpaa($f, $f['row']);
-        $other = $this->submitForVpaa($f, $second);
-        $this->actingAs($f['admin'])->postJson('/api/room-recovery/plans/'.$first.'/approve')->assertOk()->assertJsonPath('applied', true);
+        $first = $this->submitForDean($f, $f['row']);
+        $other = $this->submitForDean($f, $second);
+        $this->actingAs($f['dean'])->postJson('/api/room-recovery/plans/'.$first.'/approve')->assertOk()->assertJsonPath('applied', true);
         $this->postJson('/api/room-recovery/plans/'.$other.'/approve')->assertOk()->assertJsonPath('applied', true);
         $this->assertEquals($f['replacement']->id, $f['row']->fresh()->room_id);
         $this->assertEquals($f['replacement']->id, $second->fresh()->room_id);
@@ -1520,15 +1539,15 @@ class RoomRecoveryTest extends TestCase
             'room_id' => $room->id, 'department_id' => $other->id, 'day' => 'Friday', 'start_time' => '15:00', 'end_time' => '16:00',
             'mode' => 'on-site', 'status' => 'approved_by_dean']);
         $this->close($f);
-        $id = $this->submitForVpaa($f, $f['row']);
+        $id = $this->submitForDean($f, $f['row']);
         $foreign->update(['status' => 'approved']);
         Schedule::create([...$foreign->toArray(), 'day' => 'Thursday']);
         $f['department']->forceFill(['sunday_classes_enabled' => true])->save();
-        $this->actingAs($f['admin'])->postJson('/api/room-recovery/plans/'.$id.'/approve')->assertOk()->assertJsonPath('applied', true);
+        $this->actingAs($f['dean'])->postJson('/api/room-recovery/plans/'.$id.'/approve')->assertOk()->assertJsonPath('applied', true);
         $this->assertEquals($f['replacement']->id, $f['row']->fresh()->room_id);
     }
 
-    public function test_dean_cannot_forward_a_transfer_that_is_no_longer_valid(): void
+    public function test_dean_cannot_apply_a_transfer_that_is_no_longer_valid(): void
     {
         $f = $this->fixture();
         $this->close($f);
@@ -1541,7 +1560,7 @@ class RoomRecoveryTest extends TestCase
         $this->actingAs($f['dean'])->postJson($url.'/approve')->assertConflict()
             ->assertJsonPath('message', 'Room availability, bookings or scheduling rules changed, so the selected transfer is no longer valid. Reject this request and ask for a new proposal.');
         $this->assertDatabaseHas('room_recovery_plans', ['id' => $plan['plan_id'], 'status' => 'pending_dean', 'dean_reviewed_at' => null]);
-        $this->assertDatabaseMissing('system_notifications', ['type' => 'room_transfer_dean_approved']);
+        $this->assertDatabaseMissing('system_notifications', ['type' => 'room_transfer_approved']);
         $this->postJson($url.'/reject', ['reason' => 'Room was booked'])->assertOk();
     }
 
@@ -1569,7 +1588,7 @@ class RoomRecoveryTest extends TestCase
         $this->actingAs($f['dean'])->postJson($url.'/reject', ['reason' => 'No'])->assertOk();
         $message = 'This transfer was rejected and cannot be approved. Create a new proposal.';
         $this->postJson($url.'/approve')->assertConflict()->assertJsonPath('message', $message);
-        $this->actingAs($f['admin'])->postJson($url.'/approve')->assertConflict()->assertJsonPath('message', $message);
+        $this->actingAs($f['admin'])->postJson($url.'/approve')->assertForbidden();
     }
 
     public function test_transfers_applied_before_the_approval_workflow_remain_listed(): void
@@ -1582,7 +1601,7 @@ class RoomRecoveryTest extends TestCase
         $this->getJson('/api/room-recovery/transfers')->assertOk()->assertJsonPath('transfers.0.status', 'applied')
             ->assertJsonCount(1, 'transfers.0.changes')->assertJsonPath('transfers.0.changes.0.after.room', 'R2');
         $this->assertNotNull($this->getJson('/api/room-recovery/transfers')->json('transfers.0.submitted_at'));
-        $this->actingAs($f['admin'])->postJson('/api/room-recovery/plans/'.$plan['plan_id'].'/approve')->assertConflict()
+        $this->actingAs($f['dean'])->postJson('/api/room-recovery/plans/'.$plan['plan_id'].'/approve')->assertConflict()
             ->assertJsonPath('message', 'This transfer was already approved.');
     }
 
@@ -1645,11 +1664,11 @@ class RoomRecoveryTest extends TestCase
         $this->assertDatabaseHas('room_recovery_plans', ['id' => $plan['plan_id'], 'status' => 'applied_draft']);
         $this->assertSame(0, DB::table('system_notifications')->where('type', 'like', 'room_transfer_%')->count());
         $this->assertSame(1, DB::table('schedule_history_versions')->where('action', 'room_recovery_applied_draft')->count());
-        // A retry is idempotent, and draft changes never appear in Dean or VPAA approval queues.
+        // A retry is idempotent, and draft changes never appear in the Dean's approval queue.
         $this->postJson($url, $body)->assertOk()->assertJsonPath('status', 'applied_draft');
         $this->getJson('/api/room-recovery')->assertOk()->assertJsonCount(0, 'transfers');
         $this->actingAs($f['dean'])->postJson('/api/room-recovery/plans/'.$plan['plan_id'].'/approve')->assertConflict();
-        $this->actingAs($f['admin'])->postJson('/api/room-recovery/plans/'.$plan['plan_id'].'/approve')->assertConflict();
+        $this->actingAs($f['admin'])->postJson('/api/room-recovery/plans/'.$plan['plan_id'].'/approve')->assertForbidden();
         $this->assertEquals($f['replacement']->id, $f['row']->fresh()->room_id);
     }
 
@@ -1692,8 +1711,7 @@ class RoomRecoveryTest extends TestCase
 
         $this->postJson('/api/room-recovery/plans/'.$remaining.'/submit', ['group_keys' => [$keys['approval']]])
             ->assertOk()->assertJsonPath('status', 'pending_dean');
-        $this->approveByDean($f, ['plan_id' => $remaining]);
-        $this->actingAs($f['admin'])->postJson('/api/room-recovery/plans/'.$remaining.'/approve')->assertOk();
+        $this->actingAs($f['dean'])->postJson('/api/room-recovery/plans/'.$remaining.'/approve')->assertOk();
         $this->assertEquals($f['replacement']->id, $f['row']->fresh()->room_id);
     }
 
@@ -1731,9 +1749,7 @@ class RoomRecoveryTest extends TestCase
         $this->getJson('/api/room-recovery')->assertOk()->assertJsonCount(1, 'transfers')
             ->assertJsonPath('transfers.0.id', $request->id)->assertJsonPath('transfers.0.schedule_ids', [$f['row']->id]);
 
-        // The carved-out request follows the normal Dean -> VPAA approval, despite the draft change applied beside it.
-        $this->approveByDean($f, ['plan_id' => $request->id]);
-        $this->actingAs($f['admin'])->postJson('/api/room-recovery/plans/'.$request->id.'/approve')->assertOk()->assertJsonPath('status', 'approved');
+        $this->actingAs($f['dean'])->postJson('/api/room-recovery/plans/'.$request->id.'/approve')->assertOk()->assertJsonPath('status', 'approved');
         $this->assertEquals($f['replacement']->id, $f['row']->fresh()->room_id);
     }
 

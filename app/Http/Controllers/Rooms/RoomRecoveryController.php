@@ -40,7 +40,7 @@ class RoomRecoveryController extends Controller
         $transfers = $this->recovery->transfers($request, $semesterId);
         $pending = [];
         foreach ($transfers as $transfer) {
-            if (in_array($transfer['status'], ['pending_dean', 'pending_vpaa'], true)) {
+            if ($transfer['status'] === 'pending_dean') {
                 foreach ($transfer['schedule_ids'] as $id) {
                     $pending[$id] = ['id' => $transfer['id'], 'status' => $transfer['status']];
                 }
@@ -95,8 +95,7 @@ class RoomRecoveryController extends Controller
         $semesterId = (int) $input['semester_id'];
         $this->reachableRooms($request, $semesterId)->findOrFail($room, ['id']);
 
-        $bookings = Schedule::query()->where('room_id', $room)->where('semester_id', $semesterId)
-            ->where('mode', '!=', 'online')->orderBy('day')->orderBy('start_time')->orderBy('id')
+        $bookings = $this->roomBookings($room, $semesterId)
             ->get(['id', 'day', 'start_time', 'end_time']);
         $visible = $this->recovery->readable($request)->whereKey($bookings->modelKeys())
             ->with(['course:id,course_code', 'section:id,section_name'])
@@ -114,6 +113,49 @@ class RoomRecoveryController extends Controller
                 'label' => $label !== '' ? $label : 'Occupied',
             ];
         }));
+    }
+
+    public function transferRoom(Request $request, RoomRecoveryPlan $plan, int $room)
+    {
+        $this->recovery->authorizeReview($request, $plan);
+        abort_unless(in_array($plan->status, RoomRecoveryPlan::PENDING_STATUSES, true), 404);
+
+        $proposals = collect($plan->payload['groups'])->whereIn('key', $plan->selected_groups ?? [])->flatMap(fn ($group) => $group['after']);
+        $roomProposals = $proposals->filter(fn ($row) => (int) $row['room_id'] === $room && $row['mode'] === 'on-site');
+        abort_if($roomProposals->isEmpty(), 404);
+
+        $roomRecord = Rooms::with('department:id,department_name,department_code,logo')->findOrFail($room);
+        // The proposed placements replace the current placements of all selected meetings in the batch.
+        $bookings = $this->roomBookings($room, (int) $plan->semester_id)->whereNotIn('id', $proposals->pluck('id'))
+            ->get(['id', 'semester_id', 'room_id', 'day', 'start_time', 'end_time']);
+        $visible = $this->recovery->readable($request)->whereKey([...$bookings->modelKeys(), ...$roomProposals->pluck('id')])
+            ->with([
+                'course:id,course_code,course_name,course_category,units,lecture_hours,lab_hours',
+                'section:id,section_name',
+                'faculty:id,first_name,last_name,middle_name,suffix,honorific_prefix,credentials',
+            ])
+            ->get(['schedules.id', 'course_id', 'section_id', 'department_id', 'mode', 'status', 'faculty_id'])->keyBy('id');
+
+        return response()->json([
+            'room' => $roomRecord,
+            'proposed_instructors' => (object) $roomProposals->mapWithKeys(fn ($row) => [$row['id'] => $visible->get($row['id'])?->faculty])->all(),
+            'schedules' => $bookings->map(function (Schedule $booking) use ($visible) {
+                $schedule = $visible->get($booking->id);
+
+                return $booking->only(['semester_id', 'room_id', 'day', 'start_time', 'end_time']) + [
+                    'id' => $schedule?->id, 'section_id' => $schedule?->section_id, 'course_id' => $schedule?->course_id,
+                    'department_id' => $schedule?->department_id, 'faculty_id' => $schedule?->faculty_id, 'mode' => $schedule?->mode ?? 'on-site',
+                    'status' => $schedule?->status ?? '', 'meeting_type' => $schedule?->meeting_type,
+                    'section' => $schedule?->section, 'course' => $schedule?->course, 'faculty' => $schedule?->faculty, 'is_masked' => $schedule === null,
+                ];
+            }),
+        ]);
+    }
+
+    private function roomBookings(int $room, int $semesterId): Builder
+    {
+        return Schedule::query()->where('room_id', $room)->where('semester_id', $semesterId)
+            ->where('mode', '!=', 'online')->orderBy('day')->orderBy('start_time')->orderBy('id');
     }
 
     private function reachableRooms(Request $request, int $semesterId): Builder

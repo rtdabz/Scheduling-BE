@@ -214,15 +214,17 @@ class ScheduleConflictController extends Controller
             return response()->json(['message' => 'Choose a delivery mode for this class.'], 422);
         }
 
-        $guardActivePeriod = static function (int $conflictSemesterId) use ($request): void {
+        $guardActivePeriod = static function (int $conflictSemesterId) use ($request): ?array {
             SchedulePlottingSemester::ensureTarget($conflictSemesterId, SchedulePlottingSemester::lock($request));
+
+            return null;
         };
         if ($action === 'reassign_instructor') {
             if (! array_key_exists('faculty_id', $validated)) {
                 return response()->json(['message' => 'Choose the instructor to reassign this class to.'], 422);
             }
 
-            $guardActivePeriod = function (int $conflictSemesterId) use ($request, $scheduleId, $validated): void {
+            $guardActivePeriod = function (int $conflictSemesterId) use ($request, $scheduleId, $validated): ?array {
                 $activeSemesterId = (int) AssignmentSemester::lock($request)->id;
                 AssignmentSemester::ensureTarget($conflictSemesterId, $activeSemesterId);
                 if ($refusal = $this->authorizeAction($request, $scheduleId, 'reassign_instructor')) {
@@ -240,9 +242,12 @@ class ScheduleConflictController extends Controller
                     && ($waiting = $this->approvalGate->incomingRefusal($meetings, (int) $request->user()?->department_id, $activeSemesterId))) {
                     throw new HttpResponseException($waiting);
                 }
-                if ($refusal = $this->unitCeilingGate($schedule, $validated['faculty_id'], $activeSemesterId)) {
+                $projection = $this->assignmentLoad($schedule, $validated['faculty_id'], $activeSemesterId);
+                if ($projection !== null && ($refusal = $this->unitCeilingRefusal($request, [$projection]))) {
                     throw new HttpResponseException($refusal);
                 }
+
+                return $projection;
             };
         }
 
@@ -296,7 +301,7 @@ class ScheduleConflictController extends Controller
             ], 403);
     }
 
-    private function unitCeilingGate(Schedule $schedule, mixed $facultyId, int $activeSemesterId): ?JsonResponse
+    private function assignmentLoad(Schedule $schedule, mixed $facultyId, int $activeSemesterId): ?array
     {
         if ($facultyId === null) {
             return null;
@@ -310,12 +315,10 @@ class ScheduleConflictController extends Controller
             return null;
         }
 
-        return $this->unitCeilingRefusal([
-            $this->withAssignmentLabel(
-                $this->facultyLoad->projectLoad($faculty, $activeSemesterId, [$pair]),
-                $this->assignmentLabelForSchedule($schedule),
-            ),
-        ]);
+        return $this->withAssignmentLabel(
+            $this->facultyLoad->projectLoad($faculty, $activeSemesterId, [$pair]),
+            $this->assignmentLabelForSchedule($schedule),
+        );
     }
 
     public function review(Request $request, string $conflict): JsonResponse

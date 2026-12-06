@@ -8,6 +8,7 @@ use App\Exceptions\ConflictResolutionException;
 use App\Exceptions\ScheduleConflictException;
 use App\Models\Schedule;
 use App\Models\SchedulingAuditLog;
+use App\Services\FacultyLoadService;
 use App\Services\ScheduleHistoryRecorder;
 use App\Services\Scheduling\Engine\RuleEngine;
 use App\Services\Scheduling\Lock\SchedulingScopeLock;
@@ -42,11 +43,12 @@ final class ResolveScheduleConflict
         private readonly SameTimePartnerMover $sameTimePartners,
         private readonly InstructorAssignmentMeetings $assignmentMeetings,
         private readonly ScheduleHistoryRecorder $historyRecorder,
+        private readonly FacultyLoadService $facultyLoad,
     ) {}
 
     /**
      * @param  array<string, mixed>  $action  validated payload: action, schedule_id, the action's fields, reason
-     * @param  (callable(int): void)|null  $guardActivePeriod  runs under the schedule lock and transaction
+     * @param  (callable(int): ?array)|null  $guardActivePeriod  validates the active period and may return a load projection
      * @return array<string, mixed>
      * @throws ConflictResolutionException|ScheduleConflictException
      */
@@ -60,7 +62,7 @@ final class ResolveScheduleConflict
         $targetId = (int) ($action['schedule_id'] ?? 0);
         $reason = $this->reason($action);
 
-        return $this->inScope($conflictId, function (ScheduleConflictCase $case, array $before) use ($name, $targetId, $action, $reason, $actorUserId, $conflictId): array {
+        return $this->inScope($conflictId, function (ScheduleConflictCase $case, array $before, ?array $projection) use ($name, $targetId, $action, $reason, $actorUserId, $conflictId): array {
             if (! $case->involves($targetId)) {
                 throw new ConflictResolutionException(
                     'The schedule being changed is not part of this conflict.',
@@ -123,6 +125,9 @@ final class ResolveScheduleConflict
 
             if ($instructorOnly) {
                 $this->assignGroup($assignmentGroup, $target, $changes['faculty_id'], $assignmentGroupIds);
+                if ($projection !== null) {
+                    $this->facultyLoad->markProBonoAssignment($case->semesterId, $projection);
+                }
             }
 
             $affectedIds = array_values(array_unique([
@@ -141,8 +146,8 @@ final class ResolveScheduleConflict
     }
 
     /**
-     * @param  callable(ScheduleConflictCase, list<ScheduleConflictCase>): array<string, mixed>  $apply
-     * @param  (callable(int): void)|null  $guardActivePeriod
+     * @param  callable(ScheduleConflictCase, list<ScheduleConflictCase>, ?array): array<string, mixed>  $apply
+     * @param  (callable(int): ?array)|null  $guardActivePeriod
      * @return array<string, mixed>
      */
     private function inScope(string $conflictId, callable $apply, ?callable $guardActivePeriod): array
@@ -162,9 +167,7 @@ final class ResolveScheduleConflict
 
         $result = $this->lock->execute([$semesterId], function () use ($conflictId, $semesterId, $apply, $guardActivePeriod): array {
             return DB::transaction(function () use ($conflictId, $semesterId, $apply, $guardActivePeriod): array {
-                if ($guardActivePeriod !== null) {
-                    $guardActivePeriod($semesterId);
-                }
+                $projection = $guardActivePeriod === null ? null : $guardActivePeriod($semesterId);
                 $before = $this->scanner->scan($semesterId);
                 $case = $this->find($before, $conflictId);
 
@@ -179,7 +182,7 @@ final class ResolveScheduleConflict
                     );
                 }
 
-                return $apply($case, $before);
+                return $apply($case, $before, $projection);
             });
         });
 

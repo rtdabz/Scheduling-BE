@@ -32,9 +32,8 @@ class CurriculumImportController extends Controller
 
     public function updateSettings(Request $request): JsonResponse
     {
-        // Department-wide policy belongs to the department office (Secretary or Director); curriculum.manage alone does not grant it.
         if (! $this->canManageSettings($request)) {
-            return response()->json(['message' => 'Only the department Secretary or Director can change curriculum import settings.'], 403);
+            return response()->json(['message' => 'Only the department Secretary or a Program Head can change curriculum import settings.'], 403);
         }
 
         // 0 is allowed, e.g. a department without laboratories: that component then gets no class time.
@@ -133,6 +132,6 @@ class CurriculumImportController extends Controller
 
     private function canManageSettings(Request $request): bool
     {
-        return $request->user()?->isSecretaryOrDirector() === true;
+        return in_array($request->user()?->role, ['secretary', 'program_head'], true);
     }
 }

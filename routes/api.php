@@ -132,7 +132,9 @@ Route::middleware(['auth:sanctum', 'active'])->group(function () {
         Route::post('room-recovery/plans/{plan}/apply', [RoomRecoveryController::class, 'submit'])->middleware('role:secretary,director,program_head');
         Route::post('room-recovery/plans/{plan}/submit', [RoomRecoveryController::class, 'submit'])->middleware('role:secretary,director,program_head');
     });
-    Route::middleware(['role:dean,vpaa', 'capability:schedule.approve_dean,schedule.approve_vpaa'])->group(function () {
+    Route::middleware(['role:dean', 'capability:schedule.approve_dean'])->group(function () {
+        Route::get('room-recovery/plans/{plan}/rooms/{room}', [RoomRecoveryController::class, 'transferRoom'])
+            ->middleware('capability:schedule.view')->whereNumber('room');
         Route::post('room-recovery/plans/{plan}/approve', [RoomRecoveryController::class, 'approve']);
         Route::post('room-recovery/plans/{plan}/reject', [RoomRecoveryController::class, 'reject']);
     });

@@ -78,6 +78,7 @@ class InitialDataController extends Controller
             'active_semester_id' => $activeSemester?->id,
             'active_semester_revision' => $activeSemester?->getRawOriginal('updated_at'),
             'program_visibility_version' => 1,
+            'schedule_load_version' => 2,
             'include' => $include,
             'role' => (string) ($user?->role ?? ''),
             'department_id' => $user?->isVpaa() || $user?->department_id === null
@@ -602,6 +603,8 @@ class InitialDataController extends Controller
                 && (int) $viewerDepartmentId === (int) $schedule->department_id
                 && ! (bool) $schedule->faculty_assignment_done) {
                 $schedule->faculty_id = null;
+                $schedule->pro_bono = false;
+                $schedule->pro_bono_confirmed = false;
                 $schedule->setRelation('faculty', null);
             }
         });
@@ -622,7 +625,7 @@ class InitialDataController extends Controller
             'courses' => self::withoutNestedLogos($courses, 'department', 'teachingDepartment'),
             'faculties' => $wants('faculties')
                 ? self::withoutNestedLogos(
-                    $this->facultyLoad->get($facultyDepartmentId, $activeSemesterId, $facultyProgramId),
+                    $this->facultyLoad->get($facultyDepartmentId, $activeSemesterId, $facultyProgramId, includeStaffingLoad: true),
                     'department',
                 )
                 : collect(),

@@ -75,6 +75,8 @@ class InstructorAssignmentMeetings
             $row = clone $schedule;
             if (! $row->hasAssignedInstructor()) {
                 $row->faculty_id = null;
+                $row->pro_bono = false;
+                $row->pro_bono_confirmed = false;
             }
             if (in_array($row->status, SchedulingPolicy::INSTRUCTOR_ASSIGNABLE_STATUSES, true)) {
                 $row->faculty_assignment_done = false;

@@ -4,23 +4,24 @@ namespace App\Http\Controllers\Concerns;
 
 use App\Models\Course;
 use App\Models\Schedule;
-use App\Services\Scheduling\Support\SchedulingPolicy;
+use App\Services\FacultyLoadService;
 use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
 
 trait EnforcesFacultyUnitCeiling
 {
     /**
      * @param  array<int, array<string, mixed>>  $projections  FacultyLoadService::projectLoad() results
      */
-    protected function unitCeilingRefusal(array $projections): ?JsonResponse
+    protected function unitCeilingRefusal(Request $request, array $projections): ?JsonResponse
     {
         $over = array_values(array_filter(
             $projections,
-            static fn (array $projection): bool => (bool) ($projection['exceeds_ceiling'] ?? false),
+            static fn (array $projection): bool => $projection['refusal_reason'] !== null,
         ));
 
         if ($over === []) {
-            return null;
+            return $this->proBonoConfirmationRequired($request, $projections);
         }
 
         $describe = static fn (array $projection): string => sprintf(
@@ -39,32 +40,58 @@ trait EnforcesFacultyUnitCeiling
         ], 422);
     }
 
+    /** @param list<array<string, mixed>> $projections */
+    private function proBonoConfirmationRequired(Request $request, array $projections): ?JsonResponse
+    {
+        $pending = array_values(array_filter($projections, static fn (array $projection): bool => $projection['pro_bono_confirmation_required']));
+        if ($pending === []) {
+            return null;
+        }
+
+        $token = hash_hmac('sha256', json_encode([
+            $request->user()?->id,
+            $request->method(),
+            $request->path(),
+            $request->except('pro_bono_confirmation'),
+            $pending,
+        ], JSON_THROW_ON_ERROR), config('app.key'));
+
+        $confirmation = $request->input('pro_bono_confirmation');
+        if (is_string($confirmation) && hash_equals($token, $confirmation)) {
+            return null;
+        }
+
+        $warnings = array_map(static fn (array $projection): string => sprintf(
+            '%s would carry %d units, exceeding the %d-unit teaching limit. %s would be the instructor’s final assignment and would be marked Pro-Bono.',
+            $projection['faculty_name'],
+            $projection['projected_units'],
+            $projection['unit_ceiling'],
+            $projection['pro_bono_assignment_label'] ?? $projection['assignment_label'],
+        ), $pending);
+
+        return response()->json([
+            'message' => implode("\n\n", $warnings),
+            'pro_bono_confirmation_required' => ['token' => $token, 'instructors' => $pending],
+        ], 422);
+    }
+
     /**
      * @param  array<string, mixed>  $projection
      */
     private function unitCeilingRefusalMessage(array $projection): string
     {
         $name = $projection['faculty_name'] ?? 'This instructor';
-        $current = (int) ($projection['current_units'] ?? 0);
         $projected = (int) ($projection['projected_units'] ?? 0);
         $ceiling = (int) ($projection['unit_ceiling'] ?? 0);
 
         return match ($projection['refusal_reason'] ?? null) {
-            SchedulingPolicy::PRO_BONO_REFUSED_ALREADY_USED => sprintf(
-                '%s already carries %d of %d units: the one Pro-Bono assignment past the limit has been used. Choose another instructor.',
-                $name, $current, $ceiling,
-            ),
-            SchedulingPolicy::PRO_BONO_REFUSED_LIMIT_REACHED => sprintf(
-                '%s has already reached the %d-unit limit (basic load + overload), so Pro-Bono is not available. Choose another instructor.',
-                $name, $ceiling,
-            ),
-            SchedulingPolicy::PRO_BONO_REFUSED_MORE_THAN_ONE_CLASS => sprintf(
-                '%s would carry %d of %d units. Pro-Bono allows only one class past the limit. Choose another instructor.',
-                $name, $projected, $ceiling,
+            'pro_bono_used' => sprintf(
+                '%s already has a confirmed final Pro-Bono assignment. Choose another instructor.',
+                $name,
             ),
             default => sprintf(
-                '%s would carry %d units, past the %d-unit limit (basic load + overload). Choose another instructor.',
-                $name, $projected, $ceiling,
+                '%s would carry %d of %d units. Only one final class may take the load up to %d units over the limit. Choose another instructor.',
+                $name, $projected, $ceiling, FacultyLoadService::MAX_PRO_BONO_OVERAGE,
             ),
         };
     }
@@ -81,7 +108,9 @@ trait EnforcesFacultyUnitCeiling
         }
 
         return sprintf(
-            'Assigned as Pro-Bono: %s now carries %d of %d units. This is the one assignment allowed past the limit; no more classes can be assigned to this instructor.',
+            $projection['pro_bono_confirmation_required']
+                ? 'Final assignment saved as Pro-Bono. %s now carries %d of %d units.'
+                : 'Assigned as Pro-Bono: %s has reached the unit limit at %d of %d units.',
             $projection['faculty_name'] ?? 'The instructor',
             (int) ($projection['projected_units'] ?? 0),
             (int) ($projection['unit_ceiling'] ?? 0),

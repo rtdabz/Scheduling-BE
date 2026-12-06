@@ -225,14 +225,13 @@ class ProgramHeadManagedOperationsTest extends TestCase
         ])->assertUnprocessable()->assertJsonValidationErrors('program_id');
 
         $head->update(['is_active' => false]);
-        $this->actingAs($f['office'])->postJson('/api/curriculum-imports', $commit)->assertCreated();
         $this->actingAs($f['office'])->postJson("/api/room-requests/{$pending}/cancel")->assertOk();
         $this->actingAs($f['office'])->postJson("/api/room-recovery/plans/{$plan['plan_id']}/submit", $selected)
             ->assertOk()->assertJsonPath('status', 'pending_dean');
         $this->actingAs($f['dean'])->postJson("/api/room-recovery/plans/{$plan['plan_id']}/approve")
-            ->assertOk()->assertJsonPath('status', 'pending_vpaa');
-        $this->actingAs($f['vpaa'])->postJson("/api/room-recovery/plans/{$plan['plan_id']}/approve")
             ->assertOk()->assertJsonPath('status', 'approved')->assertJsonPath('applied', true);
+        // The import assigns a new curriculum without the existing class, so apply it after the transfer.
+        $this->actingAs($f['office'])->postJson('/api/curriculum-imports', $commit)->assertCreated();
     }
 
     public function test_dean_and_vpaa_access_is_unchanged(): void

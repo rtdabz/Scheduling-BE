@@ -3,13 +3,16 @@
 namespace App\Services;
 
 use App\Models\Faculty;
+use App\Models\Schedule;
 use App\Services\Scheduling\Support\SchedulingPolicy;
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Facades\DB;
 
 class FacultyLoadService
 {
-    public function get(?int $departmentId, ?int $semesterId, ?int $programId = null): Collection
+    public const MAX_PRO_BONO_OVERAGE = 2;
+
+    public function get(?int $departmentId, ?int $semesterId, ?int $programId = null, bool $includeStaffingLoad = false): Collection
     {
         $faculties = $this->faculties($departmentId, $programId);
 
@@ -17,7 +20,7 @@ class FacultyLoadService
             return $faculties->each(fn (Faculty $faculty) => $this->applyRows($faculty, collect()));
         }
 
-        return $this->decorateMany($faculties, $semesterId);
+        return $this->decorateMany($faculties, $semesterId, includeStaffingLoad: $includeStaffingLoad);
     }
 
     /** Approved loads for a report: one term when $semesterId is given, otherwise every term combined. */
@@ -99,7 +102,7 @@ class FacultyLoadService
     /**
      * @param  \Illuminate\Support\Collection<int, Faculty>|Collection  $faculties
      */
-    public function decorateMany($faculties, ?int $semesterId, bool $includeHeld = false)
+    public function decorateMany($faculties, ?int $semesterId, bool $includeHeld = false, bool $includeStaffingLoad = false)
     {
         if ($faculties->isEmpty()) {
             return $faculties;
@@ -107,76 +110,134 @@ class FacultyLoadService
 
         $rows = $semesterId === null
             ? collect()
-            : $this->assignmentRows($semesterId, $faculties->pluck('id')->all(), $includeHeld);
+            : $this->assignmentRows($semesterId, $faculties->pluck('id')->all(), $includeHeld || $includeStaffingLoad);
 
         $byFaculty = $rows->groupBy('faculty_id');
 
-        return $faculties->each(function (Faculty $faculty) use ($byFaculty, $includeHeld): void {
+        return $faculties->each(function (Faculty $faculty) use ($byFaculty, $includeHeld, $includeStaffingLoad): void {
             $rows = $byFaculty->get($faculty->id, collect());
-            $this->applyRows($faculty, $rows);
+            $approved = $includeHeld || $includeStaffingLoad
+                ? $rows->whereIn('status', SchedulingPolicy::INSTRUCTOR_ASSIGNED_STATUSES)
+                : $rows;
+            $this->applyRows($faculty, $includeHeld ? $rows : $approved);
             if ($includeHeld) {
-                $approved = $rows->whereIn('status', SchedulingPolicy::INSTRUCTOR_ASSIGNED_STATUSES);
                 $faculty->setAttribute('approved_assigned_units', $this->assignedUnits($approved));
+            }
+            if ($includeStaffingLoad) {
+                $faculty->setAttribute('staffing_assigned_units', $this->assignedUnits($rows));
+                $faculty->setAttribute('has_confirmed_pro_bono', $rows->contains('pro_bono_confirmed', true));
             }
         });
     }
 
     /**
      * @param  array<int, array{section_id: int, course_id: int, units: int}>  $incoming
+     * @param  list<int>  $replacedScheduleIds  Existing rows replaced or removed by this write
      * @return array<string, mixed>
      */
-    public function projectLoad(Faculty $faculty, ?int $semesterId, array $incoming): array
+    public function projectLoad(Faculty $faculty, ?int $semesterId, array $incoming, array $replacedScheduleIds = []): array
     {
         $rows = $semesterId === null
             ? collect()
             : $this->assignmentRows($semesterId, [$faculty->id], true);
 
         $currentUnits = [];
+        $projectedUnits = [];
+        $markedClasses = [];
+        $confirmedClasses = [];
+        $replacedRows = array_fill_keys($replacedScheduleIds, true);
         foreach ($rows as $row) {
-            $currentUnits["{$row->section_id}:{$row->course_id}"] = (int) $row->units;
+            $key = "{$row->section_id}:{$row->course_id}";
+            $currentUnits[$key] = (int) $row->units;
+            if ($row->pro_bono) {
+                $markedClasses[$key] = true;
+            }
+            if ($row->pro_bono_confirmed) {
+                $confirmedClasses[$key] = true;
+            }
+            if (! isset($replacedRows[$row->schedule_id])) {
+                $projectedUnits[$key] = (int) $row->units;
+            }
         }
 
-        $projectedUnits = $currentUnits;
-        $largestAdded = 0;
+        $newClasses = [];
+        $retainedProBonoClass = null;
         foreach ($incoming as $pair) {
             $key = "{$pair['section_id']}:{$pair['course_id']}";
-            if (! array_key_exists($key, $currentUnits)) {
-                $largestAdded = max($largestAdded, (int) $pair['units']);
+            if (! isset($currentUnits[$key])) {
+                $newClasses[$key] = $pair;
             }
-            $projectedUnits[$key] = (int) $pair['units'];
+            if (isset($markedClasses[$key])) {
+                $retainedProBonoClass = $pair;
+            }
+            $projectedUnits[$key] = $pair['units'];
         }
 
         $current = array_sum($currentUnits);
         $projected = array_sum($projectedUnits);
-        $added = $projected - $current;
         $basic = SchedulingPolicy::facultyBasicLoad($faculty);
         $ceiling = SchedulingPolicy::facultyUnitCeiling($faculty);
-        $tier = SchedulingPolicy::facultyLoadTier($faculty, $projected);
-        $pastCeiling = $ceiling > 0 && $added > 0 && $tier === SchedulingPolicy::LOAD_TIER_BEYOND_CEILING;
-        $proBono = $pastCeiling
-            ? SchedulingPolicy::proBonoDecision($ceiling, $current, $projected, $largestAdded)
-            : ['allowed' => false, 'reason' => null];
+        $overage = $projected - $ceiling;
+        $hasConfirmedProBono = array_intersect_key($confirmedClasses, $projectedUnits) !== [];
+        $finalClass = end($newClasses) ?: null;
+        $pastCeiling = $overage > 0 && ($projected > $current || $finalClass !== null);
+        $canConfirm = $pastCeiling && ! $hasConfirmedProBono && $finalClass !== null
+            && $overage <= self::MAX_PRO_BONO_OVERAGE && $finalClass['units'] >= $overage;
 
-        if ($proBono['allowed']) {
-            $tier = SchedulingPolicy::LOAD_TIER_PRO_BONO;
-        }
+        $refusalReason = match (true) {
+            $hasConfirmedProBono && $finalClass !== null => 'pro_bono_used',
+            $pastCeiling && ! $canConfirm => 'would_exceed',
+            default => null,
+        };
+
+        $positiveClasses = array_filter($newClasses, static fn (array $pair): bool => $pair['units'] > 0);
+        $proBonoClass = match (true) {
+            $canConfirm => $finalClass,
+            $projected === $ceiling && $refusalReason === null => end($positiveClasses) ?: null,
+            default => null,
+        };
+        $tier = $proBonoClass === null
+            ? SchedulingPolicy::facultyLoadTier($faculty, $projected)
+            : SchedulingPolicy::LOAD_TIER_PRO_BONO;
 
         return [
             'faculty_id' => (int) $faculty->id,
             'faculty_name' => trim("{$faculty->first_name} {$faculty->last_name}"),
             'current_units' => $current,
-            'added_units' => $added,
+            'added_units' => $projected - $current,
             'projected_units' => $projected,
             'basic_load' => $basic,
             'overload_units' => (int) ($faculty->overload_units ?? 0),
             'unit_ceiling' => $ceiling,
             'tier' => $tier,
             'tier_label' => SchedulingPolicy::loadTierLabel($tier),
-            'pro_bono' => $proBono['allowed'],
-            'pro_bono_units' => $proBono['allowed'] ? $projected - $ceiling : 0,
-            'exceeds_ceiling' => $pastCeiling && ! $proBono['allowed'],
-            'refusal_reason' => $pastCeiling ? $proBono['reason'] : null,
+            'pro_bono' => $proBonoClass !== null,
+            'pro_bono_units' => $proBonoClass['units'] ?? 0,
+            'pro_bono_class' => $proBonoClass,
+            'retained_pro_bono_class' => $retainedProBonoClass,
+            'pro_bono_confirmation_required' => $canConfirm,
+            'has_confirmed_pro_bono' => $hasConfirmedProBono || $canConfirm,
+            'exceeds_ceiling' => $pastCeiling,
+            'refusal_reason' => $refusalReason,
         ];
+    }
+
+    /** @param array<string, mixed> $projection */
+    public function markProBonoAssignment(int $semesterId, array $projection): void
+    {
+        $class = $projection['pro_bono_class'] ?? $projection['retained_pro_bono_class'];
+        if ($class === null) {
+            return;
+        }
+
+        $assignments = Schedule::query()->where('semester_id', $semesterId)->where('faculty_id', $projection['faculty_id']);
+        if ($projection['pro_bono']) {
+            (clone $assignments)->where('pro_bono', true)->update(['pro_bono' => false, 'pro_bono_confirmed' => false]);
+        }
+        $confirmed = $projection['has_confirmed_pro_bono'];
+        $assignments->where('section_id', $class['section_id'])->where('course_id', $class['course_id'])
+            ->where(fn ($rows) => $rows->where('pro_bono', false)->orWhere('pro_bono_confirmed', '!=', $confirmed))
+            ->update(['pro_bono' => true, 'pro_bono_confirmed' => $confirmed]);
     }
 
     /**
@@ -204,6 +265,8 @@ class FacultyLoadService
                 'schedules.section_id',
                 'schedules.course_id',
                 'schedules.status',
+                'schedules.pro_bono',
+                'schedules.pro_bono_confirmed',
                 'courses.units',
                 'courses.course_code',
                 'courses.course_name',
@@ -230,6 +293,7 @@ class FacultyLoadService
             ->values();
 
         $faculty->setAttribute('assigned_units', $this->assignedUnits($rows));
+        $faculty->setAttribute('has_confirmed_pro_bono', $rows->contains('pro_bono_confirmed', true));
         $faculty->setAttribute('assigned_courses', $assignedCourses);
         $faculty->setAttribute('assigned_subjects', $assignedCourses);
         $faculty->setAttribute('assigned_classes', $rows

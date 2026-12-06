@@ -247,7 +247,7 @@ final class RoomRecoveryService
         return ! in_array($row->status, self::TRANSFER_EDITABLE_STATUSES, true);
     }
 
-    /** Schedules not yet submitted for approval are reassigned immediately; submitted ones need Dean and VPAA approval. */
+    /** Schedules not yet submitted for approval are reassigned immediately; submitted ones need Dean approval. */
     public static function appliesWithoutApproval(Schedule|array $row): bool
     {
         return in_array(is_array($row) ? ($row['status'] ?? null) : $row->status, Schedule::PLOTTING_EDITABLE_STATUSES, true);
@@ -276,11 +276,9 @@ final class RoomRecoveryService
                 ? ScheduleAuthorizationService::PROGRAM_HEAD_MANAGED_MESSAGE
                 : 'You cannot change these schedules.');
         }
-        $canChange = $reviewing
-            ? $request->user()->isVpaa() && $request->user()->hasCapability('schedule.approve_vpaa')
-            : $request->user()->hasCapability('schedule.update')
-                && $this->authorization->scheduleIdsBelongToDepartment($request, $ids)
-                && $programWritable;
+        $canChange = $this->authorization->scheduleIdsBelongToDepartment($request, $ids) && ($reviewing
+            ? $request->user()->isDean() && $request->user()->hasCapability('schedule.approve_dean')
+            : $request->user()->hasCapability('schedule.update') && $programWritable);
         abort_unless($canChange, 403, 'You cannot change these schedules.');
         abort_if($rows->contains(fn ($row) => $this->requiresRevision($row)), 422,
             'An affected meeting requires the existing revision workflow before reassignment.');
@@ -746,14 +744,12 @@ final class RoomRecoveryService
             'Room availability, bookings or scheduling rules changed, so the selected transfer is no longer valid. '.$nextStep);
     }
 
-    private function notAwaitingMessage(RoomRecoveryPlan $plan, string $stage): string
+    private function notAwaitingMessage(RoomRecoveryPlan $plan): string
     {
         return match (true) {
             str_starts_with($plan->status, 'rejected_') => 'This transfer was rejected and cannot be approved. Create a new proposal.',
             in_array($plan->status, ['approved', 'applied'], true) => 'This transfer was already approved.',
             $plan->status === self::STATUS_APPLIED_DRAFT => 'This reassignment was applied directly to draft schedules and does not need approval.',
-            $stage === 'vpaa' && $plan->status === 'pending_dean' => 'Dean approval is required before VPAA approval.',
-            $stage === 'dean' && $plan->status === 'pending_vpaa' => 'Dean approval was already recorded.',
             default => 'This transfer has not been submitted for approval.',
         };
     }
@@ -771,44 +767,17 @@ final class RoomRecoveryService
 
     public function approve(Request $request, RoomRecoveryPlan $plan): array
     {
-        $stage = $this->reviewStage($request, $plan);
-        if ($stage === 'dean') {
-            return $this->lock->execute([(int) $plan->semester_id], function () use ($request, $plan) {
-                return DB::transaction(function () use ($request, $plan) {
-                    RoomWorkflowSemester::assertActive((int) $plan->semester_id);
-                    $plan = RoomRecoveryPlan::whereKey($plan->id)->lockForUpdate()->firstOrFail();
-                    if ($plan->dean_reviewed_at && in_array($plan->status, ['pending_vpaa', 'approved', 'rejected_by_vpaa'], true)) {
-                        return ['message' => 'Dean approval was already recorded.', 'status' => $plan->status, 'applied' => $plan->applied_at !== null];
-                    }
-                    abort_unless($plan->status === 'pending_dean', 409, $this->notAwaitingMessage($plan, 'dean'));
-                    // Forward only proposals that the VPAA could still apply.
-                    $groups = collect($plan->payload['groups'])->whereIn('key', $plan->selected_groups)->values();
-                    $nextStep = 'Reject this request and ask for a new proposal.';
-                    $this->assertProposalCurrent($plan, $groups, $this->unchangedSource($plan, $nextStep), $nextStep);
-                    $plan->update(['status' => 'pending_vpaa', 'dean_reviewed_by' => $request->user()->id, 'dean_reviewed_at' => now()]);
-                    $this->recordTransferSignatories($plan);
-                    SchedulingAuditLog::create(['user_id' => $request->user()->id, 'semester_id' => $plan->semester_id,
-                        'department_id' => $plan->department_id, 'action' => 'room_transfer_dean_approved',
-                        'metadata' => ['plan_id' => $plan->id], 'created_at' => now()]);
-                    $this->notifyTransfer($request, $plan, 'dean_approved');
-
-                    return ['message' => 'Pending VPAA Approval. Existing schedules are unchanged.', 'status' => 'pending_vpaa', 'applied' => false];
-                });
-            });
-        }
+        $this->authorizeReview($request, $plan);
 
         return $this->processTransfer($request, $plan, [], true);
     }
 
-    private function reviewStage(Request $request, RoomRecoveryPlan $plan): string
+    public function authorizeReview(Request $request, RoomRecoveryPlan $plan): void
     {
         $user = $request->user();
-        $stage = $user->role;
-        abort_unless(in_array($stage, ['dean', 'vpaa'], true) && $user->hasCapability('schedule.approve_'.$stage), 403);
-        abort_unless($stage === 'vpaa' || ($user->department_id !== null && (int) $user->department_id === (int) $plan->department_id), 403,
+        abort_unless($user->isDean() && $user->hasCapability('schedule.approve_dean'), 403);
+        abort_unless($user->department_id !== null && (int) $user->department_id === (int) $plan->department_id, 403,
             'You can review room schedule reassignments only for your department.');
-
-        return $stage;
     }
 
     private function processTransfer(Request $request, RoomRecoveryPlan $plan, array $selected, bool $approving, bool $draftOnly = false): array
@@ -821,7 +790,7 @@ final class RoomRecoveryService
                     if ($plan->status === 'approved') {
                         return ['message' => 'This transfer was already approved.', 'status' => 'approved', 'applied' => true];
                     }
-                    abort_unless($plan->status === 'pending_vpaa' && $plan->dean_reviewed_at !== null, 409, $this->notAwaitingMessage($plan, 'vpaa'));
+                    abort_unless(in_array($plan->status, RoomRecoveryPlan::PENDING_STATUSES, true), 409, $this->notAwaitingMessage($plan));
                     $selected = $plan->selected_groups;
                 } else {
                     sort($selected);
@@ -832,10 +801,10 @@ final class RoomRecoveryService
                             + ($draftOnly ? ['remaining_plan_id' => $plan->payload['remaining_plan_id']] : []);
                     }
                     if ($plan->status !== 'preview') {
-                        abort_unless(! $draftOnly && in_array($plan->status, ['pending_dean', 'pending_vpaa'], true) && $plan->selected_groups === $selected,
+                        abort_unless(! $draftOnly && in_array($plan->status, RoomRecoveryPlan::PENDING_STATUSES, true) && $plan->selected_groups === $selected,
                             409, 'This plan has already been submitted or reviewed. Create a new preview to change the selection.');
 
-                        return ['message' => 'This transfer is already awaiting approval. Existing schedules are unchanged.', 'status' => $plan->status, 'applied' => false];
+                        return ['message' => 'This transfer is already awaiting Dean approval. Existing schedules are unchanged.', 'status' => 'pending_dean', 'applied' => false];
                     }
                     abort_if($plan->expires_at->isPast(), 409, 'This preview expired. Refresh recommendations.');
                 }
@@ -854,9 +823,7 @@ final class RoomRecoveryService
                 $this->assertProposalCurrent($plan, $groups, $source, $nextStep);
                 if ($approving) {
                     $enableSunday = $this->applyGroups($request, $plan, $groups, $current, $department, 'room_recovery_applied', 'Reviewed room reassignment');
-                    $plan->update(['status' => 'approved', 'reviewed_by' => $request->user()->id, 'reviewed_at' => now(),
-                        'applied_at' => now(), 'applied_groups' => $selected]);
-                    $this->recordTransferSignatories($plan);
+                    $this->recordDeanDecision($plan, $request->user(), 'approved', ['applied_at' => now(), 'applied_groups' => $selected]);
                     $this->notifyTransfer($request, $plan, 'approved');
 
                     return ['message' => 'Room schedule reassignment approved and schedule changes applied.'
@@ -905,7 +872,7 @@ final class RoomRecoveryService
                 $sunday = $enableSunday ? ' Sunday classes were enabled for your department.' : '';
                 if ($review->isNotEmpty()) {
                     return ['message' => count($directKeys).' draft '.Str::plural('class', count($directKeys)).' reassigned. '
-                        .$review->count().' submitted '.Str::plural('class', $review->count()).' sent for Dean approval; those schedules stay unchanged until VPAA approval.'.$sunday,
+                        .$review->count().' submitted '.Str::plural('class', $review->count()).' sent for Dean approval.'.$sunday,
                         'status' => 'mixed', 'applied' => true, 'applied_count' => count($directKeys), 'pending_count' => $review->count()];
                 }
 
@@ -933,7 +900,7 @@ final class RoomRecoveryService
 
     private function pendingPlans(int $semesterId): Collection
     {
-        return RoomRecoveryPlan::where('semester_id', $semesterId)->whereIn('status', ['pending_dean', 'pending_vpaa'])
+        return RoomRecoveryPlan::where('semester_id', $semesterId)->whereIn('status', RoomRecoveryPlan::PENDING_STATUSES)
             ->get(['payload', 'selected_groups']);
     }
 
@@ -993,30 +960,38 @@ final class RoomRecoveryService
 
     public function reject(Request $request, RoomRecoveryPlan $plan, string $reason): array
     {
-        $stage = $this->reviewStage($request, $plan);
+        $this->authorizeReview($request, $plan);
 
-        return $this->lock->execute([(int) $plan->semester_id], function () use ($request, $plan, $reason, $stage) {
-            return DB::transaction(function () use ($request, $plan, $reason, $stage) {
+        return $this->lock->execute([(int) $plan->semester_id], function () use ($request, $plan, $reason) {
+            return DB::transaction(function () use ($request, $plan, $reason) {
                 RoomWorkflowSemester::assertActive((int) $plan->semester_id);
                 $plan = RoomRecoveryPlan::whereKey($plan->id)->lockForUpdate()->firstOrFail();
-                $rejected = 'rejected_by_'.$stage;
+                $rejected = 'rejected_by_dean';
                 if ($plan->status === $rejected) {
                     return ['message' => 'This transfer was already rejected.', 'status' => $rejected, 'applied' => false];
                 }
-                abort_unless($plan->status === 'pending_'.$stage && ($stage === 'dean' || $plan->dean_reviewed_at !== null),
-                    409, 'This transfer is not awaiting your approval.');
-                $plan->update(['status' => $rejected, 'reviewed_by' => $request->user()->id,
-                    'reviewed_at' => now(), 'rejection_reason' => $reason,
-                    ...($stage === 'dean' ? ['dean_reviewed_by' => $request->user()->id, 'dean_reviewed_at' => now()] : [])]);
-                $this->recordTransferSignatories($plan);
+                abort_unless(in_array($plan->status, RoomRecoveryPlan::PENDING_STATUSES, true), 409, 'This transfer is not awaiting your approval.');
+                $this->recordDeanDecision($plan, $request->user(), $rejected, ['rejection_reason' => $reason]);
                 SchedulingAuditLog::create(['user_id' => $request->user()->id, 'semester_id' => $plan->semester_id,
                     'department_id' => $plan->department_id, 'action' => 'room_transfer_rejected',
-                    'metadata' => ['plan_id' => $plan->id, 'reason' => $reason, 'stage' => $stage], 'created_at' => now()]);
+                    'metadata' => ['plan_id' => $plan->id, 'reason' => $reason, 'stage' => 'dean'], 'created_at' => now()]);
                 $this->notifyTransfer($request, $plan, 'rejected');
 
                 return ['message' => 'Room schedule reassignment rejected. Existing schedules are unchanged.', 'status' => $rejected, 'applied' => false];
             });
         });
+    }
+
+    private function recordDeanDecision(RoomRecoveryPlan $plan, User $dean, string $status, array $fields): void
+    {
+        $reviewedAt = now();
+        $plan->update([
+            'status' => $status, 'reviewed_by' => $dean->id, 'reviewed_at' => $reviewedAt,
+            ...($plan->dean_reviewed_at === null && $plan->dean_reviewed_by === null
+                ? ['dean_reviewed_by' => $dean->id, 'dean_reviewed_at' => $reviewedAt] : []),
+            ...$fields,
+        ]);
+        $this->recordTransferSignatories($plan);
     }
 
     private function notifyTransfer(Request $request, RoomRecoveryPlan $plan, string $action): void
@@ -1028,20 +1003,17 @@ final class RoomRecoveryService
                 ->flatMap(fn (array $group): array => [...($group['before'] ?? []), ...($group['after'] ?? [])])
                 ->pluck('section_id')->filter()->unique()->values()->all()];
         // Persist the in-app notification with the decision; realtime delivery is flushed after the request.
-        if (in_array($action, ['submitted', 'dean_approved'], true)) {
-            $approver = $action === 'submitted' ? 'Dean' : 'VPAA';
-            $notifications->notifyRoles([$action === 'submitted' ? 'dean' : 'vpaa'], 'room_transfer_'.$action, 'Room schedule reassignment pending '.$approver.' approval',
-                "Room schedule reassignment {$reference} requires {$approver} approval. Review the proposed changes in Schedule Approval.",
+        if ($action === 'submitted') {
+            $notifications->notifyRoles(['dean'], 'room_transfer_submitted', 'Room schedule reassignment pending Dean approval',
+                "Room schedule reassignment {$reference} requires Dean approval. Review the proposed changes in Schedule Approval.",
                 actor: $request->user(), departmentId: $plan->department_id, semesterId: $plan->semester_id, metadata: $metadata);
         } else {
-            $reviewer = $request->user()->isVpaa() ? 'VPAA' : 'Dean';
             // The office tracks department outcomes; Program Heads can open only their own requests.
-            $roles = User::withDepartmentOffice($reviewer === 'VPAA' ? ['secretary', 'dean'] : ['secretary']);
             $recipients = User::query()->where('department_id', $plan->department_id)
-                ->where(fn ($query) => $query->whereIn('role', $roles)
+                ->where(fn ($query) => $query->whereIn('role', User::DEPARTMENT_OFFICE_ROLES)
                     ->orWhere(fn ($creator) => $creator->whereKey($plan->created_by)->where('role', 'program_head')))->get();
             $notifications->createForUsers($recipients, 'room_transfer_'.$action,
-                'Room schedule reassignment '.$action, "Room schedule reassignment {$reference} was {$action} by the {$reviewer}. "
+                'Room schedule reassignment '.$action, "Room schedule reassignment {$reference} was {$action} by the Dean. "
                     .($action === 'approved' ? 'Schedule changes have been applied.' : 'Existing schedules are unchanged.'),
                 actor: $request->user(), departmentId: $plan->department_id, semesterId: $plan->semester_id,
                 remarks: $plan->rejection_reason, metadata: $metadata);
@@ -1056,20 +1028,13 @@ final class RoomRecoveryService
         $block['prepared'] = [['program_id' => null, 'user_id' => $plan->created_by, 'name' => $creator['name'] ?? 'Not recorded',
             'title' => $creator ? AdministrativeRoleSlots::roleLabel($creator['role']) : 'Schedule preparer',
             'role' => $creator['role'] ?? null]];
-        foreach (['reviewed' => ['dean_reviewed_by', 'dean_reviewed_at', 'Dean'],
-            'recommended' => ['reviewed_by', 'reviewed_at', 'Vice-President for Academic Affairs']] as $slot => [$column, $time, $title]) {
-            if ($plan->{$time} === null || ($slot === 'recommended' && ! in_array($plan->status, ['approved', 'rejected_by_vpaa'], true))) {
-                continue;
-            }
-            $actor = $plan->actor_snapshots[$column] ?? null;
-            $block[$slot] = ['user_id' => $plan->{$column}, 'name' => $actor['name'] ?? 'Not recorded', 'title' => $title,
-                'role' => $actor['role'] ?? null, 'acted_at' => $plan->{$time}->toISOString(), 'action_actor' => $actor];
-        }
-        $block['frozen'] = ! in_array($plan->status, ['pending_dean', 'pending_vpaa'], true);
-        if ($plan->status === 'approved') {
-            $block['approved']['acted_at'] = $plan->reviewed_at?->toISOString();
-            $block['approved']['action_kind'] = 'document_signatory';
-            $block['approved']['action_actor'] = $plan->actor_snapshots['reviewed_by'] ?? null;
+        $block['recommended'] = null;
+        $block['approved'] = null;
+        $block['frozen'] = ! in_array($plan->status, RoomRecoveryPlan::PENDING_STATUSES, true);
+        if ($block['frozen']) {
+            $actor = $plan->actor_snapshots['reviewed_by'] ?? null;
+            $block['reviewed'] = ['user_id' => $plan->reviewed_by, 'name' => $actor['name'] ?? 'Not recorded', 'title' => 'Dean',
+                'role' => $actor['role'] ?? null, 'acted_at' => $plan->reviewed_at?->toISOString(), 'action_actor' => $actor];
         }
 
         return $block;
@@ -1090,7 +1055,7 @@ final class RoomRecoveryService
         }
         $plans = RoomRecoveryPlan::with(['creator', 'department', 'semester'])
             ->whereIn('status', ['pending_dean', 'pending_vpaa', 'approved', 'applied', 'rejected_by_dean', 'rejected_by_vpaa'])
-            ->when($user->isVpaa(), fn ($query) => $query->whereNotIn('status', ['pending_dean', 'rejected_by_dean']))
+            ->when($user->isVpaa(), fn ($query) => $query->whereIn('status', ['approved', 'applied', 'rejected_by_vpaa']))
             ->when(! $user->isVpaa(), fn ($query) => $query->where('department_id', $user->department_id))
             ->when($user->role === 'program_head', fn ($query) => $query->where('created_by', $user->id))
             ->when($semesterId !== null, fn ($query) => $query->where('semester_id', $semesterId))
@@ -1155,18 +1120,22 @@ final class RoomRecoveryService
                         'room' => $roomId === null || $mode === 'online' ? null : ['room_code' => $roomCode ?? 'Room TBA']];
                 })->values()->all();
 
-            return ['id' => $plan->id, 'status' => $plan->status, 'department_id' => $plan->department_id, 'department' => $plan->department?->department_name,
+            $pending = in_array($plan->status, RoomRecoveryPlan::PENDING_STATUSES, true);
+            $deanOnly = $pending || ($plan->actor_snapshots['reviewed_by']['role'] ?? null) === 'dean';
+
+            return ['id' => $plan->id, 'status' => $pending ? 'pending_dean' : $plan->status, 'dean_only' => $deanOnly,
+                'department_id' => $plan->department_id, 'department' => $plan->department?->department_name,
                 'semester_id' => $plan->semester_id, 'semester_label' => $plan->semester?->academic_year.' '.$plan->semester?->semester,
                 'preview_semester' => $plan->semester?->only(['id', 'academic_year', 'semester', 'is_active']),
                 'preview_department' => $plan->department?->only(['id', 'department_name', 'department_code', 'logo']),
                 'preview_users' => $signatories->filter(fn ($official) => $official->role === 'vpaa'
-                    || (int) $official->department_id === (int) $plan->department_id)->values()->all(),
-                'signatories' => in_array($plan->status, ['pending_dean', 'pending_vpaa'], true) ? $this->transferSignatories($plan) : ($plan->actor_snapshots['signatories'] ?? null),
+                    ? ! $deanOnly : (int) $official->department_id === (int) $plan->department_id)->values()->all(),
+                'signatories' => $pending ? $this->transferSignatories($plan) : ($plan->actor_snapshots['signatories'] ?? null),
                 'submitted_by' => $plan->actor_snapshots['created_by']['name'] ?? 'Submitter unavailable', 'submitted_at' => ($plan->submitted_at ?? $plan->applied_at)?->toISOString(),
-                'dean_reviewed_at' => $plan->dean_reviewed_at?->toISOString(),
+                'dean_reviewed_at' => ($deanOnly ? $plan->reviewed_at : $plan->dean_reviewed_at)?->toISOString(),
                 'reviewed_at' => $plan->reviewed_at?->toISOString(), 'rejection_reason' => $plan->rejection_reason,
                 'schedule_ids' => $groups->flatMap(fn ($group) => array_column($group['before'], 'id'))->unique()->values()->all(),
-                'enables_sunday' => in_array($plan->status, ['pending_dean', 'pending_vpaa'], true) && ($plan->payload['include_sunday'] ?? false)
+                'enables_sunday' => $pending && ($plan->payload['include_sunday'] ?? false)
                     && ! $plan->department?->sunday_classes_enabled && $this->hasFlexibleSundayTransfer($groups),
                 'changes' => $changes, 'preview_schedules' => $previewSchedules];
         })->all();

@@ -49,7 +49,6 @@ class SystemNotificationAudience
         'schedule_returned_by_vpaa' => self::FINAL_REVIEW,
         'schedule_withdrawn' => self::FINAL_REVIEW,
         'room_transfer_submitted' => ['dean'],
-        'room_transfer_dean_approved' => ['vpaa'],
         'room_transfer_approved' => self::DEPARTMENT_REVIEW,
         'room_transfer_rejected' => self::DEPARTMENT_REVIEW,
         // The owner decides room lending; VPAA receives informational progress notices.

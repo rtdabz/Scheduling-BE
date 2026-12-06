@@ -16,6 +16,9 @@ class RoomRecoveryPlan extends Model
 
     public const REPEATABLE_ACTORS = [];
 
+    // Older requests awaiting VPAA still need to be applied and are now reviewed by the Dean.
+    public const PENDING_STATUSES = ['pending_dean', 'pending_vpaa'];
+
     public $incrementing = false;
 
     protected $keyType = 'string';

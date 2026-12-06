@@ -76,6 +76,8 @@ class Schedule extends Model
     protected $casts = [
         'creator_identity' => 'array',
         'faculty_assignment_done' => 'boolean',
+        'pro_bono' => 'boolean',
+        'pro_bono_confirmed' => 'boolean',
         'delegation_returned_from_department_id' => 'integer',
         'delegation_returned_at' => 'datetime',
         'section_teaching_department_id' => 'integer',
@@ -246,6 +248,11 @@ class Schedule extends Model
             if ($schedule->displaced_room_id !== null && $schedule->mode === 'on-site' && $schedule->room_id !== null) {
                 $schedule->displaced_room_id = null;
                 $schedule->displaced_at = null;
+            }
+
+            if ($schedule->exists && $schedule->isDirty(['faculty_id', 'semester_id', 'section_id', 'course_id'])) {
+                $schedule->pro_bono = false;
+                $schedule->pro_bono_confirmed = false;
             }
         });
 

@@ -56,13 +56,20 @@ class CurriculumImportTest extends TestCase
     private function saveRules(array $rules, int $lecture = 60, int $lab = 180, bool $acknowledge = false): void
     {
         $revision = (int) $this->department->fresh()->curriculum_import_settings_revision;
-        $this->actingAs($this->secretary)->putJson('/api/curriculum-import-settings', [
+        app(CurriculumImportSettings::class)->update($this->department, [
             'expected_revision' => $revision,
             'lecture_minutes_per_unit' => $lecture,
             'laboratory_minutes_per_unit' => $lab,
             'rules' => $rules,
             'acknowledge_overlaps' => $acknowledge,
-        ])->assertOk();
+        ]);
+    }
+
+    private function createProgramHead(): User
+    {
+        return User::factory()->create([
+            'role' => 'program_head', 'department_id' => $this->department->id, 'program_id' => $this->program->id,
+        ])->fresh();
     }
 
     private function tccRules(array $exceptions = []): void
@@ -684,8 +691,9 @@ class CurriculumImportTest extends TestCase
 
     public function test_rule_match_types_are_saved_and_can_share_a_value(): void
     {
+        $this->actingAs($this->createProgramHead());
         $base = ['lecture_minutes_per_unit' => 60, 'laboratory_minutes_per_unit' => 180];
-        $put = fn (array $rules) => $this->actingAs($this->secretary)->putJson('/api/curriculum-import-settings', $base + [
+        $put = fn (array $rules) => $this->putJson('/api/curriculum-import-settings', $base + [
             'expected_revision' => (int) $this->department->fresh()->curriculum_import_settings_revision,
             'rules' => $rules,
         ]);
@@ -837,35 +845,54 @@ class CurriculumImportTest extends TestCase
         $this->assertSame([120, 0, 120], [$rows['IT 101']['lecture_minutes'], $rows['IT 101']['laboratory_minutes'], $rows['IT 101']['weekly_contact_minutes']]);
     }
 
-    public function test_settings_require_the_secretary_and_reject_duplicates_unacknowledged_overlaps_and_stale_revisions(): void
+    public function test_settings_are_editable_by_the_secretary_and_program_head_and_read_only_for_the_director(): void
     {
-        $head = User::factory()->create(['role' => 'program_head', 'department_id' => $this->department->id, 'program_id' => $this->program->id])->fresh();
-        $this->actingAs($head)->getJson('/api/curriculum-import-settings')->assertOk()->assertJsonPath('can_manage', false);
-        $this->actingAs($head)->putJson('/api/curriculum-import-settings', [
-            'expected_revision' => 1, 'lecture_minutes_per_unit' => 60, 'laboratory_minutes_per_unit' => 180, 'rules' => [],
-        ])->assertForbidden();
+        $officeCanManage = $this->officeRole === 'secretary';
+        $head = $this->createProgramHead();
+        $this->actingAs($this->secretary)->getJson('/api/curriculum-import-settings')
+            ->assertOk()->assertJsonPath('can_manage', $officeCanManage);
+        $this->putJson('/api/curriculum-import-settings', [
+            'expected_revision' => 1, 'lecture_minutes_per_unit' => 60, 'laboratory_minutes_per_unit' => 120,
+            'rules' => [['match_value' => 'IT', 'category' => 'major']],
+        ])->assertStatus($officeCanManage ? 200 : 403);
 
+        $revision = $officeCanManage ? 2 : 1;
+        $this->actingAs($head)->getJson('/api/curriculum-import-settings')
+            ->assertOk()->assertJsonPath('can_manage', true)->assertJsonPath('revision', $revision);
+        $saved = $this->putJson('/api/curriculum-import-settings', [
+            'expected_revision' => $revision, 'lecture_minutes_per_unit' => 90, 'laboratory_minutes_per_unit' => 150,
+            'rules' => [['match_value' => 'IT', 'category' => 'minor']],
+        ])->assertOk()->assertJsonPath('revision', $revision + 1)->assertJsonPath('can_manage', true);
+
+        $this->actingAs($this->secretary)->getJson('/api/curriculum-import-settings')
+            ->assertOk()->assertJsonPath('lecture_minutes_per_unit', 90)
+            ->assertJsonPath('laboratory_minutes_per_unit', 150)->assertJsonPath('rules', $saved->json('rules'));
+    }
+
+    public function test_settings_reject_duplicates_unacknowledged_overlaps_and_stale_revisions(): void
+    {
+        $this->actingAs($this->createProgramHead());
         $base = ['expected_revision' => 1, 'lecture_minutes_per_unit' => 60, 'laboratory_minutes_per_unit' => 180];
-        $this->actingAs($this->secretary)->putJson('/api/curriculum-import-settings', $base + ['rules' => [
+        $this->putJson('/api/curriculum-import-settings', $base + ['rules' => [
             ['match_value' => 'IT', 'category' => 'major'],
             ['match_value' => ' it ', 'category' => 'minor'],
         ]])->assertUnprocessable();
 
-        $this->actingAs($this->secretary)->putJson('/api/curriculum-import-settings', array_replace($base, ['lecture_minutes_per_unit' => 75, 'rules' => []]))
+        $this->putJson('/api/curriculum-import-settings', array_replace($base, ['lecture_minutes_per_unit' => 75, 'rules' => []]))
             ->assertUnprocessable()->assertJsonValidationErrors('lecture_minutes_per_unit');
-        $this->actingAs($this->secretary)->putJson('/api/curriculum-import-settings', array_replace($base, ['laboratory_minutes_per_unit' => -30, 'rules' => []]))
+        $this->putJson('/api/curriculum-import-settings', array_replace($base, ['laboratory_minutes_per_unit' => -30, 'rules' => []]))
             ->assertUnprocessable()->assertJsonValidationErrors('laboratory_minutes_per_unit');
 
         $overlapping = $base + ['rules' => [
             ['match_value' => 'IT', 'category' => 'major'],
             ['match_value' => 'IT Elec 1', 'category' => 'minor'],
         ]];
-        $this->actingAs($this->secretary)->putJson('/api/curriculum-import-settings', $overlapping)
+        $this->putJson('/api/curriculum-import-settings', $overlapping)
             ->assertUnprocessable()->assertJsonValidationErrors('acknowledge_overlaps');
-        $this->actingAs($this->secretary)->putJson('/api/curriculum-import-settings', $overlapping + ['acknowledge_overlaps' => true])
+        $this->putJson('/api/curriculum-import-settings', $overlapping + ['acknowledge_overlaps' => true])
             ->assertOk()->assertJsonPath('revision', 2)->assertJsonPath('overlaps.0.specific', 'IT ELEC 1');
 
-        $this->actingAs($this->secretary)->putJson('/api/curriculum-import-settings', $overlapping + ['acknowledge_overlaps' => true])
+        $this->putJson('/api/curriculum-import-settings', $overlapping + ['acknowledge_overlaps' => true])
             ->assertStatus(409);
     }
 

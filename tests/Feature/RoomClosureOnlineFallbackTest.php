@@ -107,11 +107,7 @@ class RoomClosureOnlineFallbackTest extends TestCase
         $url = '/api/room-recovery/plans/'.$plan['plan_id'];
         $this->postJson($url.'/submit', ['group_keys' => array_column($plan['groups'], 'key')])->assertOk()->assertJsonPath('status', 'pending_dean');
         $this->assertTrue($f['row']->fresh()->isTemporarilyOnline());
-        $this->actingAs($f['dean'])->postJson($url.'/approve')->assertOk()->assertJsonPath('status', 'pending_vpaa');
-        $this->assertTrue($f['row']->fresh()->isTemporarilyOnline());
-        $this->assertSame('online', $f['row']->fresh()->mode);
-
-        $this->actingAs($f['vpaa'])->postJson($url.'/approve')->assertOk()->assertJsonPath('applied', true);
+        $this->actingAs($f['dean'])->postJson($url.'/approve')->assertOk()->assertJsonPath('applied', true);
         $row = $f['row']->fresh();
         $this->assertSame('on-site', $row->mode);
         $this->assertEquals($f['replacement']->id, $row->room_id);
@@ -172,8 +168,7 @@ class RoomClosureOnlineFallbackTest extends TestCase
         $plan = $this->actingAs($f['user'])->postJson('/api/room-recovery/preview', ['schedule_ids' => [$f['row']->id]])->assertOk()->json();
         $url = '/api/room-recovery/plans/'.$plan['plan_id'];
         $this->postJson($url.'/submit', ['group_keys' => array_column($plan['groups'], 'key')])->assertOk();
-        $this->actingAs($f['dean'])->postJson($url.'/approve')->assertOk();
-        $this->actingAs($f['vpaa'])->postJson($url.'/approve')->assertOk()->assertJsonPath('applied', true);
+        $this->actingAs($f['dean'])->postJson($url.'/approve')->assertOk()->assertJsonPath('applied', true);
 
         $this->assertSame('on-site', $f['row']->fresh()->mode);
         $this->assertEquals($f['replacement']->id, $f['row']->fresh()->room_id);

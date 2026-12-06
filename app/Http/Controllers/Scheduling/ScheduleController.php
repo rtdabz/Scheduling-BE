@@ -256,7 +256,15 @@ class ScheduleController extends Controller
                         ], 422);
                     }
 
+                    $projections = $this->projectScheduleStaffing($activeSemesterId, [new Schedule($validated)]);
+                    if ($refusal = $this->unitCeilingRefusal($request, $projections)) {
+                        return $refusal;
+                    }
                     $schedule = Schedule::create($validated);
+                    foreach ($projections as $projection) {
+                        $this->facultyLoad->markProBonoAssignment($activeSemesterId, $projection);
+                    }
+                    $schedule->refresh();
                     $schedule->load(['academicSemester', 'section', 'course', 'faculty', 'room', 'department', 'program']);
                     SchedulingAuditLog::create([
                         'user_id' => $request->user()?->id,
@@ -465,7 +473,8 @@ class ScheduleController extends Controller
             $context = compact('validated', 'deleteIds', 'operationIds', 'replaceSectionIds', 'replaceSemesterId', 'replacementCourses', 'componentRequiredDays', 'providedOperationFields');
             $this->withScheduleWriteLock($semesterIds, function () use ($request, $context, &$savedSchedules, &$notificationScheduleIds, &$deletedScheduleIds, &$resolvedConflicts, &$releasedInstructorRows): void {
                 DB::transaction(function () use ($request, $context, &$savedSchedules, &$notificationScheduleIds, &$deletedScheduleIds, &$resolvedConflicts, &$releasedInstructorRows): void {
-                    [$operations, $existing, $deletedBefore] = $this->prepareBatchWrite($request, $context);
+                    $activeSemesterId = SchedulePlottingSemester::lock($request);
+                    [$operations, $existing, $deletedBefore] = $this->prepareBatchWrite($request, $context, $activeSemesterId);
                     $deleteIds = $deletedBefore->modelKeys();
                     $mergedIgnoreIds = array_values(array_unique(array_merge($context['operationIds'], $deleteIds)));
                     $componentRequiredDays = $context['componentRequiredDays'];
@@ -511,6 +520,15 @@ class ScheduleController extends Controller
 
                     if (! empty($allViolations)) {
                         throw new ScheduleConflictException($allViolations);
+                    }
+
+                    $projections = $this->projectScheduleStaffing(
+                        $activeSemesterId,
+                        array_map(static fn (array $operation): Schedule => new Schedule($operation), $operations),
+                        $mergedIgnoreIds,
+                    );
+                    if ($refusal = $this->unitCeilingRefusal($request, $projections)) {
+                        throw new HttpResponseException($refusal);
                     }
 
                     $touchedIds = array_values(array_filter(array_map('intval', $mergedIgnoreIds)));
@@ -574,6 +592,9 @@ class ScheduleController extends Controller
                         if ($schedule->wasRecentlyCreated || $schedule->wasChanged()) {
                             $notificationScheduleIds[] = (int) $schedule->id;
                         }
+                    }
+                    foreach ($projections as $projection) {
+                        $this->facultyLoad->markProBonoAssignment($activeSemesterId, $projection);
                     }
 
                     $resolvedConflicts = $this->recordClearedConflicts(
@@ -716,9 +737,8 @@ class ScheduleController extends Controller
     }
 
     /** Rebuild the write from committed rows after taking the scheduling and term locks. */
-    private function prepareBatchWrite(Request $request, array $context): array
+    private function prepareBatchWrite(Request $request, array $context, int $activeSemesterId): array
     {
-        $activeSemesterId = SchedulePlottingSemester::lock($request);
         if ($context['replaceSemesterId'] !== null) {
             SchedulePlottingSemester::ensureTarget($context['replaceSemesterId'], $activeSemesterId);
         }
@@ -1617,17 +1637,14 @@ class ScheduleController extends Controller
                         $activeSemesterId = (int) $request->attributes->get(AssignmentSemester::ATTRIBUTE)->id;
                         AssignmentSemester::ensureTarget((int) $schedule->semester_id, $activeSemesterId);
                         AssignmentSemester::ensureTarget($semesterId, $activeSemesterId);
+                    }
 
-                        $faculty = $validated['faculty_id'] === null ? null : Faculty::query()->find($validated['faculty_id']);
-                        if ($faculty !== null && ($pair = $this->loadPairForSchedule($schedule)) !== null) {
-                            $projection = $this->withAssignmentLabel(
-                                $this->facultyLoad->projectLoad($faculty, $activeSemesterId, [$pair]),
-                                $this->assignmentLabelForSchedule($schedule),
-                            );
-                            if ($refusal = $this->unitCeilingRefusal([$projection])) {
-                                throw new HttpResponseException($refusal);
-                            }
-                        }
+                    $facultyRows = $facultySchedules->map(fn (Schedule $row): Schedule => (int) $row->id === (int) $schedule->id
+                        ? (clone $row)->fill($validated)->unsetRelation('course')->unsetRelation('section')
+                        : (clone $row)->fill(['faculty_id' => $validated['faculty_id']]));
+                    $projections = $this->projectScheduleStaffing($semesterId, $facultyRows, $facultyScheduleIds);
+                    if ($refusal = $this->unitCeilingRefusal($request, $projections)) {
+                        throw new HttpResponseException($refusal);
                     }
 
                     $touchedIds = array_values(array_unique(array_map('intval', [
@@ -1677,6 +1694,9 @@ class ScheduleController extends Controller
                             $relatedSchedule->update(['faculty_id' => $validated['faculty_id']] + $this->releasedFacultyValues($validated['faculty_id']));
                         }
                     }
+                    foreach ($projections as $projection) {
+                        $this->facultyLoad->markProBonoAssignment($semesterId, $projection);
+                    }
 
                     $resolvedConflicts = $this->recordClearedConflicts(
                         (int) $semesterId,
@@ -1701,9 +1721,10 @@ class ScheduleController extends Controller
             return response()->json($exception->payload(), 422);
         }
 
-        $schedule->load(['academicSemester', 'section', 'course', 'faculty', 'room', 'department']);
+        $facultyChanged = $schedule->wasChanged('faculty_id');
+        $schedule->refresh()->load(['academicSemester', 'section', 'course', 'faculty', 'room', 'department']);
         if ($instructorOnly) {
-            if ($schedule->wasChanged('faculty_id')) {
+            if ($facultyChanged) {
                 $this->notifications->notifyInstructorAssignmentProgress($schedule->fresh(), $request->user());
             }
         } else {
@@ -2059,6 +2080,43 @@ class ScheduleController extends Controller
         return $facultyId === null ? ['faculty_assignment_done' => false] : [];
     }
 
+    /**
+     * @param  iterable<Schedule>  $rows  Final schedule rows in assignment order
+     * @param  list<int>  $replacedIds
+     * @return list<array<string, mixed>>
+     */
+    private function projectScheduleStaffing(int $semesterId, iterable $rows, array $replacedIds = []): array
+    {
+        $rowsByFaculty = [];
+        foreach ($rows as $row) {
+            if ($row->faculty_id !== null) {
+                $rowsByFaculty[(int) $row->faculty_id][] = $row;
+            }
+        }
+        if ($rowsByFaculty === []) {
+            return [];
+        }
+
+        $projections = [];
+        foreach (Faculty::query()->whereIn('id', array_keys($rowsByFaculty))->get() as $faculty) {
+            $facultyRows = $rowsByFaculty[$faculty->id];
+            $pairs = $this->loadPairsForSchedules($facultyRows);
+            $projection = $this->withAssignmentLabel(
+                $this->facultyLoad->projectLoad($faculty, $semesterId, $pairs, $replacedIds),
+                $this->assignmentLabelForClasses($facultyRows, count($pairs)),
+            );
+            if ($projection['pro_bono_confirmation_required']) {
+                $class = $projection['pro_bono_class'];
+                $meeting = collect($facultyRows)->first(fn (Schedule $row): bool => (int) $row->section_id === $class['section_id']
+                    && (int) $row->course_id === $class['course_id']);
+                $projection['pro_bono_assignment_label'] = $this->assignmentLabelForSchedule($meeting);
+            }
+            $projections[] = $projection;
+        }
+
+        return $projections;
+    }
+
     private function scheduleIdsAssignableByDepartment(Request $request, array $scheduleIds): bool
     {
         return $this->authorization->scheduleIdsAssignableByDepartment($request, $scheduleIds);
@@ -2123,7 +2181,9 @@ class ScheduleController extends Controller
         foreach ($validated['assignments'] as $assignment) {
             $expandedAssignments[] = [
                 ...$assignment,
-                'schedule_ids' => $this->assignmentMeetings->expandLinked($seeds->only($assignment['schedule_ids']))->modelKeys(),
+                'schedule_ids' => $this->assignmentMeetings->expandLinked(
+                    array_map(fn ($id): Schedule => $seeds->get((int) $id), $assignment['schedule_ids']),
+                )->modelKeys(),
             ];
         }
         $validated['assignments'] = $expandedAssignments;
@@ -2193,7 +2253,7 @@ class ScheduleController extends Controller
             return $waiting;
         }
 
-        $rowsByFaculty = [];
+        $facultyRows = [];
 
         foreach ($validated['assignments'] as $assignment) {
             $facultyId = isset($assignment['faculty_id']) ? (int) $assignment['faculty_id'] : null;
@@ -2206,21 +2266,13 @@ class ScheduleController extends Controller
                 $schedule = $schedules->get((int) $scheduleId);
 
                 if ($schedule !== null) {
-                    $rowsByFaculty[$facultyId][] = $schedule;
+                    $facultyRows[] = (clone $schedule)->fill(['faculty_id' => $facultyId]);
                 }
             }
         }
 
-        $projections = [];
-        foreach (Faculty::query()->whereIn('id', array_keys($rowsByFaculty))->get() as $faculty) {
-            $rows = $rowsByFaculty[(int) $faculty->id];
-            $pairs = $this->loadPairsForSchedules($rows);
-            $projections[] = $this->withAssignmentLabel(
-                $this->facultyLoad->projectLoad($faculty, $activeSemesterId, $pairs),
-                $this->assignmentLabelForClasses($rows, count($pairs)),
-            );
-        }
-        if ($refusal = $this->unitCeilingRefusal($projections)) {
+        $projections = $this->projectScheduleStaffing($activeSemesterId, $facultyRows, $scheduleIds);
+        if ($refusal = $this->unitCeilingRefusal($request, $projections)) {
             return $refusal;
         }
 
@@ -2255,6 +2307,9 @@ class ScheduleController extends Controller
 
                     $schedule->update(['faculty_id' => $facultyId] + $this->releasedFacultyValues($facultyId));
                 }
+            }
+            foreach ($projections as $projection) {
+                $this->facultyLoad->markProBonoAssignment($activeSemesterId, $projection);
             }
         } catch (ScheduleConflictException $exception) {
             return response()->json($exception->payload(), 422);
