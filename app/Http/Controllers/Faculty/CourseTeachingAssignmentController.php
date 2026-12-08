@@ -15,6 +15,7 @@ use App\Models\Semester;
 use App\Models\User;
 use App\Services\ScheduleHistoryRecorder;
 use App\Services\Scheduling\Department\CrossDepartmentApprovalGate;
+use App\Services\Scheduling\Schedule\CourseAssignmentCurricula;
 use App\Services\Scheduling\Schedule\InstructorAssignmentMeetings;
 use App\Services\Scheduling\Schedule\InstructorAssignmentWorkspace;
 use App\Services\Scheduling\Schedule\ScheduleAuthorizationService;
@@ -40,11 +41,14 @@ class CourseTeachingAssignmentController extends Controller
 
     private const RESTRICTED_ROLES = ['program_head', 'secretary', 'director'];
 
+    private const CURRICULUM_MESSAGE = 'Choose courses from the same curriculum in use for the active semester.';
+
     public function __construct(
         private readonly SystemNotificationService $notifications,
         private readonly CrossDepartmentApprovalGate $approvalGate,
         private readonly InstructorAssignmentWorkspace $instructorWorkspace,
         private readonly ScheduleAuthorizationService $authorization,
+        private readonly CourseAssignmentCurricula $curriculumScope,
     ) {}
 
     public function index(Request $request): JsonResponse
@@ -67,14 +71,12 @@ class CourseTeachingAssignmentController extends Controller
         // listed as `program_head_managed` (its course-wide assignment is locked).
         $headManagedProgramIds = $this->authorization->headManagedProgramIds($request);
         $activeSemester = $this->activeSemester();
-        $activePeriod = self::pivotSemester($activeSemester?->semester);
-
-        $curriculumIds = $this->activeCurriculumIds($departmentId, $programId)
-            ->when($headManagedProgramIds !== [], fn (Collection $ids): Collection => Curriculum::query()
-                ->whereIn('id', $ids)
-                ->where(fn ($scope) => $scope->whereNull('program_id')->orWhereNotIn('program_id', $headManagedProgramIds))
-                ->pluck('id'));
-        $courses = $activeSemester === null ? collect() : $this->departmentCourses($departmentId, $curriculumIds, $activePeriod);
+        $requestedCurriculumId = $this->requestedCurriculumId($request);
+        $curricula = $activeSemester === null ? collect() : $this->curriculumScope->forDepartments(
+            $activeSemester, [$departmentId], $programId, $headManagedProgramIds,
+        );
+        $curriculum = $curricula->firstWhere('id', $requestedCurriculumId) ?? $curricula->first();
+        $courses = $curriculum === null ? collect() : $this->departmentCourses($activeSemester, $curriculum);
         $headManagedCourseIds = $this->authorization->headManagedCourseIds($request, $courses->pluck('id')->map('intval')->all());
         $instructorClasses = $this->classesWithInstructor($courses->pluck('id')->map('intval')->all());
         $sectionAssignments = $this->sectionAssignments(
@@ -82,6 +84,7 @@ class CourseTeachingAssignmentController extends Controller
             $departmentId,
             $programId,
             $headManagedProgramIds,
+            $curriculum?->id,
         );
         // Incoming: courses delegated here as a whole, plus courses with returned sections handed
         // here one by one.
@@ -110,19 +113,25 @@ class CourseTeachingAssignmentController extends Controller
                     ->when($headManagedProgramIds !== [], fn ($query) => $query->where(fn ($scope) => $scope
                         ->whereNull('teaching_program_id')->orWhereNotIn('teaching_program_id', $headManagedProgramIds))))
                 ->orWhereIn('courses.id', $sectionLevelCourseIds->merge($incomingRowsByCourse->keys())->unique()))
-            ->when($activePeriod !== null, fn ($query) => $query->whereIn(
-                'courses.id',
-                $this->coursesPlacedInSemester($activePeriod),
-            ))
-            ->orderBy('course_code')->get()->map(fn (Course $course): array => $this->presentIncoming(
-                $course, $departmentId, $incomingRowsByCourse->get($course->id, collect()),
-            ))->values();
+            ->orderBy('course_code')->get();
+        if ($incoming->isNotEmpty()) {
+            $incomingIds = $incoming->modelKeys();
+            $sourceCurricula = $this->offeringCurricula($activeSemester, $incomingIds);
+            $placed = $this->curriculumScope->placements($activeSemester, $sourceCurricula->pluck('id')->all(), $incomingIds)
+                ->pluck('course_id')->flip();
+            $incoming = $incoming->filter(fn (Course $course): bool => $placed->has($course->id))
+                ->map(fn (Course $course): array => $this->presentIncoming(
+                    $course, $departmentId, $incomingRowsByCourse->get($course->id, collect()),
+                ))->values();
+        }
 
         return response()->json([
             'current_department_id' => $departmentId,
             'cross_department_unlocked' => $this->approvalGate->isOpenFor($request->user(), $activeSemester?->id),
             'assignment_restrictions' => $this->targetRestrictions($request->user()),
-            'has_active_curriculum' => $curriculumIds->isNotEmpty(),
+            'has_active_curriculum' => $curricula->isNotEmpty(),
+            'curricula' => $curricula->map->only(['id', 'code', 'name']),
+            'curriculum_id' => $curriculum?->id,
             'active_semester' => $activeSemester === null ? null : [
                 'id' => (int) $activeSemester->id,
                 'academic_year' => $activeSemester->academic_year,
@@ -148,7 +157,7 @@ class CourseTeachingAssignmentController extends Controller
     /**
      * @return Collection<int, int|string>
      */
-    private function activeCurriculumIds(int $departmentId, ?int $programId = null): Collection
+    private function publishedCurriculumIds(int $departmentId, ?int $programId = null): Collection
     {
         return Curriculum::query()
             ->where('department_id', $departmentId)
@@ -173,100 +182,81 @@ class CourseTeachingAssignmentController extends Controller
         return request()->attributes->get('active_semester');
     }
 
-    private static function pivotSemester(?string $semesterPeriod): ?int
+    private function requestedCurriculumId(Request $request): ?int
     {
-        return match ($semesterPeriod) {
-            '1st' => 1,
-            '2nd' => 2,
-            'summer' => 3,
-            default => null,
-        };
+        $validated = $request->validate(['curriculum_id' => 'sometimes|required|integer|min:1']);
+
+        return isset($validated['curriculum_id']) ? (int) $validated['curriculum_id'] : null;
+    }
+
+    /** @return Collection<int, Course> */
+    private function departmentCourses(Semester $semester, Curriculum $curriculum): Collection
+    {
+        $placements = $this->curriculumScope->placements($semester, [(int) $curriculum->id])->keyBy('course_id');
+        $program = $curriculum->program;
+
+        return Course::query()->with(['department', 'teachingDepartment', 'teachingProgram', 'program'])
+            ->whereIn('id', $placements->keys())->get()->each(function (Course $course) use ($curriculum, $placements, $program): void {
+                $course->year_level = (string) $placements[$course->id]->year_level;
+                $course->curriculum_program_id = $curriculum->program_id;
+                $course->curriculum_program_code = $program?->code;
+                $course->curriculum_program_name = $program?->name;
+                $course->curriculum_program_major = $program?->major;
+            });
+    }
+
+    /** @param list<int> $courseIds */
+    private function offeringCurricula(Semester $semester, array $courseIds, ?int $excludeDepartmentId = null): Collection
+    {
+        $departments = DB::table('curriculum_course')->join('curriculum', 'curriculum.id', '=', 'curriculum_course.curriculum_id')
+            ->whereIn('curriculum_course.course_id', $courseIds)
+            ->when($excludeDepartmentId !== null, fn ($query) => $query->where('curriculum.department_id', '!=', $excludeDepartmentId))
+            ->distinct()->pluck('curriculum.department_id')->map('intval')->all();
+
+        return $this->curriculumScope->forDepartments($semester, $departments);
     }
 
     /**
-     * @return Collection<int, int>
+     * @param  list<int>  $courseIds
+     * @param  Collection<int, Schedule>|null  $meetings
      */
-    private function coursesPlacedInSemester(int $semester): Collection
+    private function validateCurriculum(Request $request, array $courseIds, ?Collection $meetings = null, bool $removing = false): ?Curriculum
     {
-        return DB::table('curriculum_course')
-            ->join('curriculum', 'curriculum.id', '=', 'curriculum_course.curriculum_id')
-            ->where('curriculum.status', 'active')
-            ->where('curriculum_course.semester', $semester)
-            ->distinct()
-            ->pluck('curriculum_course.course_id')
-            ->map(static fn ($id): int => (int) $id);
-    }
-
-    /**
-     * @param  Collection<int, int|string>  $curriculumIds
-     * @return Collection<int, Course>
-     */
-    private function departmentCourses(int $departmentId, Collection $curriculumIds, ?int $activePeriod): Collection
-    {
-        if ($curriculumIds->isEmpty()) {
-            return new Collection;
+        $requestedId = $this->requestedCurriculumId($request);
+        $actor = $request->user();
+        $semester = $this->activeSemester();
+        $departmentId = (int) $actor->department_id;
+        $programId = $actor->role === 'program_head' && $actor->program_id !== null ? (int) $actor->program_id : null;
+        $curricula = $this->curriculumScope->forDepartments(
+            $semester, [$departmentId], $programId, $this->authorization->headManagedProgramIds($request),
+        );
+        if ($requestedId !== null) {
+            abort_unless($curricula->contains('id', $requestedId), 409, 'The curriculum in use changed. Refresh Course Assignment before saving.');
+            $curricula = $curricula->where('id', $requestedId);
         }
 
-        $placements = $this->curriculumPlacements($curriculumIds, $activePeriod);
-
-        if ($placements->isEmpty()) {
-            return new Collection;
+        $linked = $meetings?->map(fn (Schedule $row) => $row->curriculum_id ?? $row->section?->curriculum_id)->filter()->unique();
+        if ($linked?->isNotEmpty()) {
+            $curricula = $linked->count() === 1 ? $curricula->where('id', $linked->first()) : collect();
+        } elseif ($meetings === null && $requestedId === null && ! $this->includesOwnDepartmentCourse($departmentId, $courseIds)) {
+            // A different college can still record a delegation for a course offered elsewhere.
+            $curricula = $this->offeringCurricula($semester, $courseIds, $departmentId);
         }
 
-        $courses = Course::query()
-            ->with(['department', 'teachingDepartment', 'teachingProgram', 'program'])
-            ->where('status', 'active')
-            ->whereIn('courses.id', $placements->keys())
-            ->where(function ($owner) use ($departmentId): void {
-                $owner->whereNull('department_id')
-                    ->orWhere('department_id', $departmentId);
-            })
-            ->orderBy('course_code')
-            ->get();
-
-        return $this->applyCurriculumYearLevels($courses, $placements);
-    }
-
-    /**
-     * @param  Collection<int, int|string>  $curriculumIds
-     * @return Collection<int|string, object> keyed by course_id
-     */
-    private function curriculumPlacements(Collection $curriculumIds, ?int $activePeriod): Collection
-    {
-        return DB::table('curriculum_course')
-            ->join('curriculum', 'curriculum.id', '=', 'curriculum_course.curriculum_id')
-            ->leftJoin('programs', 'programs.id', '=', 'curriculum.program_id')
-            ->whereIn('curriculum_course.curriculum_id', $curriculumIds)
-            ->when($activePeriod !== null, fn ($query) => $query->where('curriculum_course.semester', $activePeriod))
-            ->orderByDesc('curriculum.effective_school_year')
-            ->orderByDesc('curriculum_course.curriculum_id')
-            ->get(['curriculum_course.course_id', 'curriculum_course.year_level', 'curriculum_course.curriculum_id', 'curriculum.name as curriculum_name', 'curriculum.program_id as curriculum_program_id', 'programs.code as curriculum_program_code', 'programs.name as curriculum_program_name', 'programs.major as curriculum_program_major'])
-            ->unique('course_id')
-            ->keyBy('course_id');
-    }
-
-    /**
-     * @param  Collection<int, Course>  $courses
-     * @param  Collection<int|string, object>  $placements
-     * @return Collection<int, Course>
-     */
-    private function applyCurriculumYearLevels(Collection $courses, Collection $placements): Collection
-    {
-        if ($placements->isEmpty() || $courses->isEmpty()) {
-            return $courses;
+        $placements = $this->curriculumScope->placements($semester, $curricula->pluck('id')->all(), $courseIds)->groupBy('curriculum_id');
+        $curriculum = $curricula->first(fn (Curriculum $candidate): bool => $placements->get($candidate->id)?->count() === count($courseIds));
+        if ($curriculum !== null) {
+            return $curriculum;
         }
 
-        return $courses->each(function (Course $course) use ($placements): void {
-            $placement = $placements->get($course->id);
+        // Unlinked legacy sections already identify the offering by meeting ID.
+        // Course-level clears remain idempotent for legacy courses without placements.
+        if ($requestedId === null && ($removing || $linked?->isEmpty())
+            && ! DB::table('curriculum_course')->whereIn('course_id', $courseIds)->exists()) {
+            return null;
+        }
 
-            if ($placement !== null) {
-                $course->year_level = (string) $placement->year_level;
-                $course->curriculum_program_id = $placement->curriculum_program_id;
-                $course->curriculum_program_code = $placement->curriculum_program_code;
-                $course->curriculum_program_name = $placement->curriculum_program_name;
-                $course->curriculum_program_major = $placement->curriculum_program_major;
-            }
-        });
+        abort(422, self::CURRICULUM_MESSAGE);
     }
 
     /**
@@ -361,7 +351,7 @@ class CourseTeachingAssignmentController extends Controller
             ->merge(Course::query()->whereIn('id', $courseIds)->whereIn('program_id', $siblingProgramIds)->pluck('id')
                 ->map(static fn ($id): int => (int) $id));
 
-        $own = $placedIn($this->activeCurriculumIds($departmentId, $programId))
+        $own = $placedIn($this->publishedCurriculumIds($departmentId, $programId))
             ->merge(Course::query()->whereIn('id', $courseIds)->where('program_id', $programId)->pluck('id')
                 ->map(static fn ($id): int => (int) $id));
 
@@ -449,7 +439,7 @@ class CourseTeachingAssignmentController extends Controller
             return true;
         }
 
-        $curriculumIds = $this->activeCurriculumIds($departmentId);
+        $curriculumIds = $this->publishedCurriculumIds($departmentId);
 
         return $curriculumIds->isNotEmpty() && DB::table('curriculum_course')
             ->join('courses', 'courses.id', '=', 'curriculum_course.course_id')
@@ -499,7 +489,8 @@ class CourseTeachingAssignmentController extends Controller
             return $locked;
         }
 
-        $this->store($course, $teachingDepartmentId, $teachingProgramId, $request->user());
+        $curriculum = $this->validateCurriculum($request, [(int) $course->id], removing: $teachingDepartmentId === null);
+        $this->store($course, $teachingDepartmentId, $teachingProgramId, $request->user(), $curriculum);
 
         return response()->json([
             'message' => $teachingDepartmentId === null
@@ -553,7 +544,8 @@ class CourseTeachingAssignmentController extends Controller
             ], 422);
         }
         $actor = $request->user();
-        $sourceProgramIds = $this->sourceProgramIds($courses, $actor);
+        $curriculum = $this->validateCurriculum($request, array_map('intval', $validated['course_ids']));
+        $sourceProgramIds = $this->sourceProgramIds($courses, $actor, $curriculum);
         DB::transaction(fn () => $courses->each(function (Course $course) use ($targetId, $targetProgramId, $sourceProgramIds): void {
             $course->update([
                 'teaching_department_id' => $targetId,
@@ -610,6 +602,7 @@ class CourseTeachingAssignmentController extends Controller
             return $locked;
         }
 
+        $this->validateCurriculum($request, [(int) $course->id], removing: true);
         $this->store($course, null, null, $request->user());
 
         return response()->json([
@@ -638,6 +631,7 @@ class CourseTeachingAssignmentController extends Controller
             ->whereIn('id', $validated['course_ids'])
             ->whereNotNull('teaching_department_id')
             ->get();
+        $this->validateCurriculum($request, array_map('intval', $validated['course_ids']), removing: true);
         $instructorClasses = $this->classesWithInstructor($courses->pluck('id')->map('intval')->all());
         [$locked, $removable] = $courses->partition(
             fn (Course $course): bool => ($instructorClasses[(int) $course->id] ?? 0) > 0
@@ -699,7 +693,7 @@ class CourseTeachingAssignmentController extends Controller
             return $own;
         }
 
-        $scheduleIds = $this->writeSectionTeaching($classes, $targetId, $targetProgramId, $actor, 'cross_department_section_assigned');
+        $scheduleIds = $this->writeSectionTeaching($request, $classes, $targetId, $targetProgramId, 'cross_department_section_assigned');
         if ($scheduleIds instanceof JsonResponse) {
             return $scheduleIds;
         }
@@ -747,7 +741,7 @@ class CourseTeachingAssignmentController extends Controller
             return $refusal;
         }
 
-        $scheduleIds = $this->writeSectionTeaching($classes, null, null, $request->user(), 'cross_department_section_removed');
+        $scheduleIds = $this->writeSectionTeaching($request, $classes, null, null, 'cross_department_section_removed');
         if ($scheduleIds instanceof JsonResponse) {
             return $scheduleIds;
         }
@@ -772,8 +766,10 @@ class CourseTeachingAssignmentController extends Controller
         $actor = $request->user();
         $departmentId = (int) ($actor?->department_id ?? 0);
         $semester = $this->activeSemester();
-        $seeds = Schedule::query()->with('section:id,program_id')->whereIn('id', $scheduleIds)->get();
-        if ($semester === null || $seeds->contains(fn (Schedule $seed): bool => (int) $seed->semester_id !== (int) $semester->id)) {
+        $seeds = Schedule::query()->with('section:id,program_id,semester_id,status')->whereIn('id', $scheduleIds)->get();
+        if ($semester === null || $seeds->count() !== count($scheduleIds)
+            || $seeds->contains(fn (Schedule $seed): bool => (int) $seed->semester_id !== (int) $semester->id
+                || (int) $seed->section?->semester_id !== (int) $semester->id || $seed->section?->status !== 'active')) {
             return [collect(), response()->json(['message' => 'Sections can only be reassigned for the active semester.'], 422)];
         }
 
@@ -831,7 +827,7 @@ class CourseTeachingAssignmentController extends Controller
     private function classRows(Collection $seeds, int $semesterId, bool $lock = false): Collection
     {
         return Schedule::query()
-            ->with(['course', 'section:id,section_name,program_id', 'faculty:id'])
+            ->with(['course', 'section:id,section_name,program_id,curriculum_id', 'faculty:id'])
             ->where('semester_id', $semesterId)
             ->where(function ($query) use ($seeds): void {
                 foreach ($seeds->unique(static fn (Schedule $seed): string => $seed->section_id.':'.$seed->course_id) as $seed) {
@@ -867,18 +863,21 @@ class CourseTeachingAssignmentController extends Controller
      * @param  Collection<string, Collection<int, Schedule>>  $classes
      * @return list<int>|JsonResponse
      */
-    private function writeSectionTeaching(Collection $classes, ?int $targetId, ?int $targetProgramId, ?User $actor, string $action): array|JsonResponse
+    private function writeSectionTeaching(Request $request, Collection $classes, ?int $targetId, ?int $targetProgramId, string $action): array|JsonResponse
     {
         $seeds = $classes->map(fn (Collection $rows) => $rows->first())->values();
         $semesterId = (int) $seeds->first()->semester_id;
+        $actor = $request->user();
 
-        return DB::transaction(function () use ($seeds, $semesterId, $targetId, $targetProgramId, $actor, $action): array|JsonResponse {
+        return DB::transaction(function () use ($request, $seeds, $semesterId, $targetId, $targetProgramId, $actor, $action): array|JsonResponse {
             $locked = $this->classRows($seeds, $semesterId, true);
             if ($locked->contains(fn (Collection $rows): bool => $this->classBlockReason($rows) !== null)) {
                 return response()->json(['message' => 'A selected section changed in the meantime. Refresh and try again.'], 409);
             }
 
-            $scheduleIds = $locked->flatten(1)->pluck('id')->map('intval')->values()->all();
+            $meetings = $locked->flatten(1);
+            $this->validateCurriculum($request, $meetings->pluck('course_id')->map('intval')->unique()->values()->all(), $meetings);
+            $scheduleIds = $meetings->pluck('id')->map('intval')->values()->all();
             $before = Schedule::query()->whereIn('id', $scheduleIds)->get();
             Schedule::query()->whereIn('id', $scheduleIds)->update([
                 'section_teaching_department_id' => $targetId,
@@ -979,13 +978,13 @@ class CourseTeachingAssignmentController extends Controller
         ], 422);
     }
 
-    private function store(Course $course, ?int $teachingDepartmentId, ?int $teachingProgramId, ?User $actor = null): void
+    private function store(Course $course, ?int $teachingDepartmentId, ?int $teachingProgramId, ?User $actor = null, ?Curriculum $curriculum = null): void
     {
         $course->teaching_department_id = $teachingDepartmentId;
         $course->teaching_program_id = $teachingProgramId;
         $course->teaching_source_program_id = $teachingDepartmentId === null
             ? null
-            : ($this->sourceProgramIds(collect([$course]), $actor)[(int) $course->id] ?? null);
+            : ($this->sourceProgramIds(collect([$course]), $actor, $curriculum)[(int) $course->id] ?? null);
         $course->save();
 
         if ($teachingDepartmentId !== null && $course->wasChanged(['teaching_department_id', 'teaching_program_id', 'teaching_source_program_id'])) {
@@ -1039,20 +1038,16 @@ class CourseTeachingAssignmentController extends Controller
      * @param  Collection<int, Course>  $courses
      * @return array<int, int|null> keyed by course id
      */
-    private function sourceProgramIds(Collection $courses, ?User $actor): array
+    private function sourceProgramIds(Collection $courses, ?User $actor, ?Curriculum $curriculum): array
     {
         if ($actor?->role === 'program_head' && $actor->program_id !== null) {
             return $courses->mapWithKeys(fn (Course $course): array => [(int) $course->id => (int) $actor->program_id])->all();
         }
 
-        $placements = null;
-        if ($actor?->department_id) {
-            $curriculumIds = $this->activeCurriculumIds((int) $actor->department_id);
-            $placements = $curriculumIds->isEmpty() ? null : $this->curriculumPlacements($curriculumIds, null);
-        }
+        $curriculumProgramId = (int) $actor?->department_id === (int) $curriculum?->department_id ? $curriculum?->program_id : null;
 
-        return $courses->mapWithKeys(function (Course $course) use ($placements): array {
-            $programId = $course->program_id ?? $placements?->get($course->id)?->curriculum_program_id;
+        return $courses->mapWithKeys(function (Course $course) use ($curriculumProgramId): array {
+            $programId = $course->program_id ?? $curriculumProgramId;
 
             return [(int) $course->id => $programId === null ? null : (int) $programId];
         })->all();
@@ -1065,7 +1060,7 @@ class CourseTeachingAssignmentController extends Controller
      * @param  list<int>  $courseIds
      * @return array<int, list<array{section_id: int, section_name: string, instructor_name: string|null, status: string}>>
      */
-    private function sectionAssignments(array $courseIds, int $departmentId, ?int $programId, array $excludedProgramIds = []): array
+    private function sectionAssignments(array $courseIds, int $departmentId, ?int $programId, array $excludedProgramIds, ?int $curriculumId): array
     {
         $semester = $this->activeSemester();
         if ($semester === null || $courseIds === []) {
@@ -1080,6 +1075,11 @@ class CourseTeachingAssignmentController extends Controller
             ->when($excludedProgramIds !== [], fn ($query) => $query->where(fn ($scope) => $scope
                 ->whereNull('program_id')
                 ->orWhereNotIn('program_id', $excludedProgramIds)))
+            ->whereHas('section', fn ($section) => $section->where('status', 'active')->where('semester_id', $semester->id))
+            ->where(fn ($scope) => $scope->where('curriculum_id', $curriculumId)
+                ->orWhere(fn ($legacy) => $legacy->whereNull('curriculum_id')
+                    ->whereHas('section', fn ($section) => $section->where(fn ($assigned) => $assigned
+                        ->where('curriculum_id', $curriculumId)->orWhereNull('curriculum_id')))))
             ->whereIn('course_id', $courseIds)
             ->get(['id', 'course_id', 'section_id', 'faculty_id', 'status', 'faculty_assignment_done', 'delegation_returned_from_department_id', 'delegation_returned_at',
                 'section_teaching_department_id', 'section_teaching_program_id']);

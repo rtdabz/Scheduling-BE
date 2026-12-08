@@ -12,6 +12,45 @@ the sender's scope. A term with no active sections, or with an active section
 that has no meetings or still awaits approval, keeps the module locked. Returning
 to a fully approved term restores access.
 
+## Curriculum scope in Course Assignment
+
+The original listing queried every active curriculum in the department, then filtered
+`curriculum_course` by term and kept one placement per course ID. OLD and NEW can both
+be active, and an imported course can have a different ID in each version even when
+the course codes match. The listing therefore mixed versions and could show the wrong
+year for a shared course. The write endpoints checked course IDs and teaching targets
+without checking that the courses belonged to the same scheduling context.
+
+Academic Scheduling assigns a curriculum to each section (`sections.curriculum_id`)
+and records it on generated or manually plotted meetings (`schedules.curriculum_id`).
+The section belongs to a program through `sections.program_id`. A curriculum belongs
+to a program through `curriculum.program_id` or can be shared across the department.
+Course Assignment resolves the curriculum links in the active semester and offering
+program. A recorded meeting curriculum takes precedence, and legacy
+meetings can use the section's link. For a legacy scope with neither link, use a
+curriculum only when the term and program scope identify a single version. When
+different cohorts use different curricula, the page offers a curriculum switcher and
+lists one curriculum at a time, starting with the newest applicable version. Course
+IDs and year levels come from that curriculum's
+`curriculum_course` rows for the term. Incoming handoffs follow their offering context.
+
+Teaching delegations retain their course-and-semester identity. The implementation
+uses the existing schema.
+
+- `CourseAssignmentCurricula.php` uses `forDepartments()` to resolve applicable
+  curricula and `placements()` to read their courses by ID and term.
+- `CourseTeachingAssignmentController.php` uses that scope in `index()` and
+  `sectionAssignments()`. `validateCurriculum()` checks single, bulk, and returned
+  section mutations before saving.
+- `CourseTeachingAssignments.tsx` reloads the list when the curriculum or semester
+  changes, clears the old selection, and sends the displayed curriculum ID with writes.
+
+A read-only check against the configured XAMPP MariaDB database verified the CBA
+lists for the active second semester of AY 2025–2026. Curriculum IDs `4` and `18`
+each returned their 27 term courses with unique course IDs. The previous query
+returned 30 courses because the active flag on curriculum `37` added three courses
+outside the two curricula in use.
+
 ## Persistence and compatibility
 
 `course_teaching_assignments` stores one row per `(course_id, semester_id)` and

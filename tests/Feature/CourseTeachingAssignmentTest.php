@@ -429,50 +429,128 @@ class CourseTeachingAssignmentTest extends TestCase
         $this->assertNotContains('LIT 101', $codes);
     }
 
-    /**
-     * The listing is what the department's active curricula place, and the year
-     * level shown is the curriculum's — not the default stored on the course. The
-     * same shared minor sits in different years for different colleges, and the
-     * page's year tabs have to agree with the curriculum the department runs.
-     *
-     * A department mid-transition runs several curricula at once, so the listing
-     * is their union: a cohort still on the old curriculum is still taking its
-     * courses, and those courses still need delegating. Where the two place the
-     * same course differently, the newest curriculum's placement is shown — this
-     * page's year tabs follow the curriculum the department is moving to.
-     * Nothing schedules from this scalar; a cohort's placements are resolved
-     * through its own section's curriculum.
-     */
-    public function test_active_curricula_scope_the_listing_and_set_each_year_level(): void
+    public function test_unlinked_legacy_schedules_do_not_select_between_two_versions_in_the_same_term(): void
     {
         $fixture = $this->fixture();
-        $shared = $this->course('GEC 102', 'minor', null);
-        $this->course('GEC 103', 'minor', null);
-
         $curriculum = $this->curriculum($fixture['it']->id, 'active');
         $this->place($curriculum, $fixture['gec'], '3');
-        $this->place($curriculum, $shared, '2');
+        $this->actingAs($fixture['itSecretary'])->getJson('/api/course-teaching-assignments')
+            ->assertOk()->assertJsonPath('curriculum_id', null)->assertJsonCount(0, 'courses');
+    }
 
-        $courses = collect(
-            $this->actingAs($fixture['itSecretary'])
-                ->getJson('/api/course-teaching-assignments')
-                ->assertOk()
-                ->json('courses'),
-        )->keyBy('course_code');
+    public function test_active_semester_switch_uses_the_recorded_curriculum_and_preserves_prior_assignments(): void
+    {
+        $fixture = $this->fixture();
+        $oldSemester = Semester::current();
+        $old = $fixture['curriculum'];
+        $oldCourse = $fixture['gec'];
+        $new = $this->curriculum($fixture['it']->id, 'active');
+        $new->update(['effective_school_year' => '2027-2028']);
+        $newCourse = $oldCourse->replicate()->forceFill(['import_curriculum_scope' => $new->id]);
+        $newCourse->save();
+        $this->place($new, $newCourse, '1');
+        $newSemester = Semester::create(['academic_year' => '2027-2028', 'semester' => '1st', 'is_enabled' => true]);
 
-        // Both courses record year_level '1'; the curriculum placement overrides
-        // it. GEC 101 sits at year 1 in the fixture's curriculum and year 3 in
-        // the newer one, and the newer placement is the one reported.
-        $this->assertSame(3, $courses['GEC 101']['year_level']);
-        $this->assertSame(2, $courses['GEC 102']['year_level']);
+        // The first term resolves through the meeting stamp and the second through its section.
+        $oldMeeting = Schedule::where('department_id', $fixture['it']->id)->sole();
+        $oldMeeting->update(['curriculum_id' => $old->id, 'course_id' => $oldCourse->id]);
+        $this->createApprovedTimetable($newSemester, $fixture['program']);
+        $newMeeting = Schedule::where('semester_id', $newSemester->id)->sole();
+        $newMeeting->section->update(['curriculum_id' => $new->id]);
+        $newMeeting->update(['course_id' => $newCourse->id]);
 
-        // GEC 103 is placed by neither curriculum, so the department does not
-        // offer it. PATH FIT 1 and IT 101 are placed by the older curriculum,
-        // which is still active and still teaching upper years.
-        $this->assertEqualsCanonicalizing(
-            ['GEC 101', 'GEC 102', 'IT 101', 'PATH FIT 1'],
-            $courses->keys()->all(),
-        );
+        $url = '/api/course-teaching-assignments';
+        $college = $fixture['cas'];
+        $oldList = $this->actingAs($fixture['itSecretary'])->getJson($url)->assertOk()
+            ->assertJsonPath('curriculum_id', $old->id)->assertJsonCount(1, 'curricula')->json('courses');
+        $this->assertEqualsCanonicalizing([$oldCourse->id, $fixture['major']->id, $fixture['minor']->id], array_column($oldList, 'id'));
+
+        $this->patchJson("{$url}/{$oldCourse->id}", [
+            'teaching_department_id' => $college->id, 'curriculum_id' => $old->id,
+        ])->assertOk()->assertJsonPath('course.id', $oldCourse->id);
+        $newCourse->update(['teaching_department_id' => $college->id]);
+        $this->actingAs($fixture['casSecretary'])->getJson($url)->assertOk()
+            ->assertJsonCount(1, 'incoming_cross_department_courses')->assertJsonPath('incoming_cross_department_courses.0.id', $oldCourse->id);
+        $instructor = Faculty::create([
+            'first_name' => 'Juan', 'last_name' => 'Dela Cruz', 'employment_type' => 'full-time',
+            'department_id' => $college->id, 'status' => 'active',
+        ]);
+        $oldMeeting->update(['faculty_id' => $instructor->id]);
+        $retained = $oldMeeting->fresh()->getAttributes();
+
+        $vpaa = User::factory()->create(['role' => 'vpaa']);
+        $this->actingAs($vpaa)->patchJson("/api/semesters/{$newSemester->id}/activate")->assertOk();
+        $this->actingAs($fixture['itSecretary'])->getJson($url)->assertOk()
+            ->assertJsonPath('active_semester.id', $newSemester->id)->assertJsonPath('curriculum_id', $new->id)
+            ->assertJsonCount(1, 'curricula')->assertJsonCount(1, 'courses')
+            ->assertJsonPath('courses.0.id', $newCourse->id)->assertJsonPath('courses.0.course_code', $oldCourse->course_code);
+
+        $this->patchJson("{$url}/{$oldCourse->id}", ['teaching_department_id' => $college->id])->assertUnprocessable();
+        $this->postJson("{$url}/batch", [
+            'course_ids' => [$newCourse->id], 'teaching_department_id' => $college->id, 'curriculum_id' => $old->id,
+        ])->assertConflict();
+        $this->postJson("{$url}/batch", [
+            'course_ids' => [$oldCourse->id, $newCourse->id], 'teaching_department_id' => $college->id, 'curriculum_id' => $new->id,
+        ])->assertUnprocessable();
+        $this->assertDatabaseMissing('course_teaching_assignments', ['semester_id' => $newSemester->id]);
+
+        $this->postJson("{$url}/batch", [
+            'course_ids' => [$newCourse->id], 'teaching_department_id' => $college->id, 'curriculum_id' => $new->id,
+            'teaching_program_id' => Program::where('department_id', $college->id)->sole()->id,
+        ])->assertOk()->assertJsonPath('course_ids', [$newCourse->id]);
+        $this->actingAs($fixture['casSecretary'])->getJson($url)->assertOk()
+            ->assertJsonCount(1, 'incoming_cross_department_courses')->assertJsonPath('incoming_cross_department_courses.0.id', $newCourse->id);
+
+        $this->actingAs($vpaa)->patchJson("/api/semesters/{$oldSemester->id}/activate")->assertOk();
+        $this->actingAs($fixture['itSecretary'])->getJson($url)->assertOk()->assertJsonPath('curriculum_id', $old->id);
+        $this->assertSame($retained, $oldMeeting->fresh()->getAttributes());
+        $this->assertDatabaseHas('course_teaching_assignments', [
+            'semester_id' => $oldSemester->id, 'course_id' => $oldCourse->id, 'teaching_department_id' => $college->id,
+        ]);
+        $this->assertDatabaseHas('course_teaching_assignments', [
+            'semester_id' => $oldSemester->id, 'course_id' => $newCourse->id, 'teaching_department_id' => $college->id,
+        ]);
+        $this->assertDatabaseHas('course_teaching_assignments', [
+            'semester_id' => $newSemester->id, 'course_id' => $newCourse->id, 'teaching_department_id' => $college->id,
+        ]);
+        $this->assertSame(2, Curriculum::query()->active()->where('department_id', $fixture['it']->id)->count());
+    }
+
+    public function test_cohorts_using_different_curricula_have_separate_lists_and_writes(): void
+    {
+        $fixture = $this->fixture();
+        $semester = Semester::current();
+        $old = $fixture['curriculum'];
+        $new = $this->curriculum($fixture['it']->id, 'active');
+        $newCourse = $this->course('NEW 101', 'minor', $fixture['it']->id);
+        $this->place($new, $newCourse, '1');
+        $this->place($new, $fixture['gec'], '3');
+        $oldSection = Sections::where('department_id', $fixture['it']->id)->sole();
+        $oldSection->update(['curriculum_id' => $old->id]);
+        $returned = $this->assignInstructor($fixture, $semester, $fixture['gec'], withInstructor: false);
+        $returned->section->update(['curriculum_id' => $new->id, 'year_level' => '3']);
+        $returned->update(['curriculum_id' => $new->id, 'delegation_returned_from_department_id' => $fixture['cas']->id]);
+
+        $url = '/api/course-teaching-assignments';
+        $this->actingAs($fixture['itSecretary']);
+        $newList = $this->getJson("{$url}?curriculum_id={$new->id}")->assertOk()->assertJsonCount(2, 'curricula')
+            ->assertJsonPath('curriculum_id', $new->id)->assertJsonCount(2, 'courses')->json('courses');
+        $this->assertSame(3, collect($newList)->firstWhere('id', $fixture['gec']->id)['year_level']);
+        $oldList = $this->getJson("{$url}?curriculum_id={$old->id}")->assertOk()
+            ->assertJsonPath('curriculum_id', $old->id)->assertJsonCount(3, 'courses')->json('courses');
+        $oldPlacement = collect($oldList)->firstWhere('id', $fixture['gec']->id);
+        $this->assertSame(1, $oldPlacement['year_level']);
+        $this->assertSame([], $oldPlacement['section_assignments']);
+        $this->assertNotContains($newCourse->id, array_column($oldList, 'id'));
+
+        $target = ['teaching_department_id' => $fixture['cas']->id];
+        $this->postJson("{$url}/batch", [
+            'course_ids' => [$newCourse->id, $fixture['minor']->id], ...$target,
+        ])->assertUnprocessable();
+        $section = ['schedule_ids' => [$returned->id], ...$target];
+        $this->postJson("{$url}/sections", [...$section, 'curriculum_id' => $old->id])->assertUnprocessable();
+        $this->postJson("{$url}/sections", [...$section, 'curriculum_id' => $new->id])->assertOk();
+        $this->assertSame($fixture['cas']->id, $returned->fresh()->section_teaching_department_id);
     }
 
     /**
@@ -921,11 +999,10 @@ class CourseTeachingAssignmentTest extends TestCase
      */
     private function activateSemester(string $period): Semester
     {
-        $semester = Semester::create([
+        $semester = Semester::updateOrCreate([
             'academic_year' => '2026-2027',
             'semester' => $period,
-            'is_active' => true,
-        ]);
+        ], ['is_active' => true]);
         Cache::flush();
 
         return $semester;

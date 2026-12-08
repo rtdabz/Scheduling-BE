@@ -1577,8 +1577,8 @@ class CrossDepartmentInstructorAssignmentTest extends TestCase
         return Schedule::query()
             ->where('course_id', $fixture['gec']->id)
             ->where('faculty_id', $faculty->id)
-            ->orderBy('day')
             ->pluck('day')
+            ->sort()->values()
             ->all();
     }
 

@@ -3,6 +3,7 @@
 namespace Tests\Feature;
 
 use App\Models\Course;
+use App\Models\Curriculum;
 use App\Models\Departments;
 use App\Models\Faculty;
 use App\Models\Program;
@@ -261,6 +262,12 @@ class CrossDepartmentApprovalGateTest extends TestCase
             'teaching_department_id' => $teachingDepartmentId,
             'status' => 'active',
         ]);
+        $casCourse = $course('GEC 102', $cas->id, null);
+        $curriculum = Curriculum::create([
+            'name' => 'CAS Curriculum', 'code' => 'CAS-2026', 'department_id' => $cas->id,
+            'program_id' => $casProgram->id, 'effective_school_year' => '2026-2027', 'status' => 'active',
+        ]);
+        $curriculum->courses()->attach($casCourse->id, ['year_level' => 1, 'semester' => 1]);
 
         return [
             'it' => $it,
@@ -279,7 +286,7 @@ class CrossDepartmentApprovalGateTest extends TestCase
                 'status' => 'active',
             ]),
             'gec' => $course('GEC 101', $it->id, $cas->id),
-            'casCourse' => $course('GEC 102', $cas->id, null),
+            'casCourse' => $casCourse,
             'casInstructor' => Faculty::create([
                 'first_name' => 'Arts',
                 'last_name' => 'Instructor',

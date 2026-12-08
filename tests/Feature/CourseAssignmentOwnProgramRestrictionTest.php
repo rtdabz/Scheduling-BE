@@ -120,15 +120,15 @@ class CourseAssignmentOwnProgramRestrictionTest extends TestCase
 
         $this->assertNull($f['itCourse']->fresh()->teaching_department_id);
 
-        $this->actingAs($f['itHead'])
-            ->postJson('/api/course-teaching-assignments/batch', [
-                'course_ids' => [$f['itCourse']->id, $f['sharedCourse']->id],
+        foreach ([$f['itCourse'], $f['sharedCourse']] as $course) {
+            $this->actingAs($f['itHead'])->postJson('/api/course-teaching-assignments/batch', [
+                'course_ids' => [$course->id],
                 'teaching_department_id' => $f['ccs']->id,
                 'teaching_program_id' => $f['bscs']->id,
-            ])
-            ->assertOk();
+            ])->assertOk();
 
-        $this->assertSame($f['bscs']->id, (int) $f['itCourse']->fresh()->teaching_program_id);
+            $this->assertSame($f['bscs']->id, (int) $course->fresh()->teaching_program_id);
+        }
     }
 
     public function test_more_programs_do_not_weaken_the_own_program_restriction(): void
