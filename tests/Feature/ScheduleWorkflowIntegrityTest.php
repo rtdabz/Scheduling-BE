@@ -246,7 +246,7 @@ class ScheduleWorkflowIntegrityTest extends TestCase
         $this->assertDatabaseMissing('schedules', ['id' => $second->id]);
     }
 
-    public function test_partial_generation_only_replaces_selected_courses_in_a_section_without_new_meetings(): void
+    public function test_an_old_generation_save_cannot_delete_previously_plotted_courses(): void
     {
         $f = $this->fixture();
         $secondSection = $f['section']->replicate()->fill(['section_name' => 'A2']);
@@ -262,8 +262,8 @@ class ScheduleWorkflowIntegrityTest extends TestCase
 
         $this->actingAs($f['user'])->postJson('/api/schedules/batch', $payload + [
             'replace_courses' => [['section_id' => $secondSection->id, 'course_id' => $f['courseA']->id]],
-        ])->assertOk()->assertJsonPath('deleted_schedule_ids', [$selected->id]);
-        $this->assertDatabaseMissing('schedules', ['id' => $selected->id]);
+        ])->assertConflict();
+        $this->assertDatabaseHas('schedules', ['id' => $selected->id, 'status' => 'draft']);
         $this->assertDatabaseHas('schedules', ['id' => $excluded->id, 'status' => 'draft']);
     }
 

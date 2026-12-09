@@ -9,9 +9,11 @@ use App\Models\ScheduleGenerationRun;
 use App\Models\Sections;
 use App\Models\Semester;
 use App\Models\User;
+use App\Services\Scheduling\Generation\GenerationCourseSelection;
 use App\Services\Scheduling\Schedule\ScheduleAuthorizationService;
 use App\Services\Scheduling\Support\DepartmentCourseRules;
 use App\Services\Scheduling\Support\GenerationCancellationToken;
+use App\Services\Scheduling\YearLevel\YearLevelGenerationEligibilityService;
 use App\Services\Scheduling\YearLevel\YearLevelScheduleGenerationService;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
@@ -83,8 +85,8 @@ class GenerateYearLevelSchedulePreview implements ShouldQueue
 
             return;
         }
-        $semester = Semester::query()->find($run->semester_id);
-        if (! $semester?->is_active) {
+        $semester = Semester::current();
+        if ((int) $semester?->id !== (int) $run->semester_id) {
             $run->update(['status' => 'cancelled', 'error_message' => 'The selected academic semester is no longer active.', 'finished_at' => now()]);
 
             return;
@@ -99,23 +101,50 @@ class GenerateYearLevelSchedulePreview implements ShouldQueue
                 ->where('semester', (string) $semester->semester)
                 ->where('status', 'active')
                 ->orderBy('section_name')
-                ->get()
-                ->all();
+                ->get();
 
             $writablePrograms = app(ScheduleAuthorizationService::class)->writableProgramIdsFor($requester);
-            if (collect($sections)->contains(fn (Sections $section): bool => ! in_array((int) $section->program_id, $writablePrograms, true))) {
+            if ($sections->contains(fn (Sections $section): bool => ! in_array((int) $section->program_id, $writablePrograms, true))) {
                 $run->update(['status' => 'cancelled', 'error_message' => 'Requester is no longer authorized for every selected program.', 'finished_at' => now()]);
 
                 return;
             }
 
-            if ($sections === []) {
-                throw new \RuntimeException('The sections for this generation run no longer exist.');
+            if ($sections->count() !== count($this->sectionIds) || $sections->contains(function (Sections $section): bool {
+                $config = $this->configsBySectionId[$section->id] ?? [];
+
+                return array_key_exists('curriculum_id', $config) && (int) $config['curriculum_id'] !== (int) $section->curriculum_id;
+            })) {
+                $this->finalize(['status' => 'cancelled', 'error_message' => 'The selected sections or their curricula changed. Review the generation scope again.']);
+
+                return;
+            }
+
+            $scope = app(YearLevelGenerationEligibilityService::class)->summarize(
+                $sections, (int) $run->semester_id, array_map(fn (array $config): array => $config['course_ids'], $this->configsBySectionId),
+            );
+            $configs = [];
+            foreach ($scope['sections'] as $section) {
+                if ($section['eligible_course_ids'] !== []) {
+                    $configs[$section['section_id']] = GenerationCourseSelection::onlyCourses(
+                        $this->configsBySectionId[$section['section_id']], $section['eligible_course_ids'],
+                    );
+                }
+            }
+            if ($configs === []) {
+                $locked = $scope['courses_remaining'] > 0;
+                $this->finalize([
+                    'status' => $locked ? 'failed' : 'completed',
+                    'result' => ['status' => 'nothing_to_generate', 'schedules' => [], 'message' => YearLevelGenerationEligibilityService::NOTHING_TO_GENERATE],
+                    'error_message' => $locked ? YearLevelGenerationEligibilityService::BLOCKED_MESSAGE : null,
+                ]);
+
+                return;
             }
 
             $result = DepartmentCourseRules::withOverride((int) $run->department_id, $this->ruleOverrides, fn () => $generator->preview(
-                $sections,
-                $this->configsBySectionId,
+                $sections->filter(fn (Sections $section): bool => isset($configs[$section->id]))->values()->all(),
+                $configs,
                 new GenerationCancellationToken(fn (): bool => ScheduleGenerationRun::query()
                     ->where('run_id', $this->runId)
                     ->where('status', 'cancelled')
@@ -127,7 +156,7 @@ class GenerateYearLevelSchedulePreview implements ShouldQueue
             ));
             $this->finalize([
                 'status' => 'completed',
-                'result' => $result,
+                'result' => $result + ['section_curricula' => $sections->pluck('curriculum_id', 'id')->all()],
                 'error_message' => null,
             ]);
         } catch (GenerationCancelledException) {

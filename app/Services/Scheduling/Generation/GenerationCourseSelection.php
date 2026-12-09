@@ -15,6 +15,29 @@ final class GenerationCourseSelection
 {
     public function __construct(private readonly SectionCurriculumResolver $curriculumResolver) {}
 
+    /** Keep the course-specific settings that apply to the remaining solver work. */
+    public static function onlyCourses(array $config, array $courseIds): array
+    {
+        $config['course_ids'] = $courseIds;
+        $hadIntegrated = ! empty($config['selected_split_session_course_ids']);
+        foreach (['selected_split_session_course_ids', 'selected_gec_course_ids', 'balanced_split_course_ids', 'hybrid_split_course_ids'] as $key) {
+            if (isset($config[$key])) {
+                $config[$key] = array_values(array_intersect($config[$key], $courseIds));
+            }
+        }
+        if ($hadIntegrated && $config['selected_split_session_course_ids'] === []) {
+            $config['is_hybrid'] = false;
+        }
+        $keys = array_fill_keys($courseIds, true);
+        foreach (['preferred_patterns', 'delivery_modes_by_course_id', CourseSetupOverrides::PREFERRED_ROOMS_KEY, ComponentRequiredDays::KEY, 'requirements_by_course_id'] as $key) {
+            if (isset($config[$key])) {
+                $config[$key] = array_intersect_key($config[$key], $keys);
+            }
+        }
+
+        return $config;
+    }
+
     /**
      * @param  array<string, mixed>  $config  course_ids, selected_split_session_course_ids,
      *                                        selected_gec_course_ids, hybrid_split_course_ids,

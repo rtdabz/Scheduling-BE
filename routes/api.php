@@ -44,6 +44,7 @@ use App\Http\Controllers\Scheduling\ScheduleResetController;
 use App\Http\Controllers\Scheduling\ScheduleSplitController;
 use App\Http\Controllers\Scheduling\SchedulingSettingsController;
 use App\Http\Controllers\Scheduling\TimeslotController;
+use App\Http\Controllers\SystemReleaseController;
 use App\Http\Middleware\ResolvePdfPreview;
 use Illuminate\Support\Facades\Route;
 
@@ -78,6 +79,9 @@ Route::middleware(['auth:sanctum', 'active'])->group(function () {
     Route::patch('/notifications/read-all', [SystemNotificationController::class, 'markAllAsRead']);
     Route::patch('/notifications/{notification}/read', [SystemNotificationController::class, 'markAsRead']);
     Route::get('/realtime-config', RealtimeConfigController::class);
+
+    Route::get('/system-releases/pending', [SystemReleaseController::class, 'pending']);
+    Route::put('/system-releases/{release}/acknowledgment', [SystemReleaseController::class, 'acknowledge'])->whereNumber('release');
 
     Route::middleware('role:vpaa')->group(function () {
         // Self-service security for the seeded VPAA account (recovery Gmail + password change).
@@ -370,6 +374,7 @@ Route::middleware(['auth:sanctum', 'active'])->group(function () {
         Route::post('schedule-recommendations/available-slots', [ScheduleRecommendationController::class, 'availableSlots']);
         Route::post('schedule-recommendations/draft-review', [ScheduleRecommendationController::class, 'reviewDraft'])->middleware('throttle:30,1');
         Route::post('schedule-recommendations/year-level-preview', [ScheduleRecommendationController::class, 'yearLevelPreview'])->middleware('throttle:5,1');
+        Route::post('schedule-recommendations/year-level-preview/scope', [ScheduleRecommendationController::class, 'yearLevelScope']);
         Route::post('schedule-recommendations/year-level-preview/queue', [ScheduleRecommendationController::class, 'queueYearLevelPreview'])->middleware('throttle:5,1');
         Route::get('schedule-recommendations/active-generation-run', [ScheduleRecommendationController::class, 'activeGenerationRun']);
         Route::get('schedule-recommendations/generation-runs/{runId}', [ScheduleRecommendationController::class, 'generationRun']);

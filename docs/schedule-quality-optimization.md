@@ -19,6 +19,30 @@
 
 The evaluator does not generate meetings, assign rooms, or relax constraints. A candidate must first be valid according to the existing CSP and Rule Engine behavior.
 
+## Existing plotted courses
+
+Year-level generation fills gaps in the active academic year and semester. It resolves active courses from each selected section's curriculum, year level, and term. A persisted meeting for that course in the same section and curriculum excludes the course for that section. Older meetings without a curriculum ID count against their section's current curriculum. A single persisted meeting is enough to protect the course, including an incomplete split or integrated class.
+
+The Review & Generate step shows sections evaluated, sections with plotted courses, eligible sections, excluded courses, and courses still needing a schedule. Course counts are per section. A partially plotted section can appear in both section counts. The **Already plotted courses** panel lists the plotted courses for each section that has them. Approval locks apply to their own sections, so other editable sections can proceed in the same run.
+
+### Fix priorities
+
+| Priority | Finding | Change |
+| --- | --- | --- |
+| P0 | The generator's replacement save could delete plotted meetings and release instructor assignments, including on partial results. | Use create-only saves and recheck plotted courses under the existing semester write lock. Reject stale drafts atomically. The previous wizard's explicit replacement payload returns HTTP 409. |
+| P1 | A whole-year eligibility check treated every section as one unit, and replacement-oriented snapshots ignored some existing occupancy. | Resolve eligibility for each selected course and section before preflight. Recheck queued work before solving and keep existing meetings in feasibility, solver, draft review, and final conflict checks. |
+| P2 | The review showed configuration without identifying the courses that would be skipped. | Fetch the scope before Generate and display it by section. Use the reviewed scope token to detect changes between review and queueing. |
+
+### Regression scenarios
+
+| Scenario | Expected result |
+| --- | --- |
+| All selected courses are plotted | Return an empty result without queueing a job. Existing draft and returned meetings are preserved. |
+| Fully plotted, partially plotted, and empty sections in one year level | Generate only the missing courses in each eligible section. Keep existing room and section bookings in conflict checks. |
+| A submitted section sits beside an unscheduled section | Respect the approval lock and generate the missing course for the editable section. |
+| A course was plotted after review, queueing, or generation | A changed scope requires review, the worker skips newly plotted pairs, and a stale save receives HTTP 409 with no partial write. |
+| The same course appears in another curriculum or academic year | Only the active term and matching curriculum count toward plotted-course exclusion. Meetings in the active term still occupy their scheduled resources. |
+
 ## Quality score
 
 The final score is higher-is-better and is the sum of five component scores:

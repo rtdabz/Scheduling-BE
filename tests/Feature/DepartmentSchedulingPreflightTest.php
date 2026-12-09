@@ -130,6 +130,17 @@ class DepartmentSchedulingPreflightTest extends TestCase
             'status' => 'available',
             'department_id' => $department->id,
         ]);
+        $user = $this->grantCapabilities(User::factory()->create([
+            'role' => 'secretary',
+            'department_id' => $department->id,
+        ]));
+        $response = $this->previewYearLevel($user, $section, $course)->assertOk()->assertJsonMissingPath('department_profile');
+        $this->assertNotEmpty($response->json('schedules'));
+        foreach ($response->json('schedules') as $row) {
+            $this->assertSame($room->id, $row['room_id']);
+            $this->assertSame('on-site', $row['mode']);
+        }
+
         $existing = Schedule::create([
             'semester_id' => $semester->id,
             'section_id' => $section->id,
@@ -143,21 +154,8 @@ class DepartmentSchedulingPreflightTest extends TestCase
             'status' => 'draft',
         ]);
 
-        $response = $this->previewYearLevel(
-            $this->grantCapabilities(User::factory()->create([
-            'role' => 'secretary',
-            'department_id' => $department->id,
-        ])),
-            $section,
-            $course,
-        );
-
-        $response->assertOk()->assertJsonMissingPath('department_profile');
-        $this->assertNotEmpty($response->json('schedules'));
-        foreach ($response->json('schedules') as $row) {
-            $this->assertSame($room->id, $row['room_id']);
-            $this->assertSame('on-site', $row['mode']);
-        }
+        $this->previewYearLevel($user, $section, $course)->assertOk()
+            ->assertJsonPath('status', 'nothing_to_generate')->assertJsonCount(0, 'schedules');
         $this->assertDatabaseHas('schedules', ['id' => $existing->id]);
     }
 

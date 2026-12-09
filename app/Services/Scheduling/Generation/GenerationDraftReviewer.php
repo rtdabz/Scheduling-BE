@@ -43,6 +43,7 @@ final class GenerationDraftReviewer
         array $unplaced = [],
         ?array $preferredDays = null,
         array $componentRequiredDays = [],
+        bool $preserveExisting = false,
     ): array {
         $courseIds = [];
         $replacedClasses = [];
@@ -60,7 +61,7 @@ final class GenerationDraftReviewer
             departmentId: $departmentId,
             sectionIds: array_values(array_unique(array_map('intval', $sectionIds))),
             courseIds: array_values($courseIds),
-            replacedClasses: array_values($replacedClasses),
+            replacedClasses: $preserveExisting ? [] : array_values($replacedClasses),
         );
 
         /** @var list<array{0: array<string, mixed>, 1: ScheduleRow}> $parsed */

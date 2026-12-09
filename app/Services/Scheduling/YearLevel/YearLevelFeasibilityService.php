@@ -14,8 +14,6 @@ use Illuminate\Support\Collection;
 
 class YearLevelFeasibilityService
 {
-    private const REPLACEABLE_STATUSES = Schedule::PLOTTING_EDITABLE_STATUSES;
-
     private ?int $semesterId = null;
 
     /** The year level's curriculum, whose imported class minutes size its courses. */
@@ -361,15 +359,12 @@ class YearLevelFeasibilityService
      */
     private function occupiedForcedDaySlots(array $sections, int $courseId, string $day): int
     {
-        $sectionIds = array_map(static fn (Sections $section): int => (int) $section->id, $sections);
         $semesterId = (int) ($sections[array_key_first($sections)]->semester_id ?? 0);
 
         return Schedule::query()
             ->where('semester_id', $semesterId)
             ->where('course_id', $courseId)
             ->where('day', $day)
-            ->whereNotIn('section_id', $sectionIds)
-            ->whereNotIn('status', self::REPLACEABLE_STATUSES)
             ->distinct()
             ->count('section_id');
     }
@@ -414,8 +409,10 @@ class YearLevelFeasibilityService
         $lectureRooms = $rooms
             ->filter(static fn (Rooms $room): bool => $room->room_type === 'lecture')
             ->values();
-        $supply = $this->weeklyRoomSlotSupply($lectureRooms, $slotsPerDay, $department)
-            - $this->occupiedRoomSlots($sections, $lectureRooms->pluck('id')->map('intval')->all());
+        $teachingDays = SchedulingPolicy::teachingDays((bool) $department->sunday_classes_enabled);
+        $capacityDays = array_values(array_intersect($teachingDays, $this->allowedDays ?? $teachingDays));
+        $supply = $this->concurrentRoomCapacity($lectureRooms) * $slotsPerDay * count($capacityDays)
+            - $this->occupiedRoomSlots($sections, $lectureRooms->pluck('id')->map('intval')->all(), $capacityDays);
 
         if ($demand <= $supply) {
             return [];
@@ -729,7 +726,7 @@ class YearLevelFeasibilityService
      * @param  list<Sections>  $sections
      * @param  list<int>  $roomIds
      */
-    private function occupiedRoomSlots(array $sections, array $roomIds): int
+    private function occupiedRoomSlots(array $sections, array $roomIds, array $days): int
     {
         if ($roomIds === []) {
             return 0;
@@ -739,15 +736,10 @@ class YearLevelFeasibilityService
             static fn (Sections $section): int => (int) $section->semester_id,
             $sections,
         )));
-        $sectionIds = array_map(static fn (Sections $section): int => (int) $section->id, $sections);
-
         $minutes = Schedule::query()
             ->whereIn('room_id', $roomIds)
             ->whereIn('semester_id', $semesterIds)
-            ->where(function ($query) use ($sectionIds): void {
-                $query->whereNotIn('section_id', $sectionIds)
-                    ->orWhereNotIn('status', self::REPLACEABLE_STATUSES);
-            })
+            ->whereIn('day', $days)
             ->get(['section_id', 'course_id', 'room_id', 'day', 'start_time', 'end_time', 'mode', 'status'])
             ->unique(static fn (Schedule $schedule): string => implode('|', [
                 (int) $schedule->section_id,
@@ -767,19 +759,6 @@ class YearLevelFeasibilityService
             });
 
         return (int) floor($minutes / SchedulingPolicy::SLOT_MINUTES);
-    }
-
-    /**
-     * @param  Collection<int, Rooms>  $rooms
-     */
-    private function weeklyRoomSlotSupply(Collection $rooms, int $slotsPerDay, Departments $department): int
-    {
-        return $this->concurrentRoomCapacity($rooms)
-            * $slotsPerDay
-            * SchedulingPolicy::countAllowedDays(
-                SchedulingPolicy::teachingDays((bool) $department->sunday_classes_enabled),
-                $this->allowedDays,
-            );
     }
 
     /**

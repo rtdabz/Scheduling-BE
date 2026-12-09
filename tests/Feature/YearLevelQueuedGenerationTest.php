@@ -16,7 +16,6 @@ use App\Models\Semester;
 use App\Models\User;
 use App\Services\Scheduling\Recommendations\GenerationRecommendationPolicy;
 use App\Services\Scheduling\Support\GenerationCancellationToken;
-use App\Services\Scheduling\YearLevel\YearLevelGenerationEligibilityService;
 use App\Services\Scheduling\YearLevel\YearLevelScheduleGenerationService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
@@ -30,7 +29,7 @@ class YearLevelQueuedGenerationTest extends TestCase
 {
     use RefreshDatabase;
 
-    public function test_returned_sections_can_generate_again_without_reopening(): void
+    public function test_fully_plotted_returned_sections_do_not_start_a_generation_run(): void
     {
         Queue::fake();
         [$semester, $department, $section, $course, $user] = $this->generationFixture();
@@ -48,12 +47,13 @@ class YearLevelQueuedGenerationTest extends TestCase
                 'section_configs' => [['section_id' => $section->id, 'course_ids' => [$course->id]]],
             ];
             $this->actingAs($user)->postJson('/api/schedule-recommendations/year-level-preview', $payload)
-                ->assertOk()->assertJsonCount(1, 'schedules');
+                ->assertOk()->assertJsonPath('status', 'nothing_to_generate')->assertJsonCount(0, 'schedules');
             $this->assertSame($status, $schedule->refresh()->status, 'Preview must leave the returned working copy unchanged.');
-            $this->actingAs($user)->postJson('/api/schedule-recommendations/year-level-preview/queue', $payload)->assertAccepted();
-            ScheduleGenerationRun::query()->update(['status' => 'cancelled']);
+            $this->actingAs($user)->postJson('/api/schedule-recommendations/year-level-preview/queue', $payload)
+                ->assertOk()->assertJsonPath('generation_scope.courses_excluded', 1);
         }
-        Queue::assertPushed(GenerateYearLevelSchedulePreview::class, 2);
+        Queue::assertNothingPushed();
+        $this->assertDatabaseCount('schedule_generation_runs', 0);
     }
 
     public function test_year_level_preview_can_be_queued_and_polled(): void
@@ -100,6 +100,118 @@ class YearLevelQueuedGenerationTest extends TestCase
         }
     }
 
+    public function test_generation_and_save_fill_only_missing_courses_in_a_mixed_year_level(): void
+    {
+        [$semester, $department, $full, $course, $user] = $this->generationFixture();
+        $curriculum = Curriculum::query()->firstOrFail();
+        $second = $course->replicate();
+        $second->course_code = 'IT 102';
+        $second->save();
+        $curriculum->courses()->attach($second->id, ['year_level' => 1, 'semester' => 1]);
+        $partial = $full->replicate()->fill(['section_name' => 'IT 1B']);
+        $partial->save();
+        $empty = $full->replicate()->fill(['section_name' => 'IT 1C']);
+        $empty->save();
+        $plot = fn (Sections $section, Course $offering, string $day): Schedule => Schedule::create([
+            'semester_id' => $semester->id, 'section_id' => $section->id, 'course_id' => $offering->id,
+            'department_id' => $department->id, 'room_id' => Rooms::query()->value('id'),
+            'day' => $day, 'start_time' => '08:00', 'end_time' => '11:00', 'mode' => 'on-site', 'status' => 'draft',
+        ]);
+        $preserved = [$plot($full, $course, 'Friday'), $plot($full, $second, 'Tuesday'), $plot($partial, $course, 'Monday')];
+        $originalRows = array_map(fn (Schedule $row): array => $row->refresh()->getAttributes(), $preserved);
+        $payload = [
+            'semester_id' => $semester->id, 'department_id' => $department->id, 'year_level' => 1,
+            'section_configs' => array_map(fn (Sections $section): array => [
+                'section_id' => $section->id, 'curriculum_id' => $section->curriculum_id, 'course_ids' => [$course->id, $second->id],
+                // Monday has an existing meeting in the partial section. The new meeting must fit around it.
+                'allowed_days' => ['Monday'],
+            ], [$full, $partial, $empty]),
+        ];
+        $this->actingAs($user);
+        $path = '/api/schedule-recommendations/year-level-preview';
+        $scope = $this->postJson($path.'/scope', $payload)->assertOk()
+            ->assertJsonPath('generation_scope.sections_evaluated', 3)
+            ->assertJsonPath('generation_scope.sections_with_existing_courses', 2)
+            ->assertJsonPath('generation_scope.sections_eligible', 2)
+            ->assertJsonPath('generation_scope.courses_excluded', 3)
+            ->assertJsonPath('generation_scope.courses_remaining', 3)
+            ->assertJsonPath('generation_scope.sections.1.eligible_course_ids', [$second->id]);
+        $payload['scope_token'] = $scope->json('generation_scope.token');
+
+        $runId = $this->postJson($path.'/queue', $payload)->assertAccepted()->json('run_id');
+        $run = $this->getJson('/api/schedule-recommendations/generation-runs/'.$runId)->assertOk();
+        $this->assertSame('completed', $run->json('status'), $run->getContent());
+        $rows = $run->assertJsonCount(3, 'result.schedules')->json('result.schedules');
+        $this->assertSame([], collect($rows)->where('section_id', $full->id)->all());
+        $partialRows = collect($rows)->where('section_id', $partial->id)->values();
+        $this->assertSame([$second->id], $partialRows->pluck('course_id')->all());
+        $this->assertGreaterThanOrEqual('11:00', substr($partialRows[0]['start_time'], 0, 5));
+        $this->assertEqualsCanonicalizing([$course->id, $second->id], collect($rows)->where('section_id', $empty->id)->pluck('course_id')->all());
+        $this->assertDatabaseCount('schedules', 3);
+
+        $operations = array_map(function (array $row) use ($curriculum): array {
+            $row['curriculum_id'] = $curriculum->id;
+            $row['start_time'] = substr($row['start_time'], 0, 5);
+            $row['end_time'] = substr($row['end_time'], 0, 5);
+
+            return $row;
+        }, $rows);
+        $batch = ['operations' => $operations, 'preserve_existing' => true, 'expected_active_semester_id' => $semester->id];
+        $collision = $batch;
+        $collision['operations'] = [array_replace($partialRows[0], ['start_time' => '08:00', 'end_time' => '11:00'])];
+        $this->postJson('/api/schedules/batch', $collision)->assertUnprocessable()->assertJsonStructure(['violations']);
+        $this->assertDatabaseCount('schedules', 3);
+        $this->postJson('/api/schedules/batch', $batch)->assertSuccessful()->assertJsonCount(3, 'schedules');
+        $this->postJson('/api/schedules/batch', $batch)->assertConflict();
+        $this->postJson($path.'/queue', $payload)->assertConflict();
+        $this->postJson($path.'/queue', array_diff_key($payload, ['scope_token' => true]))->assertOk()
+            ->assertJsonPath('status', 'nothing_to_generate');
+        $this->assertDatabaseCount('schedules', 6);
+        $this->assertSame($originalRows, array_map(fn (Schedule $row): array => $row->refresh()->getAttributes(), $preserved));
+    }
+
+    public function test_scope_only_counts_existing_courses_in_the_active_term_and_section_curriculum(): void
+    {
+        [$semester, $department, $section, $course, $user] = $this->generationFixture();
+        $otherTerm = Semester::create(['academic_year' => '2025-2026', 'semester' => '1st', 'is_active' => false]);
+        $otherCurriculum = $section->curriculum()->firstOrFail()->replicate()->fill(['code' => 'IT-2025']);
+        $otherCurriculum->save();
+        $meeting = [
+            'section_id' => $section->id, 'course_id' => $course->id, 'department_id' => $department->id,
+            'day' => 'Monday', 'start_time' => '08:00', 'end_time' => '11:00', 'mode' => 'online', 'status' => 'draft',
+        ];
+        Schedule::create($meeting + ['semester_id' => $otherTerm->id, 'curriculum_id' => $section->curriculum_id]);
+        Schedule::create($meeting + ['semester_id' => $semester->id, 'curriculum_id' => $otherCurriculum->id]);
+
+        $this->actingAs($user)->postJson('/api/schedule-recommendations/year-level-preview/scope', [
+            'semester_id' => $semester->id, 'department_id' => $department->id, 'year_level' => 1,
+            'section_configs' => [['section_id' => $section->id, 'course_ids' => [$course->id]]],
+        ])->assertOk()->assertJsonPath('generation_scope.courses_excluded', 0)
+            ->assertJsonPath('generation_scope.sections.0.eligible_course_ids', [$course->id]);
+    }
+
+    public function test_worker_skips_a_course_plotted_after_queueing(): void
+    {
+        Queue::fake();
+        [$semester, $department, $section, $course, $user] = $this->generationFixture();
+        $runId = $this->actingAs($user)->postJson('/api/schedule-recommendations/year-level-preview/queue', [
+            'semester_id' => $semester->id, 'department_id' => $department->id, 'year_level' => 1,
+            'section_configs' => [['section_id' => $section->id, 'course_ids' => [$course->id]]],
+        ])->assertAccepted()->json('run_id');
+        Schedule::create([
+            'semester_id' => $semester->id, 'section_id' => $section->id, 'course_id' => $course->id,
+            'room_id' => Rooms::query()->value('id'), 'department_id' => $department->id,
+            'day' => 'Monday', 'start_time' => '08:00', 'end_time' => '11:00', 'mode' => 'on-site', 'status' => 'draft',
+        ]);
+
+        $generator = Mockery::mock(YearLevelScheduleGenerationService::class);
+        $generator->shouldNotReceive('preview');
+        Queue::pushed(GenerateYearLevelSchedulePreview::class)->sole()->handle($generator);
+        $this->getJson('/api/schedule-recommendations/generation-runs/'.$runId)->assertOk()
+            ->assertJsonPath('status', 'completed')->assertJsonPath('result.status', 'nothing_to_generate');
+        $this->assertDatabaseCount('schedules', 1);
+    }
+
     public function test_a_new_section_can_be_generated_alone_beside_a_submitted_one(): void
     {
         Queue::fake();
@@ -136,12 +248,12 @@ class YearLevelQueuedGenerationTest extends TestCase
             ]],
         ];
 
-        // The whole year level is locked by the submitted section...
+        // Whole-year requests still require a configuration for each selected section.
         $this->actingAs($user)
             ->postJson('/api/schedule-recommendations/year-level-preview/queue', $payload)
             ->assertStatus(422);
 
-        // ...but the new section alone can still be generated.
+        // The new section can be generated on its own.
         $this->actingAs($user)
             ->postJson('/api/schedule-recommendations/year-level-preview/queue', $payload + ['section_ids' => [$newSection->id]])
             ->assertAccepted();
@@ -152,7 +264,7 @@ class YearLevelQueuedGenerationTest extends TestCase
                 && array_keys($job->configsBySectionId) === [(int) $newSection->id],
         );
 
-        // A locked section cannot be slipped into the selection.
+        // It can also be generated in a whole-year run alongside the submitted section.
         $this->actingAs($user)
             ->postJson('/api/schedule-recommendations/year-level-preview/queue', [
                 ...$payload,
@@ -162,8 +274,10 @@ class YearLevelQueuedGenerationTest extends TestCase
                     ['section_id' => $newSection->id, 'course_ids' => [$course->id]],
                 ],
             ])
-            ->assertStatus(422)
-            ->assertJsonPath('message', YearLevelGenerationEligibilityService::SECTIONS_BLOCKED_MESSAGE);
+            ->assertAccepted()
+            ->assertJsonPath('generation_scope.sections_evaluated', 2)
+            ->assertJsonPath('generation_scope.sections_eligible', 1)
+            ->assertJsonPath('generation_scope.sections.0.existing_course_ids', [$course->id]);
     }
 
     public function test_queued_generation_persists_structured_failure_without_retrying_domain_failure(): void
@@ -560,6 +674,7 @@ class YearLevelQueuedGenerationTest extends TestCase
             'status' => 'active',
         ]);
         $curriculum->courses()->attach($course->id, ['year_level' => 1, 'semester' => 1]);
+        $section->update(['curriculum_id' => $curriculum->id]);
         Rooms::create([
             'room_code' => 'IT 101',
             'building' => 'IT Building',

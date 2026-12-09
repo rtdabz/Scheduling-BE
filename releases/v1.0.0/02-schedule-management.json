@@ -1,0 +1,30 @@
+{
+  "module": "Schedule Management",
+  "changes": [
+    {
+      "category": "changed",
+      "description": "Generate schedules for classes that still need a time. Saving keeps the class times and instructors you already set.",
+      "roles": ["program_head", "secretary", "director"]
+    },
+    {
+      "category": "improved",
+      "description": "Setup Courses shows what still needs a schedule. Review & Generate also shows which classes each section already has scheduled.",
+      "roles": ["program_head", "secretary", "director"]
+    },
+    {
+      "category": "fixed",
+      "description": "If a section is waiting for approval, you can still make schedules for other sections in the same year.",
+      "roles": ["program_head", "secretary", "director"]
+    },
+    {
+      "category": "improved",
+      "description": "See how many sections still need schedules. Schedule Summary shows the sections that received new class times.",
+      "roles": ["program_head", "secretary", "director"]
+    },
+    {
+      "category": "improved",
+      "description": "Reset schedules shows sections with classes set for the current semester and explains why a section can't be reset.",
+      "roles": ["program_head", "secretary", "director"]
+    }
+  ]
+}

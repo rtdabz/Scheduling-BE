@@ -21,6 +21,7 @@ use App\Services\ScheduleHistoryRecorder;
 use App\Services\Scheduling\Department\CrossDepartmentApprovalGate;
 use App\Services\Scheduling\Engine\RuleEngine;
 use App\Services\Scheduling\Generation\ComponentRequiredDays;
+use App\Services\Scheduling\YearLevel\YearLevelGenerationEligibilityService;
 use App\Services\Scheduling\Lock\SchedulingScopeLock;
 use App\Services\Scheduling\Recommendations\RecommendationContext;
 use App\Services\Scheduling\Recommendations\RecommendationEngine;
@@ -321,11 +322,14 @@ class ScheduleController extends Controller
 
     private function runBatch(Request $request): JsonResponse
     {
+        abort_if($request->exists('replace_courses'),
+            409, 'This generation draft uses an obsolete save format. Reload Schedule Management and review the generation scope again.');
         $validated = $request->validate([
             'operations' => 'required_without:delete_ids|array',
             'operations.*.id' => 'nullable|integer',
             'operations.*.semester_id' => 'sometimes|integer',
             'operations.*.section_id' => 'sometimes|integer',
+            'operations.*.curriculum_id' => 'sometimes|nullable|integer',
             'operations.*.course_id' => 'sometimes|integer',
             'operations.*.subject_id' => 'sometimes|integer',
             'operations.*.faculty_id' => 'nullable|integer',
@@ -346,12 +350,7 @@ class ScheduleController extends Controller
             'replace_section_ids' => 'sometimes|array',
             'replace_section_ids.*' => 'integer',
             'replace_semester_id' => 'nullable|integer',
-            'replace_courses' => 'sometimes|array',
-            'replace_courses.*' => 'required|array:section_id,course_id',
-            'replace_courses.*.section_id' => 'required|integer',
-            'replace_courses.*.course_id' => 'required|integer',
-            // A generated save may carry the run's Lecture/Laboratory Required
-            // Days. They only add checks; manual batches omit them.
+            'preserve_existing' => 'sometimes|boolean',
             'section_configs' => 'sometimes|array|max:500',
             'section_configs.*' => 'array:section_id,'.ComponentRequiredDays::KEY,
             'section_configs.*.section_id' => 'required|integer|distinct',
@@ -455,10 +454,14 @@ class ScheduleController extends Controller
             ->map('intval')
             ->all();
 
-        // Configuration constraints apply only to sections included in this replacement.
+        $preserveExisting = (bool) ($validated['preserve_existing'] ?? false);
+        abort_if($preserveExisting && ($operationIds !== [] || $deleteIds !== [] || $replaceSectionIds !== []
+            || $replaceSemesterId !== null),
+            422, 'A generated save can only add schedules for courses that still need them.');
+
         $componentRequiredDays = ComponentRequiredDays::normalizeContext(
             $validated['section_configs'] ?? [],
-            $replaceSectionIds,
+            $preserveExisting ? array_map('intval', array_column($validated['operations'], 'section_id')) : $replaceSectionIds,
         );
 
         $savedSchedules = [];
@@ -470,7 +473,7 @@ class ScheduleController extends Controller
         try {
             $semesterIds = $this->conflictScopeSemesterIds($validated['operations'], array_merge($operationIds, $deleteIds));
             $semesterIds[] = $replaceSemesterId ?? (int) Semester::current()?->id;
-            $context = compact('validated', 'deleteIds', 'operationIds', 'replaceSectionIds', 'replaceSemesterId', 'replacementCourses', 'componentRequiredDays', 'providedOperationFields');
+            $context = compact('validated', 'deleteIds', 'operationIds', 'replaceSectionIds', 'replaceSemesterId', 'replacementCourses', 'componentRequiredDays', 'providedOperationFields', 'preserveExisting');
             $this->withScheduleWriteLock($semesterIds, function () use ($request, $context, &$savedSchedules, &$notificationScheduleIds, &$deletedScheduleIds, &$resolvedConflicts, &$releasedInstructorRows): void {
                 DB::transaction(function () use ($request, $context, &$savedSchedules, &$notificationScheduleIds, &$deletedScheduleIds, &$resolvedConflicts, &$releasedInstructorRows): void {
                     $activeSemesterId = SchedulePlottingSemester::lock($request);
@@ -687,7 +690,7 @@ class ScheduleController extends Controller
 
         foreach (collect($savedSchedules)->whereIn('id', $notificationScheduleIds)->groupBy(fn (Schedule $row): string => $row->department_id.':'.$row->semester_id) as $group) {
             $first = $group->first();
-            $generated = $replaceSectionIds !== [];
+            $generated = $preserveExisting || $replaceSectionIds !== [];
             if (! $generated) {
                 $this->notifications->notifyRoles(
                     ['secretary', 'program_head'],
@@ -716,15 +719,6 @@ class ScheduleController extends Controller
     {
         $sections = array_fill_keys($replaceSectionIds, true);
         $bySection = [];
-        foreach ($validated['replace_courses'] ?? [] as $class) {
-            $sectionId = (int) $class['section_id'];
-            abort_unless(isset($sections[$sectionId]), 422, 'A replacement course must belong to a selected replacement section.');
-            $bySection[$sectionId][(int) $class['course_id']] = true;
-        }
-        if (array_key_exists('replace_courses', $validated)) {
-            return $bySection;
-        }
-
         // Older clients imply replacement only for classes they are actually creating.
         foreach ($validated['operations'] as $operation) {
             $sectionId = (int) ($operation['section_id'] ?? 0);
@@ -780,9 +774,15 @@ class ScheduleController extends Controller
                 abort(422, $refusal);
             }
         }
-        // The old delete-only Reset request still names whole sections. A generation
-        // request with any placements or an explicit course scope never does.
-        $legacyClear = $operations === [] && $deleteIds !== [] && ! array_key_exists('replace_courses', $context['validated']);
+        if ($context['preserveExisting']) {
+            $this->assertGeneratedCoursesUnplotted($operations, $activeSemesterId);
+        }
+        foreach ($operations as &$operation) {
+            unset($operation['curriculum_id']);
+        }
+        unset($operation);
+
+        $legacyClear = $operations === [] && $deleteIds !== [];
         $replacementCourses = $context['replacementCourses'];
         $replacementSectionIds = $legacyClear ? $replaceSectionIds : array_keys($replacementCourses);
         $plottingSectionIds = array_merge(
@@ -797,11 +797,6 @@ class ScheduleController extends Controller
         $deletedBefore = $existing->only($deleteIds)->values();
         abort_if($deletedBefore->contains(fn (Schedule $row): bool => ! in_array($row->status, self::DELETABLE_STATUSES, true)),
             422, self::LOCKED_DELETE_MESSAGE);
-        if (array_key_exists('replace_courses', $context['validated'])) {
-            abort_if($deletedBefore->contains(fn (Schedule $row): bool => ! isset($replacementCourses[$row->section_id][$row->course_id])),
-                422, 'A schedule selected for deletion is outside the replacement scope.');
-        }
-
         if ($replacementSectionIds !== []) {
             $replacementRows = Schedule::query()
                 ->where('semester_id', $activeSemesterId)
@@ -819,6 +814,23 @@ class ScheduleController extends Controller
         $this->validateBatchStaffing($request, $operations, $context['providedOperationFields'], $existing, $activeSemesterId);
 
         return [$operations, $existing, $deletedBefore];
+    }
+
+    private function assertGeneratedCoursesUnplotted(array $operations, int $semesterId): void
+    {
+        $bySection = collect($operations)->groupBy('section_id');
+        $sections = Sections::query()->whereKey($bySection->keys()->all())->orderBy('id')->lockForUpdate()->get();
+        foreach ($sections as $section) {
+            $changed = (int) $section->semester_id !== $semesterId || $section->status !== 'active'
+                || $bySection[$section->id]->contains(fn (array $op): bool => array_key_exists('curriculum_id', $op)
+                    && (int) $op['curriculum_id'] !== (int) $section->curriculum_id);
+            abort_if($changed, 409, 'A selected section or its curriculum changed. Review the generation scope again.');
+        }
+
+        $scope = app(YearLevelGenerationEligibilityService::class)->summarize($sections, $semesterId,
+            $bySection->map(fn ($rows): array => $rows->pluck('course_id')->all())->all());
+        abort_if($scope['courses_excluded'] > 0, 409, 'A course in this draft already has plotted schedules. Review the generation scope again.');
+        abort_if($scope['sections_eligible'] !== $sections->count(), 409, 'A selected section is now locked for timetable changes. Review the generation scope again.');
     }
 
     private function ensureSectionsCanBePlotted(array $sectionIds, int $semesterId): void
@@ -1958,10 +1970,6 @@ class ScheduleController extends Controller
         }
         foreach ($validated['replace_section_ids'] ?? [] as $index => $id) {
             $references['sections']["replace_section_ids.{$index}"] = (int) $id;
-        }
-        foreach ($validated['replace_courses'] ?? [] as $index => $class) {
-            $references['sections']["replace_courses.{$index}.section_id"] = (int) $class['section_id'];
-            $references['courses']["replace_courses.{$index}.course_id"] = (int) $class['course_id'];
         }
         if (isset($validated['replace_semester_id'])) {
             $references['semesters']['replace_semester_id'] = (int) $validated['replace_semester_id'];

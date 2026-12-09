@@ -1,0 +1,10 @@
+{
+  "module": "System Updates",
+  "changes": [
+    {
+      "category": "new",
+      "description": "See updates for your role when you sign in. Select Got it to mark an update as read.",
+      "roles": ["vpaa", "dean", "program_head", "secretary", "director"]
+    }
+  ]
+}

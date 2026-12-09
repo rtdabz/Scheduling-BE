@@ -1,0 +1,10 @@
+{
+  "module": "Instructor Assignment",
+  "changes": [
+    {
+      "category": "fixed",
+      "description": "The room field now says Online for classes that meet online.",
+      "roles": ["program_head", "secretary", "director"]
+    }
+  ]
+}

@@ -174,6 +174,7 @@ class YearLevelScheduleGenerationService
             departmentId: (int) $sections[0]->department_id,
             sectionIds: array_map(static fn (Sections $section): int => (int) $section->id, $sections),
             courseIds: array_values($snapshotCourseIds),
+            replacedClasses: [],
         );
 
         $blocking = $this->feasibility()->check($sections, $configsBySectionId);

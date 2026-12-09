@@ -181,6 +181,7 @@ class ScheduleRecommendationController extends Controller
             'section_ids.*' => 'integer',
             'preferred_days' => 'sometimes|nullable|array',
             'preferred_days.*' => SchedulingPolicy::allowedDaysRule('required'),
+            'preserve_existing' => 'sometimes|boolean',
             'rows' => 'present|array|max:3000',
             'rows.*.section_id' => 'required|integer',
             'rows.*.course_id' => 'required|integer',
@@ -249,6 +250,7 @@ class ScheduleRecommendationController extends Controller
                 'rows' => $validated['rows'],
                 'unplaced' => $validated['unplaced'] ?? [],
                 'preferredDays' => $validated['preferred_days'] ?? null,
+                'preserveExisting' => (bool) ($validated['preserve_existing'] ?? false),
                 'componentRequiredDays' => ComponentRequiredDays::normalizeContext(
                     $validated['section_configs'] ?? [],
                     $sectionIds,
@@ -266,14 +268,108 @@ class ScheduleRecommendationController extends Controller
         return response()->json($result->legacyPayload);
     }
 
+    public function yearLevelScope(Request $request): JsonResponse
+    {
+        return $this->withYearLevelScope($request, static fn (array $validated, Collection $sections, Collection $configs, array $scope): JsonResponse =>
+            response()->json(['generation_scope' => $scope]));
+    }
+
     public function yearLevelPreview(Request $request): JsonResponse
     {
         $this->allowLongRunningGeneration(self::YEAR_LEVEL_PREVIEW_EXECUTION_SECONDS);
 
+        return $this->withYearLevelScope($request, function (array $validated, Collection $sections, Collection $configs, array $scope): JsonResponse {
+            if ($sections->isEmpty()) {
+                return $this->emptyGenerationResponse($scope);
+            }
+
+            try {
+                ['configs' => $prepared] = $this->prepareYearLevelConfigs($sections, $configs, $validated);
+                $result = $this->yearLevelGenerator->preview($sections->all(), $prepared);
+            } catch (ScheduleGenerationPreflightException $exception) {
+                return response()->json($exception->payload(), 422);
+            } catch (YearLevelGenerationException $exception) {
+                return response()->json(array_merge($exception->payload(), [
+                    'year_level' => (int) $validated['year_level'],
+                    'sections' => $sections->map(fn (Sections $section): array => [
+                        'id' => (int) $section->id,
+                        'name' => (string) $section->section_name,
+                    ])->values(),
+                ]), 422);
+            } catch (InvalidArgumentException|RuntimeException $exception) {
+                return response()->json(['message' => $exception->getMessage()], 422);
+            }
+
+            return response()->json([
+                'message' => 'Year-level schedule recommendations generated successfully.',
+                'year_level' => (int) $validated['year_level'],
+                'generation_scope' => $scope,
+                'applied_strategy' => $result['applied_strategy'] ?? null,
+                'applied_adjustments' => $result['applied_adjustments'] ?? [],
+                'generation_attempts' => $result['generation_attempts'] ?? [],
+                'generation_changes' => $result['generation_changes'] ?? [],
+                'recommendations' => $result['recommendations'] ?? [],
+                'generation_metrics' => $result['generation_metrics'] ?? null,
+                'status' => $result['status'] ?? 'complete',
+                'unplaced_courses' => $result['unplaced_courses'] ?? [],
+                ...(isset($result[ComponentRequiredDays::REPORT_KEY]) ? [ComponentRequiredDays::REPORT_KEY => $result[ComponentRequiredDays::REPORT_KEY]] : []),
+                'sections' => $sections->map(fn (Sections $section): array => [
+                    'id' => (int) $section->id,
+                    'name' => (string) $section->section_name,
+                ])->values(),
+                'score' => $result['score'],
+                'quality_score' => $result['quality_score'],
+                'penalty_score' => $result['penalty_score'],
+                'resource_usage_score' => $result['resource_usage_score'],
+                'weekday_utilization_score' => $result['weekday_utilization_score'],
+                'fair_distribution_score' => $result['fair_distribution_score'],
+                'resource_fairness_score' => $result['resource_fairness_score'],
+                'schedule_compactness_score' => $result['schedule_compactness_score'],
+                'configuration_compliance_score' => $result['configuration_compliance_score'],
+                'quality_breakdown' => $result['quality_breakdown'],
+                'score_breakdown' => $result['score_breakdown'],
+                'section_summaries' => $result['section_summaries'],
+                'schedules' => $result['schedules'],
+            ]);
+        });
+    }
+
+    public function queueYearLevelPreview(Request $request): JsonResponse
+    {
+        return $this->withYearLevelScope($request, function (array $validated, Collection $sections, Collection $configs, array $scope) use ($request): JsonResponse {
+            if ($sections->isEmpty()) {
+                return $this->emptyGenerationResponse($scope);
+            }
+
+            ['configs' => $prepared, 'applied' => $applied] = $this->prepareYearLevelConfigs($sections, $configs, $validated);
+            $runId = (string) Str::uuid();
+            ScheduleGenerationRun::create([
+                'run_id' => $runId, 'requested_by' => $request->user()->id, 'semester_id' => $validated['semester_id'],
+                'department_id' => $validated['department_id'], 'year_level' => $validated['year_level'], 'status' => 'queued',
+            ]);
+            GenerateYearLevelSchedulePreview::dispatch(
+                $runId,
+                $sections->modelKeys(),
+                $prepared,
+                $this->ruleOverrides($validated),
+            )->onQueue('scheduling');
+
+            return response()->json([
+                'run_id' => $runId, 'status' => 'queued', 'generation_scope' => $scope,
+                ...(($validated['selected_adjustments'] ?? []) !== [] ? ['applied_adjustments' => $applied] : []),
+            ], 202);
+        });
+    }
+
+    private function withYearLevelScope(Request $request, callable $proceed): JsonResponse
+    {
         $validated = $request->validate([
             'semester_id' => 'required|integer|exists:semesters,id',
             'department_id' => 'required|integer|exists:departments,id',
             'year_level' => 'required|integer|min:1|max:4',
+            'section_ids' => 'sometimes|array|min:1',
+            'section_ids.*' => 'integer|distinct',
+            'scope_token' => 'sometimes|string|size:64',
             'section_configs' => 'required|array|min:1',
             'section_configs.*.section_id' => 'required|integer|distinct|exists:sections,id',
             'section_configs.*.curriculum_id' => 'sometimes|nullable|integer|exists:curriculum,id',
@@ -308,179 +404,87 @@ class ScheduleRecommendationController extends Controller
             return $guard;
         }
 
-        return DepartmentCourseRules::withOverride((int) $validated['department_id'], $this->ruleOverrides($validated), function () use ($request, $validated) {
-        $semester = Semester::query()->findOrFail((int) $validated['semester_id']);
-        if (! $semester->is_active) {
+        $semester = Semester::current();
+        if ((int) $semester?->id !== (int) $validated['semester_id']) {
             return response()->json(['message' => 'Schedule generation is only available for the active academic semester.'], 422);
         }
 
-        $sections = Sections::query()
-            ->with('department')
-            ->where('semester_id', (int) $validated['semester_id'])
-            ->where('department_id', (int) $validated['department_id'])
-            ->where('year_level', (string) $validated['year_level'])
-            ->where('semester', (string) $semester->semester)
-            ->where('status', 'active')
-            ->whereIn('program_id', $this->authorization->writableProgramIds($request))
-            ->orderBy('section_name')
-            ->get();
-
-        if ($sections->isEmpty()) {
-            return response()->json(['message' => 'No active sections were found for the selected year level.'], 422);
-        }
-
-        if (! $this->yearLevelEligibility->canGenerate($sections, (int) $validated['semester_id'])) {
-            return response()->json(['message' => YearLevelGenerationEligibilityService::BLOCKED_MESSAGE], 422);
-        }
-
-        $configs = collect($validated['section_configs'])->keyBy(static fn (array $config): int => (int) $config['section_id']);
-        $expectedSectionIds = $sections->pluck('id')->map('intval')->sort()->values()->all();
-        $configuredSectionIds = $configs->keys()->map('intval')->sort()->values()->all();
-        if ($expectedSectionIds !== $configuredSectionIds) {
-            return response()->json(['message' => 'Provide one configuration for every active section in the selected year level.'], 422);
-        }
-
-        if (($stale = $this->rejectStaleCurriculumSelection($sections, $configs)) !== null) {
-            return $stale;
-        }
-
-        $configsBySectionId = [];
-        try {
-            ['configs' => $configsBySectionId] = $this->prepareYearLevelConfigs($sections, $configs, $validated);
-
-            $result = $this->yearLevelGenerator->preview($sections->all(), $configsBySectionId);
-        } catch (ScheduleGenerationPreflightException $exception) {
-            return response()->json($exception->payload(), 422);
-        } catch (YearLevelGenerationException $exception) {
-            return response()->json(array_merge($exception->payload(), [
-                'year_level' => (int) $validated['year_level'],
-                'sections' => $sections->map(fn (Sections $section): array => [
-                    'id' => (int) $section->id,
-                    'name' => (string) $section->section_name,
-                ])->values(),
-            ]), 422);
-        } catch (InvalidArgumentException|RuntimeException $exception) {
-            return response()->json(['message' => $exception->getMessage()], 422);
-        }
-
-        return response()->json([
-            'message' => 'Year-level schedule recommendations generated successfully.',
-            'year_level' => (int) $validated['year_level'],
-            'applied_strategy' => $result['applied_strategy'] ?? null,
-            'applied_adjustments' => $result['applied_adjustments'] ?? [],
-            'generation_attempts' => $result['generation_attempts'] ?? [],
-            'generation_changes' => $result['generation_changes'] ?? [],
-            'recommendations' => $result['recommendations'] ?? [],
-            'generation_metrics' => $result['generation_metrics'] ?? null,
-            'status' => $result['status'] ?? 'complete',
-            'unplaced_courses' => $result['unplaced_courses'] ?? [],
-            ...(isset($result[ComponentRequiredDays::REPORT_KEY]) ? [ComponentRequiredDays::REPORT_KEY => $result[ComponentRequiredDays::REPORT_KEY]] : []),
-            'sections' =>$sections->map(fn (Sections $section): array => [
-                'id' => (int) $section->id,
-                'name' => (string) $section->section_name,
-            ])->values(),
-            'score' => $result['score'],
-            'quality_score' => $result['quality_score'],
-            'penalty_score' => $result['penalty_score'],
-            'resource_usage_score' => $result['resource_usage_score'],
-            'weekday_utilization_score' => $result['weekday_utilization_score'],
-            'fair_distribution_score' => $result['fair_distribution_score'],
-            'resource_fairness_score' => $result['resource_fairness_score'],
-            'schedule_compactness_score' => $result['schedule_compactness_score'],
-            'configuration_compliance_score' => $result['configuration_compliance_score'],
-            'quality_breakdown' => $result['quality_breakdown'],
-            'score_breakdown' => $result['score_breakdown'],
-            'section_summaries' => $result['section_summaries'],
-            'schedules' => $result['schedules'],
-        ]);
-        });
-    }
-
-    public function queueYearLevelPreview(Request $request): JsonResponse
-    {
-        $request->merge(['async' => false]);
-        $validated = $request->validate([
-            'semester_id' => 'required|integer|exists:semesters,id',
-            'department_id' => 'required|integer|exists:departments,id',
-            'year_level' => 'required|integer|min:1|max:4',
-            'section_ids' => 'sometimes|array|min:1',
-            'section_ids.*' => 'integer|distinct',
-            'section_configs' => 'required|array|min:1',
-            'section_configs.*.section_id' => 'required|integer|distinct|exists:sections,id',
-            'section_configs.*.curriculum_id' => 'sometimes|nullable|integer|exists:curriculum,id',
-            'section_configs.*.course_ids' => 'sometimes|array|min:1',
-            'section_configs.*.course_ids.*' => 'integer|exists:courses,id',
-            'section_configs.*.mode' => SchedulingPolicy::allowedDeliveryModesRule('sometimes'),
-            'section_configs.*.is_hybrid' => 'sometimes|boolean',
-            'section_configs.*.selected_split_session_course_ids' => 'sometimes|array',
-            'section_configs.*.selected_split_session_course_ids.*' => 'integer|exists:courses,id',
-            'section_configs.*.selected_gec_course_ids' => 'sometimes|array',
-            'section_configs.*.selected_gec_course_ids.*' => 'integer|exists:courses,id',
-            'section_configs.*.hybrid_split_course_ids' => 'sometimes|array',
-            'section_configs.*.hybrid_split_course_ids.*' => 'integer|exists:courses,id',
-            'section_configs.*.preferred_patterns' => 'sometimes|array',
-            'section_configs.*.delivery_modes_by_course_id' => 'sometimes|array',
-            'section_configs.*.allowed_days' => 'sometimes|nullable|array',
-            'section_configs.*.allow_friday_saturday_split' => 'sometimes|boolean',
-            'section_configs.*.allowed_days.*' => SchedulingPolicy::allowedDaysRule(),
-            'section_configs.*.preferred_rooms_by_course_id' => 'sometimes|array',
-            'section_configs.*.preferred_rooms_by_course_id.*' => 'integer|exists:rooms,id',
-            ...ComponentRequiredDays::rules(),
-            ...$this->ruleOverrideRules(),
-            ...$this->selectedAdjustmentRules(),
-        ]);
-        if (($guard = $this->departmentGuard($request, (int) $validated['department_id'], [
-            ...array_column($validated['section_configs'], 'section_id'),
-            ...($validated['section_ids'] ?? []),
-        ])) !== null) {
-            return $guard;
-        }
-        return DepartmentCourseRules::withOverride((int) $validated['department_id'], $this->ruleOverrides($validated), function () use ($request, $validated) {
-        $semester = Semester::query()->findOrFail((int) $validated['semester_id']);
-        if (! $semester->is_active) {
-            return response()->json(['message' => 'Schedule generation is only available for the active academic semester.'], 422);
-        }
         $requestedSectionIds = array_map('intval', $validated['section_ids'] ?? []);
-        $sections = Sections::query()->with('department')->where('semester_id', $validated['semester_id'])
+        $sections = Sections::query()->with(['department', 'curriculum'])
+            ->where('semester_id', $semester->id)
             ->where('department_id', $validated['department_id'])
             ->where('year_level', (string) $validated['year_level'])
             ->where('semester', (string) $semester->semester)
             ->where('status', 'active')
             ->whereIn('program_id', $this->authorization->writableProgramIds($request))
             ->when($requestedSectionIds !== [], fn ($query) => $query->whereIn('id', $requestedSectionIds))
-            ->orderBy('section_name')->get();
+            ->orderBy('section_name')->orderBy('id')->get();
+
         if ($sections->isEmpty()) {
             return response()->json(['message' => 'No active sections were found for the selected year level.'], 422);
         }
         if ($requestedSectionIds !== [] && $sections->count() !== count($requestedSectionIds)) {
             return response()->json(['message' => 'Every selected section must be an active section of the selected year level.'], 422);
         }
-        if (! $this->yearLevelEligibility->canGenerate($sections, (int) $validated['semester_id'])) {
-            return response()->json(['message' => $requestedSectionIds !== []
-                ? YearLevelGenerationEligibilityService::SECTIONS_BLOCKED_MESSAGE
-                : YearLevelGenerationEligibilityService::BLOCKED_MESSAGE], 422);
+
+        $configs = collect($validated['section_configs'])->keyBy('section_id');
+        if ($sections->count() !== $configs->count() || $sections->contains(fn (Sections $section): bool => ! $configs->has($section->id))) {
+            return response()->json(['message' => 'Provide one configuration for every selected active section.'], 422);
         }
-        $configs = collect($validated['section_configs'])->keyBy(fn (array $config): int => (int) $config['section_id']);
         if (($stale = $this->rejectStaleCurriculumSelection($sections, $configs)) !== null) {
             return $stale;
         }
-        if ($sections->contains(static fn (Sections $section): bool => ! $configs->has((int) $section->id))) {
-            return response()->json(['message' => 'Provide one configuration for every active section.'], 422);
-        }
-        ['configs' => $configsBySectionId, 'applied' => $applied] = $this->prepareYearLevelConfigs($sections, $configs, $validated);
-        $runId = (string) Str::uuid();
-        ScheduleGenerationRun::create(['run_id' => $runId, 'requested_by' => $request->user()->id, 'semester_id' => $validated['semester_id'], 'department_id' => $validated['department_id'], 'year_level' => $validated['year_level'], 'status' => 'queued']);
-        GenerateYearLevelSchedulePreview::dispatch(
-            $runId,
-            $sections->pluck('id')->map('intval')->values()->all(),
-            $configsBySectionId,
-            $this->ruleOverrides($validated),
-        )->onQueue('scheduling');
 
-        return response()->json(['run_id' => $runId, 'status' => 'queued',
-            ...(($validated['selected_adjustments'] ?? []) !== [] ? ['applied_adjustments' => $applied] : []),
-        ], 202);
-        });
+        try {
+            $courseIds = $sections->mapWithKeys(fn (Sections $section): array => [
+                $section->id => $this->courseSelection->resolveCourseIds($section, $configs[$section->id]['course_ids'] ?? null),
+            ])->all();
+            $scope = $this->yearLevelEligibility->summarize($sections, (int) $semester->id, $courseIds);
+            $scope['token'] = hash('sha256', json_encode([(int) $semester->id, $scope], JSON_THROW_ON_ERROR));
+            if (isset($validated['scope_token']) && $validated['scope_token'] !== $scope['token']) {
+                return response()->json([
+                    'message' => 'Plotted courses or section eligibility changed. Review the updated generation scope.',
+                    'generation_scope' => $scope,
+                ], 409);
+            }
+            $eligible = collect($scope['sections'])->filter(fn (array $section): bool => $section['eligible_course_ids'] !== [])->keyBy('section_id');
+            $pendingSections = $sections->filter(fn (Sections $section): bool => $eligible->has($section->id))->values();
+            $pendingConfigs = $eligible->map(function (array $section, int $sectionId) use ($configs, $courseIds): array {
+                $config = $configs[$sectionId];
+                $pending = GenerationCourseSelection::onlyCourses($config, $section['eligible_course_ids']);
+                // Ignore pins for skipped plotted courses. Normalization still rejects pins for unrelated courses.
+                $skipped = array_diff($courseIds[$sectionId], $section['eligible_course_ids']);
+                $pending[ComponentRequiredDays::KEY] = array_diff_key(
+                    $config[ComponentRequiredDays::KEY] ?? [], array_fill_keys($skipped, true),
+                );
+
+                return $pending;
+            });
+
+            return DepartmentCourseRules::withOverride((int) $validated['department_id'], $this->ruleOverrides($validated),
+                fn () => $proceed($validated, $pendingSections, $pendingConfigs, $scope));
+        } catch (ScheduleGenerationPreflightException $exception) {
+            return response()->json($exception->payload(), 422);
+        } catch (InvalidArgumentException $exception) {
+            return response()->json(['message' => $exception->getMessage()], 422);
+        }
+    }
+
+    private function emptyGenerationResponse(array $scope): JsonResponse
+    {
+        if ($scope['courses_remaining'] > 0) {
+            return response()->json([
+                'message' => YearLevelGenerationEligibilityService::BLOCKED_MESSAGE,
+                'generation_scope' => $scope,
+            ], 422);
+        }
+
+        return response()->json([
+            'message' => YearLevelGenerationEligibilityService::NOTHING_TO_GENERATE,
+            'status' => 'nothing_to_generate',
+            'generation_scope' => $scope,
+            'schedules' => [],
+        ]);
     }
 
     public function generationRun(Request $request, string $runId): JsonResponse
@@ -604,6 +608,7 @@ class ScheduleRecommendationController extends Controller
             $prepared[(int) $section->id] = [
                 ...$selection,
                 'mode' => (string) ($config['mode'] ?? 'on-site'),
+                'curriculum_id' => $section->curriculum_id,
                 'allowed_days' => SchedulingPolicy::normalizeAllowedDays($config['allowed_days'] ?? null),
                 'allow_friday_saturday_split' => (bool) ($config['allow_friday_saturday_split'] ?? false),
                 // Raw until normalized below, so a selected adjustment that
