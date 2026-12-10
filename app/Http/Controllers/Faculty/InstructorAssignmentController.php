@@ -326,7 +326,7 @@ class InstructorAssignmentController extends Controller
         DB::afterCommit(fn () => ApiCache::forgetGroups(['instructor_assignments.index', 'faculty.index', 'initial.data']));
 
         if ($request->user() && $linkedSchedules->contains(fn (Schedule $row): bool => ($row->faculty_id === null ? null : (int) $row->faculty_id) !== $facultyId)) {
-            $this->notifications->notifyInstructorAssignmentProgress($updatedSchedules->first(), $request->user(), $updatedSchedules->modelKeys());
+            $this->notifications->notifyInstructorAssignmentsReleased($updatedSchedules, $request->user());
         }
 
         $releasedFacultyIds = $linkedSchedules->pluck('faculty_id')->filter()->map('intval')->unique()

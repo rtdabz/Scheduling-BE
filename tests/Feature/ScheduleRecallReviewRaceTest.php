@@ -343,8 +343,8 @@ class ScheduleRecallReviewRaceTest extends TestCase
 
         foreach ([$this->dean, $this->vpaa] as $recipient) {
             $notice = DB::table('system_notifications')->where('user_id', $recipient->id)->where('type', 'schedule_withdrawn')->first();
-            if ($recipient->isVpaa() && $reviewer === 'Dean') {
-                $this->assertNull($notice, 'VPAA has no responsibility for a recall from Dean review.');
+            if (strtolower($reviewer) !== $recipient->role) {
+                $this->assertNull($notice, 'Only the current reviewer has work removed from their queue.');
 
                 continue;
             }

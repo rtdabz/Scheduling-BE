@@ -77,7 +77,7 @@ class ProgramHeadCourseAssignmentAccessTest extends TestCase
         $this->assertSame($f['bsit']->id, (int) $f['itCourse']->fresh()->teaching_source_program_id);
         $notice = SystemNotification::query()->where('type', 'incoming_cross_department_course')->sole();
         $this->assertEquals($receiver->id, $notice->user_id);
-        $this->assertFalse($notice->metadata['awaiting_vpaa_approval']);
+        $this->assertStringContainsString('ready for staffing', $notice->title);
         $this->actingAs($other)->getJson('/api/instructor-assignments')->assertOk()->assertJsonCount(0, 'schedules');
         $this->getJson('/api/notifications')->assertOk()->assertJsonPath('unread_count', 0);
 
@@ -126,6 +126,7 @@ class ProgramHeadCourseAssignmentAccessTest extends TestCase
         $offering = $this->section($f, $f['bscs'], 'BSCS 1A', 'faculty_assignment');
         $offering->update(['course_id' => $f['sharedCourse']->id]);
         $pending = $this->section($f, $f['bscs'], 'BSCS 1B', 'approved_by_dean');
+        $pending->course->update(['lecture_hours' => 1]);
         $localSection = $offering->section->replicate()->fill([
             'department_id' => $f['cas']->id, 'program_id' => $f['casProgram']->id, 'section_name' => 'BACAS 1A',
         ]);
@@ -139,9 +140,7 @@ class ProgramHeadCourseAssignmentAccessTest extends TestCase
         $this->actingAs($f['itHead'])->postJson('/api/course-teaching-assignments/batch', [
             'course_ids' => [$f['sharedCourse']->id], 'teaching_department_id' => $f['cas']->id,
         ])->assertOk();
-        $notice = SystemNotification::query()->where('user_id', $receiver->id)->where('type', 'incoming_cross_department_courses')->sole();
-        $this->assertTrue($notice->metadata['awaiting_vpaa_approval']);
-        $this->assertStringContainsString(CrossDepartmentApprovalGate::INCOMING_MESSAGE, $notice->message);
+        $this->assertDatabaseMissing('system_notifications', ['user_id' => $receiver->id, 'type' => 'incoming_cross_department_courses']);
 
         $this->actingAs($receiver)->getJson('/api/instructor-assignments')
             ->assertOk()->assertJsonCount(1, 'schedules')->assertJsonPath('schedules.0.id', $local->id);
@@ -153,8 +152,16 @@ class ProgramHeadCourseAssignmentAccessTest extends TestCase
             'assignments' => [['schedule_ids' => [$offering->id], 'faculty_id' => null]],
         ])->assertUnprocessable()->assertJsonPath('error_code', CrossDepartmentApprovalGate::ERROR_CODE);
 
-        $pending->update(['status' => 'faculty_assignment']);
-        $this->getJson('/api/instructor-assignments')->assertOk()->assertJsonFragment(['id' => $offering->id])->assertJsonCount(2, 'schedules');
+        $vpaa = User::factory()->create(['role' => 'vpaa']);
+        $approvalUrl = "/api/departments/{$f['dept']->id}/approve-by-vpaa";
+        $this->actingAs($vpaa)->postJson($approvalUrl, [
+            'section_ids' => [$pending->section_id], 'expected_active_semester_id' => $f['semester']->id,
+        ])->assertOk();
+        $this->artisan('queue:work database --stop-when-empty --memory=512')->assertSuccessful();
+        $notice = SystemNotification::query()->where('type', 'incoming_cross_department_courses')->sole();
+        $this->assertSame($receiver->id, $notice->user_id);
+        $this->assertSame([$f['sharedCourse']->id], $notice->metadata['course_ids']);
+        $this->actingAs($receiver)->getJson('/api/instructor-assignments')->assertOk()->assertJsonFragment(['id' => $offering->id])->assertJsonCount(2, 'schedules');
         $this->getJson($statusUrl)->assertOk()->assertJsonPath('cross_department_pending', 1);
     }
 
@@ -283,6 +290,7 @@ class ProgramHeadCourseAssignmentAccessTest extends TestCase
             'department_id' => $f['dept']->id,
             'program_id' => $program->id,
             'semester_id' => $f['semester']->id,
+            'curriculum_id' => $f['curricula'][$program->id]->id,
             'status' => 'active',
         ]);
         static $slot = 7;
@@ -331,12 +339,12 @@ class ProgramHeadCourseAssignmentAccessTest extends TestCase
         $csCourse = $course('CS 110');
         $sharedCourse = $course('GEC 101');
 
-        $curriculum = function (?Program $program, array $courses) use ($dept): void {
+        $curriculum = function (Program $program, array $courses) use ($dept): Curriculum {
             $curriculum = Curriculum::create([
-                'name' => 'Curriculum '.($program?->code ?? 'shared'),
-                'code' => 'CURR-'.($program?->code ?? 'SHARED'),
+                'name' => 'Curriculum '.($program->code),
+                'code' => 'CURR-'.($program->code),
                 'department_id' => $dept->id,
-                'program_id' => $program?->id,
+                'program_id' => $program->id,
                 'effective_school_year' => '2026-2027',
                 'status' => 'active',
             ]);
@@ -345,10 +353,12 @@ class ProgramHeadCourseAssignmentAccessTest extends TestCase
                     'curriculum_id' => $curriculum->id, 'course_id' => $c->id, 'year_level' => '1', 'semester' => 1,
                 ]);
             }
+            return $curriculum;
         };
-        $curriculum($bsit, [$itCourse]);
-        $curriculum($bscs, [$csCourse]);
-        $curriculum(null, [$sharedCourse]);
+        $curricula = [
+            $bsit->id => $curriculum($bsit, [$itCourse, $sharedCourse]),
+            $bscs->id => $curriculum($bscs, [$csCourse, $sharedCourse]),
+        ];
 
         $head = fn (Program $program) => $this->grantCapabilities(User::factory()->create([
             'role' => 'program_head', 'department_id' => $dept->id, 'program_id' => $program->id,
@@ -358,6 +368,7 @@ class ProgramHeadCourseAssignmentAccessTest extends TestCase
             'dept' => $dept,
             'cas' => $cas,
             'casProgram' => $casProgram,
+            'curricula' => $curricula,
             'bsit' => $bsit,
             'bscs' => $bscs,
             'semester' => $semester,

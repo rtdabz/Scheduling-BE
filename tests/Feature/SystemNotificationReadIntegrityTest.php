@@ -51,8 +51,9 @@ class SystemNotificationReadIntegrityTest extends TestCase
     {
         $department = Departments::create(['department_code' => 'READ', 'department_name' => 'Read checks']);
         $user = User::factory()->create(['role' => 'dean', 'department_id' => $department->id]);
+        $actor = User::factory()->create(['role' => 'secretary', 'department_id' => $department->id]);
         $evidence = [
-            [$user->id, ['_actor' => ActorIdentity::snapshot($user), '_actor_type' => 'user']],
+            [$actor->id, ['_actor' => ActorIdentity::snapshot($actor), '_actor_type' => 'user']],
             [null, ['_actor' => null, '_actor_type' => 'system']],
             [null, ['_actor' => null, '_actor_type' => 'unknown']],
             [null, ['legacy' => true]],

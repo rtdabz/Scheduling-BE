@@ -311,7 +311,6 @@ class RoomRequestController extends Controller
         $roomRequest->load($this->relations());
         $this->deliverNotifications(fn (): array => [
             $this->submittedNotification($roomRequest, $user),
-            $this->vpaaNotification($roomRequest, $user, 'room_request_submitted'),
         ]);
 
         return response()->json([
@@ -395,7 +394,6 @@ class RoomRequestController extends Controller
         $this->flushSchedulingCaches();
         $this->deliverNotifications(fn (): array => [
             $this->reviewedNotification($model, $user, 'approved'),
-            $this->vpaaNotification($model, $user, 'room_request_borrowed'),
         ]);
 
         return response()->json([
@@ -481,7 +479,6 @@ class RoomRequestController extends Controller
             $status === RoomRequest::STATUS_CANCELLED
                 ? $this->cancelledNotification($model, $user)
                 : $this->reviewedNotification($model, $user, $status, $releasedNote),
-            $this->vpaaNotification($model, $user, $wasApproved ? 'room_request_returned' : 'room_request_'.$status),
         ]);
 
         return response()->json([
@@ -1004,33 +1001,6 @@ class RoomRequestController extends Controller
         );
     }
 
-    /** @return array<string, mixed> */
-    private function vpaaNotification(RoomRequest $model, User $actor, string $type): array
-    {
-        $requester = $model->requestingDepartment?->department_code ?? 'A department';
-        $owner = $model->ownerDepartment?->department_code ?? 'another department';
-        $room = $model->room?->room_code ?? 'a room';
-        $windows = RoomAccessPolicy::describe($this->windowArrays($model));
-
-        [$title, $message] = match ($type) {
-            'room_request_submitted' => ['Room requested', "{$requester} asked {$owner} to lend {$room} ({$windows})."],
-            'room_request_rejected' => ['Room request rejected', "{$owner} declined to lend {$room} to {$requester} ({$windows})."],
-            'room_request_cancelled' => ['Room request cancelled', "{$requester} withdrew its request for {$room} from {$owner}."],
-            'room_request_borrowed' => ['Room borrowed', "{$requester} is borrowing {$room} from {$owner} ({$windows})."],
-            default => ['Room returned', "{$requester} is no longer borrowing {$room} from {$owner} ({$windows})."],
-        };
-
-        return $this->notification(
-            User::query()->where('role', 'vpaa')->get(),
-            $type,
-            $title,
-            $message,
-            $actor,
-            $model,
-            (int) $model->requesting_department_id,
-        );
-    }
-
     /** @return Collection<int, User> */
     private function ownerSecretaries(RoomRequest $model): Collection
     {
@@ -1066,7 +1036,7 @@ class RoomRequestController extends Controller
             'metadata' => [...$this->notificationMetadata($model),
                 'event_id' => (string) Str::uuid(),
                 'audience_roles' => User::withDepartmentOffice($recipients->pluck('role')->unique()->values()->all()),
-                'requires_action' => $type === 'room_request_submitted' && ! $recipients->contains('role', 'vpaa')],
+                'requires_action' => $type === 'room_request_submitted'],
         ];
     }
 

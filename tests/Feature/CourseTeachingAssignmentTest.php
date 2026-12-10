@@ -208,6 +208,7 @@ class CourseTeachingAssignmentTest extends TestCase
     public function test_a_shared_course_records_the_program_that_handed_it_over(): void
     {
         $fixture = $this->fixture();
+        $this->assignInstructor($fixture, Semester::current(), $fixture['gec'], withInstructor: false);
         $fixture['program']->update(['major' => 'Web Development']);
         $sibling = Program::create(['department_id' => $fixture['it']->id, 'code' => 'BSCS', 'name' => 'Computer Science']);
         $givingHead = $this->grantCapabilities(User::factory()->create([
@@ -231,7 +232,7 @@ class CourseTeachingAssignmentTest extends TestCase
 
         $this->assertSame($fixture['program']->id, (int) $fixture['gec']->refresh()->teaching_source_program_id);
         $this->assertSame(
-            'BSIT-Web Development assigned 1 course to BSCS. View Cross-Department.',
+            'BSIT-Web Development assigned 1 course to BSCS. Assign instructors in Cross-Department.',
             DB::table('system_notifications')->where('user_id', $receivingHead->id)->latest('id')->value('message'),
         );
         $this->assertFalse(DB::table('system_notifications')
@@ -268,6 +269,7 @@ class CourseTeachingAssignmentTest extends TestCase
     public function test_a_major_can_be_handed_to_a_sibling_program_and_binds_its_instructors(): void
     {
         $fixture = $this->fixture();
+        $this->assignInstructor($fixture, Semester::current(), $fixture['major'], withInstructor: false);
         $sibling = Program::create([
             'department_id' => $fixture['it']->id,
             'code' => 'BSCS',
@@ -294,7 +296,7 @@ class CourseTeachingAssignmentTest extends TestCase
         // Named by program, not by college.
         $notification = DB::table('system_notifications')->where('user_id', $siblingHead->id)->latest('id')->first();
         $this->assertNotNull($notification);
-        $this->assertSame('BSIT assigned 1 course to BSCS. View Cross-Department.', $notification->message);
+        $this->assertSame('BSIT assigned 1 course to BSCS. Assign instructors in Cross-Department.', $notification->message);
         $this->assertDatabaseMissing('system_notifications', [
             'user_id' => $fixture['itSecretary']->id, 'type' => 'incoming_cross_department_courses',
         ]);

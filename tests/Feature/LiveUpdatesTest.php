@@ -33,6 +33,9 @@ class LiveUpdatesTest extends TestCase
 
     public function test_model_writes_are_coalesced_into_one_broadcast(): void
     {
+        config(['broadcasting.default' => 'null']);
+        app(LiveUpdates::class)->flush();
+        config(['broadcasting.default' => 'pusher']);
         Event::fake([LiveDataChanged::class]);
 
         Designation::create(['name' => 'Dean', 'deload_units' => 6]);

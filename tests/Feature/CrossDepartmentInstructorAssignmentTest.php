@@ -1105,7 +1105,7 @@ class CrossDepartmentInstructorAssignmentTest extends TestCase
 
         $this->actingAs($fixture['casSecretary'])
             ->patchJson("/api/instructor-assignments/{$blocks->first()->id}", ['faculty_id' => $fixture['casInstructor']->id])->assertOk();
-        $this->assertDatabaseHas('system_notifications', ['user_id' => $sourceHead->id, 'type' => 'instructor_assigned']);
+        $this->assertDatabaseMissing('system_notifications', ['user_id' => $sourceHead->id, 'type' => 'instructor_assigned']);
         $this->assertSame(0, $completionNotices()->count());
         $this->assertDatabaseMissing('system_notifications', ['user_id' => $sourceHead->id, 'type' => 'instructor_assignment_completed']);
 

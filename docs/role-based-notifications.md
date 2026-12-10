@@ -2,25 +2,23 @@
 
 `SystemNotificationAudience` owns the event allowlist and department/program scope. Both delivery paths (`notifyRoles` and direct/queued `createForUsers`) enforce it. Unknown event types are denied until explicitly registered.
 
-| Event | Department office and affected Program Heads | Dean of the department | VPAA |
-| --- | --- | --- | --- |
-| Draft edits, program rooms, instructor assignment/release/completion, teaching delegation | Yes | No | No |
-| Submission or resubmission | Status | Review | No |
-| Dean return | Revision/status | Status | No |
-| Dean approval | Status | Status | Final review |
-| VPAA return or final approval | Status | Status | Status |
-| Recall from Dean review | Status | Queue changed | No |
-| Recall from VPAA review | Status | Status | Queue changed |
-| Room schedule reassignment submitted | No | Review | No |
-| Room schedule reassignment approved by Dean | No | No | Final review |
-| Room schedule reassignment final decision | Current department office and the requesting Program Head | Current department Dean after VPAA decision | No extra self-notice |
-| Room disruption | Affected department office and programs | Alert if awaiting Dean review, or already finally approved | Alert if awaiting VPAA review, or already finally approved |
+| Event | Recipients |
+| --- | --- |
+| Schedule or Course Addition submitted or resubmitted | The department Dean |
+| Dean approves a schedule or Course Addition | VPAA for final review |
+| Dean or VPAA returns work, or VPAA gives final approval | The department office and the affected Program Heads |
+| Sections recalled from review | The reviewer whose queue changed |
+| Room schedule reassignment submitted | The department Dean, who makes the final decision |
+| Room schedule reassignment approved or rejected | The department office and the requesting Program Head |
+| Room lending submitted or cancelled | The owning department office |
+| Room lending approved, rejected, or revoked | The requesting department office and the Program Head whose program requested the room |
+| Room disruption | The affected department office and programs, and the relevant review roles for schedules under review or already approved |
+| Teaching handoff ready for staffing, or instructor assignment released | The office or Program Head responsible for staffing the affected classes |
+| Cross-department staffing completed or work returned | The affected offering department office and Program Heads |
 
-Secretary and Director share the department office workflow. Program Heads receive program-specific events only for their assigned program. Department-wide policy changes can reach all Program Heads in that department. The office receives relevant department progress even when a Program Head owns the affected program; this does not grant editing or approval authority.
+Ordinary draft edits, room allocation edits, instructor assignment progress, and schedule generation do not create bell entries. The bell also skips confirmation copies to the actor and routine lending updates to VPAA. Existing records remain in storage, and the same policy filters the feed and unread count.
 
-Cross-department instructor changes inform both the offering department's affected program and the assigned teaching department's responsible program/office. Teaching-department notices identify the delegated course without exposing unrelated progress totals from the offering department.
-
-Room lending retains its separate existing workflow: the owning department office decides requests; the requesting office receives the result; VPAA receives informational lending progress. These VPAA messages do not ask for approval. Program Heads and Deans do not receive room lending notices.
+Secretary and Director share the department office workflow. Program Heads receive notices scoped to their assigned programs. A teaching handoff with no staffable classes stays quiet until approval opens the affected classes for staffing. The recipient must have instructor-assignment access.
 
 ## Authorization and consistency
 
@@ -34,7 +32,7 @@ Room lending retains its separate existing workflow: the owning department offic
 
 ## Existing records and deployment
 
-Run `php artisan migrate` to apply `2026_11_13_120000_backfill_system_notification_audience` and `2026_11_13_121000_add_system_notification_event_id` before running the updated code. They add scope metadata to existing notifications and a nullable event ID with a recipient/event unique key, without deleting history or changing read state. Old role-inappropriate records remain stored but are excluded by backend authorization. Legacy Program Head activity without a recoverable scope is excluded rather than guessed.
+Run `php artisan migrate` to apply `2026_11_13_120000_backfill_system_notification_audience` and `2026_11_13_121000_add_system_notification_event_id` before running the updated code. They add scope metadata to existing notifications and a nullable event ID with a recipient/event unique key, without deleting history or changing read state. Old role-inappropriate records remain stored but are excluded by backend authorization. Legacy Program Head notices require a recoverable program scope.
 
 Deploy the backend and frontend together and restart long-running queue workers with the deployment's normal queue restart procedure. Schedule generation (saved or preview) does not create notifications; older generation notices are hidden from the feed.
 

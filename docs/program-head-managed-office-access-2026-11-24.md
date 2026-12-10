@@ -50,7 +50,7 @@ the office reviews).
   department-level request) only while no program of its department has a Program Head.
 - Only the requesting program's owner may cancel or give back (`can_cancel` in the listing).
 - Lending decisions stay with the owning department's office; grants stay department-wide; the
-  VPAA notifications are unchanged. Approve, reject and revoke notices also reach the requesting
+  Approve, reject and revoke notices reach the requesting
   program's Program Head.
 - The migration keeps the SQLite triggers that guard recorded approval decisions: SQLite rebuilds
   the table to add the foreign key, which would otherwise drop them.

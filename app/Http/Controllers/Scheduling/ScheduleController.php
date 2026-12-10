@@ -293,8 +293,7 @@ class ScheduleController extends Controller
             return $result;
         }
         $schedule = $result;
-        $this->notifyScheduleSaved($request, $schedule, 'created');
-        ApiCache::forgetGroups(['faculty.index', 'initial.data']);
+        ApiCache::forgetGroups(['instructor_assignments.index', 'faculty.index', 'initial.data']);
 
         return response()->json($schedule, 201);
     }
@@ -465,7 +464,6 @@ class ScheduleController extends Controller
         );
 
         $savedSchedules = [];
-        $notificationScheduleIds = [];
         $deletedScheduleIds = [];
         $resolvedConflicts = [];
         $releasedInstructorRows = new \Illuminate\Database\Eloquent\Collection;
@@ -474,8 +472,8 @@ class ScheduleController extends Controller
             $semesterIds = $this->conflictScopeSemesterIds($validated['operations'], array_merge($operationIds, $deleteIds));
             $semesterIds[] = $replaceSemesterId ?? (int) Semester::current()?->id;
             $context = compact('validated', 'deleteIds', 'operationIds', 'replaceSectionIds', 'replaceSemesterId', 'replacementCourses', 'componentRequiredDays', 'providedOperationFields', 'preserveExisting');
-            $this->withScheduleWriteLock($semesterIds, function () use ($request, $context, &$savedSchedules, &$notificationScheduleIds, &$deletedScheduleIds, &$resolvedConflicts, &$releasedInstructorRows): void {
-                DB::transaction(function () use ($request, $context, &$savedSchedules, &$notificationScheduleIds, &$deletedScheduleIds, &$resolvedConflicts, &$releasedInstructorRows): void {
+            $this->withScheduleWriteLock($semesterIds, function () use ($request, $context, &$savedSchedules, &$deletedScheduleIds, &$resolvedConflicts, &$releasedInstructorRows): void {
+                DB::transaction(function () use ($request, $context, &$savedSchedules, &$deletedScheduleIds, &$resolvedConflicts, &$releasedInstructorRows): void {
                     $activeSemesterId = SchedulePlottingSemester::lock($request);
                     [$operations, $existing, $deletedBefore] = $this->prepareBatchWrite($request, $context, $activeSemesterId);
                     $deleteIds = $deletedBefore->modelKeys();
@@ -592,9 +590,6 @@ class ScheduleController extends Controller
                             $schedule = Schedule::create($op);
                         }
                         $savedIds[] = (int) $schedule->id;
-                        if ($schedule->wasRecentlyCreated || $schedule->wasChanged()) {
-                            $notificationScheduleIds[] = (int) $schedule->id;
-                        }
                     }
                     foreach ($projections as $projection) {
                         $this->facultyLoad->markProBonoAssignment($activeSemesterId, $projection);
@@ -687,22 +682,6 @@ class ScheduleController extends Controller
             );
         }
         $classKey = static fn (Schedule $schedule): string => $schedule->section_id.':'.$schedule->course_id;
-
-        foreach (collect($savedSchedules)->whereIn('id', $notificationScheduleIds)->groupBy(fn (Schedule $row): string => $row->department_id.':'.$row->semester_id) as $group) {
-            $first = $group->first();
-            $generated = $preserveExisting || $replaceSectionIds !== [];
-            if (! $generated) {
-                $this->notifications->notifyRoles(
-                    ['secretary', 'program_head'],
-                    'schedule_activity',
-                    'Schedules updated',
-                    $request->user()->name." updated schedules. {$group->count()} meetings saved.",
-                    actor: $request->user(), departmentId: (int) $first->department_id, semesterId: (int) $first->semester_id,
-                    metadata: ['schedule_ids' => $group->pluck('id')->map('intval')->all(), 'schedules_updated' => $group->count(),
-                        'selected_section_ids' => $group->pluck('section_id')->unique()->values()->all()],
-                );
-            }
-        }
 
         return response()->json([
             'message' => 'Batch schedule operation completed successfully.',
@@ -1735,12 +1714,11 @@ class ScheduleController extends Controller
 
         $facultyChanged = $schedule->wasChanged('faculty_id');
         $schedule->refresh()->load(['academicSemester', 'section', 'course', 'faculty', 'room', 'department']);
-        if ($instructorOnly) {
-            if ($facultyChanged) {
-                $this->notifications->notifyInstructorAssignmentProgress($schedule->fresh(), $request->user());
-            }
-        } else {
-            $this->notifyScheduleSaved($request, $schedule, 'updated');
+        if ($instructorOnly && $facultyChanged && $schedule->faculty_id === null) {
+            $this->notifications->notifyInstructorAssignmentsReleased(collect([$schedule]), $request->user());
+        }
+        if (! $instructorOnly && $schedule->wasChanged()) {
+            ApiCache::forgetGroups(['instructor_assignments.index', 'faculty.index', 'initial.data']);
         }
         SchedulingAuditLog::create([
             'user_id' => $request->user()?->id,
@@ -1936,8 +1914,7 @@ class ScheduleController extends Controller
         if ($result instanceof JsonResponse) {
             return $result;
         }
-        $this->notifyScheduleSaved($request, $result, 'deleted');
-        ApiCache::forgetGroups(['faculty.index', 'initial.data']);
+        ApiCache::forgetGroups(['instructor_assignments.index', 'faculty.index', 'initial.data']);
 
         return response()->json([
             'message' => 'Schedule permanently deleted. Schedule History is unchanged.',
@@ -2143,34 +2120,6 @@ class ScheduleController extends Controller
             ->exists();
     }
 
-    private function notifyScheduleSaved(Request $request, Schedule $schedule, string $action): void
-    {
-        if ($action === 'updated' && ! $schedule->wasChanged()) {
-            return;
-        }
-        ApiCache::forgetGroups(['instructor_assignments.index', 'faculty.index', 'initial.data']);
-
-        $actor = $request->user();
-        if (! $actor) {
-            return;
-        }
-
-        $courseCode = $schedule->course?->course_code ?? 'Course';
-        $sectionName = $schedule->section?->section_name ?? 'Section';
-
-        $this->notifications->notifyRoles(
-            ['secretary', 'program_head'],
-            'schedule_activity',
-            'Schedule '.ucfirst($action),
-            "{$actor->name} {$action} schedule for {$courseCode} ({$sectionName}).",
-            $actor,
-            $schedule->department_id,
-            $schedule->semester_id,
-            metadata: ['schedule_id' => $schedule->id, 'program_id' => $schedule->program_id ?? $schedule->section?->program_id,
-                'course_id' => $schedule->course_id, 'section_id' => $schedule->section_id, 'action' => $action],
-        );
-    }
-
     public function batchFaculty(Request $request): JsonResponse
     {
         $validated = $request->validate([
@@ -2325,9 +2274,9 @@ class ScheduleController extends Controller
 
         DB::afterCommit(fn () => ApiCache::forgetGroups(['instructor_assignments.index', 'faculty.index', 'initial.data']));
 
-        foreach ($schedules->filter(fn (Schedule $row): bool => $row->wasChanged('faculty_id'))->groupBy(fn (Schedule $row): string => $row->department_id.':'.$row->semester_id.':'.($row->program_id ?? $row->section?->program_id).':'.($row->faculty_id === null ? 'released' : 'assigned')) as $group) {
-            $this->notifications->notifyInstructorAssignmentProgress($group->first(), $request->user(), $group->pluck('id')->all());
-        }
+        $this->notifications->notifyInstructorAssignmentsReleased(
+            $schedules->filter(fn (Schedule $row): bool => $row->wasChanged('faculty_id')), $request->user(),
+        );
 
         return response()->json([
             'message' => 'Instructor assignments completed successfully.',

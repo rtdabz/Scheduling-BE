@@ -76,21 +76,27 @@ class SystemNotificationAuthorizationTest extends TestCase
     public static function audiences(): array
     {
         return [
-            'draft activity' => ['schedule_activity', [], ['secretary', 'program_head']],
+            'draft activity' => ['schedule_activity', [], []],
             'schedule generation is excluded' => ['schedule_generated', [], []],
-            'instructor' => ['instructor_assigned', [], ['secretary', 'program_head']],
-            'instructors complete' => ['instructor_assignment_completed', [], ['secretary', 'program_head']],
+            'instructor progress' => ['instructor_assigned', [], []],
+            'local instructor completion' => ['instructor_assignment_completed', [], []],
             'department-only delegation' => ['incoming_cross_department_courses', ['teaching_program_id' => null], ['secretary']],
             'program delegation' => ['incoming_cross_department_course', [], ['program_head']],
-            'submission' => ['schedule_submitted', [], ['secretary', 'program_head', 'dean']],
-            'dean return' => ['schedule_returned_by_dean', [], ['secretary', 'program_head', 'dean']],
-            'dean approval' => ['schedule_approved_by_dean', [], ['secretary', 'program_head', 'dean', 'vpaa']],
-            'final approval' => ['schedule_approved_by_vpaa', [], ['secretary', 'program_head', 'dean', 'vpaa']],
-            'final return' => ['schedule_returned_by_vpaa', [], ['secretary', 'program_head', 'dean', 'vpaa']],
-            'recall from dean' => ['schedule_withdrawn', ['withdrawal_stage' => 'dean_review'], ['secretary', 'program_head', 'dean']],
-            'recall from vpaa' => ['schedule_withdrawn', ['withdrawal_stage' => 'vpaa_review'], ['secretary', 'program_head', 'dean', 'vpaa']],
+            'handoff waiting for approval' => ['incoming_cross_department_course', ['awaiting_vpaa_approval' => true], []],
+            'submission' => ['schedule_submitted', [], ['dean']],
+            'dean return' => ['schedule_returned_by_dean', [], ['secretary', 'program_head']],
+            'dean approval' => ['schedule_approved_by_dean', [], ['vpaa']],
+            'final approval' => ['schedule_approved_by_vpaa', [], ['secretary', 'program_head']],
+            'final return' => ['schedule_returned_by_vpaa', [], ['secretary', 'program_head']],
+            'recall from dean' => ['schedule_withdrawn', ['withdrawal_stage' => 'dean_review'], ['dean']],
+            'recall from vpaa' => ['schedule_withdrawn', ['withdrawal_stage' => 'vpaa_review'], ['vpaa']],
             'transfer dean action' => ['room_transfer_submitted', [], ['dean']],
-            'transfer final action' => ['room_transfer_dean_approved', [], ['vpaa']],
+            'transfer decision' => ['room_transfer_approved', [], ['secretary', 'program_head']],
+            'course addition submission' => ['schedule_amendment_submitted', [], ['dean']],
+            'course addition final review' => ['schedule_amendment_pending_vpaa', [], ['vpaa']],
+            'course addition approved' => ['schedule_amendment_approved', [], ['secretary', 'program_head']],
+            'course addition Dean rejection' => ['schedule_amendment_rejected_by_dean', [], ['secretary', 'program_head']],
+            'course addition VPAA rejection' => ['schedule_amendment_rejected_by_vpaa', [], ['secretary', 'program_head']],
             'dean escalation' => ['schedule_attention_required', ['approval_stage' => 'dean'], ['dean']],
             'vpaa escalation' => ['schedule_attention_required', ['approval_stage' => 'vpaa'], ['vpaa']],
             'approved schedule escalation' => ['schedule_attention_required', ['approval_stage' => 'approved'], ['dean', 'vpaa']],
@@ -168,13 +174,15 @@ class SystemNotificationAuthorizationTest extends TestCase
         $wrongRole = SystemNotification::create(['user_id' => $user->id, 'department_id' => $this->department->id, 'type' => 'instructor_assigned', 'title' => 'Old noise', 'message' => 'Private']);
         $wrongDepartment = SystemNotification::create(['user_id' => $user->id, 'department_id' => $this->foreignDepartment->id, 'type' => 'schedule_submitted', 'title' => 'Foreign', 'message' => 'Private']);
         $foreign = SystemNotification::create(['user_id' => $this->users['foreign_dean']->id, 'department_id' => $this->foreignDepartment->id, 'type' => 'schedule_submitted', 'title' => 'Foreign', 'message' => 'Private']);
+        $own = SystemNotification::create(['user_id' => $user->id, 'actor_id' => $user->id, 'department_id' => $this->department->id,
+            'type' => 'schedule_submitted', 'title' => 'Confirmation', 'message' => 'You submitted a schedule.']);
         $this->actingAs($user)->getJson('/api/notifications?limit=1')->assertOk()->assertJsonCount(1, 'data')->assertJsonPath('data.0.id', $visible->id)->assertJsonPath('unread_count', 1);
-        foreach ([$wrongRole, $wrongDepartment, $foreign] as $notice) {
+        foreach ([$wrongRole, $wrongDepartment, $foreign, $own] as $notice) {
             $this->patchJson("/api/notifications/{$notice->id}/read")->assertForbidden();
         }
         $this->patchJson('/api/notifications/read-all')->assertOk();
         $this->assertNotNull($visible->fresh()->read_at);
-        foreach ([$wrongRole, $wrongDepartment, $foreign] as $notice) {
+        foreach ([$wrongRole, $wrongDepartment, $foreign, $own] as $notice) {
             $this->assertNull($notice->fresh()->read_at);
         }
         $this->getJson('/api/notifications')->assertJsonPath('unread_count', 0);
@@ -183,7 +191,7 @@ class SystemNotificationAuthorizationTest extends TestCase
     public function test_role_department_and_program_changes_revoke_old_notifications(): void
     {
         $service = app(SystemNotificationService::class);
-        $service->notifyRoles(['secretary', 'program_head'], 'schedule_activity', 'Saved', 'Saved', departmentId: $this->department->id, metadata: ['program_id' => $this->program->id]);
+        $service->notifyRoles(['secretary', 'program_head'], 'schedule_approved_by_vpaa', 'Approved', 'Approved', departmentId: $this->department->id, metadata: ['program_id' => $this->program->id]);
         $head = $this->users['program_head'];
         $notice = SystemNotification::where('user_id', $head->id)->firstOrFail();
         $this->users['other_head']->update(['is_active' => false]);
@@ -211,7 +219,7 @@ class SystemNotificationAuthorizationTest extends TestCase
     public function test_equivalent_office_role_changes_keep_relevant_history_but_promotion_revokes_old_audience(): void
     {
         $office = $this->users['secretary'];
-        app(SystemNotificationService::class)->notifyRoles(['secretary'], 'schedule_submitted', 'Submitted', 'Ready', departmentId: $this->department->id);
+        app(SystemNotificationService::class)->notifyRoles(['secretary'], 'schedule_approved_by_vpaa', 'Approved', 'Ready', departmentId: $this->department->id);
         $office->update(['role' => 'director']);
         $this->actingAs($office)->getJson('/api/notifications')->assertOk()->assertJsonCount(1, 'data')->assertJsonPath('unread_count', 1);
         $this->users['dean']->update(['is_active' => false]);
@@ -263,8 +271,8 @@ class SystemNotificationAuthorizationTest extends TestCase
     public function test_legacy_program_scopes_are_backfilled_without_deleting_history(): void
     {
         foreach (['program_head', 'other_head'] as $key) {
-            SystemNotification::create(['user_id' => $this->users[$key]->id, 'department_id' => $this->department->id, 'type' => 'schedule_submitted',
-                'title' => 'Submitted', 'message' => 'Ready', 'metadata' => ['selected_section_ids' => [$this->section->id]]]);
+            SystemNotification::create(['user_id' => $this->users[$key]->id, 'department_id' => $this->department->id, 'type' => 'schedule_approved_by_vpaa',
+                'title' => 'Approved', 'message' => 'Ready', 'metadata' => ['selected_section_ids' => [$this->section->id]]]);
         }
         (require database_path('migrations/2026_11_13_120000_backfill_system_notification_audience.php'))->up();
         $this->assertDatabaseCount('system_notifications', 2);
@@ -289,9 +297,9 @@ class SystemNotificationAuthorizationTest extends TestCase
         $submission->sections()->attach($this->section->id, ['state' => 'included']);
         $submission->sections()->attach($otherSection->id, ['state' => 'withdrawn']);
         app(SystemNotificationService::class)->notifyRoles(['secretary', 'program_head', 'dean', 'vpaa'],
-            'schedule_approved_by_dean', 'Approved', 'Remaining sections approved', departmentId: $this->department->id,
+            'schedule_approved_by_vpaa', 'Approved', 'Remaining sections approved', departmentId: $this->department->id,
             metadata: ['schedule_submission_id' => $submission->id]);
-        $this->assertRecipients('schedule_approved_by_dean', ['secretary', 'program_head', 'dean', 'vpaa']);
+        $this->assertRecipients('schedule_approved_by_vpaa', ['secretary', 'program_head']);
     }
 
     public function test_a_delayed_room_request_job_drops_an_obsolete_approval_request(): void
@@ -324,26 +332,26 @@ class SystemNotificationAuthorizationTest extends TestCase
         $scheduler = $this->users['program_head'];
         $base = "/api/departments/{$this->department->id}";
         $submissionId = $this->actingAs($scheduler)->postJson("{$base}/submit-schedules")->assertOk()->json('schedule_submission_id');
-        $this->assertRecipients('schedule_submitted', ['secretary', 'program_head', 'dean']);
+        $this->assertRecipients('schedule_submitted', ['dean']);
         $this->actingAs($this->users['dean'])->postJson("{$base}/return-by-dean", $this->scheduleReviewPayload($submissionId, 'dean') + ['rejection_reason' => 'Move the class'])->assertOk();
         $this->artisan('queue:work database --once')->assertSuccessful();
-        $this->assertRecipients('schedule_returned_by_dean', ['secretary', 'program_head', 'dean']);
+        $this->assertRecipients('schedule_returned_by_dean', ['secretary', 'program_head']);
         $this->actingAs($scheduler)->patchJson("/api/schedules/{$this->schedule->id}", ['day' => 'Tuesday'])->assertOk();
         $submissionId = $this->actingAs($scheduler)->postJson("{$base}/submit-schedules")->assertOk()->json('schedule_submission_id');
         $this->assertSame(2, SystemNotification::where('user_id', $this->users['dean']->id)->where('type', 'schedule_submitted')->count());
         $this->actingAs($this->users['dean'])->postJson("{$base}/approve-by-dean", $this->scheduleReviewPayload($submissionId, 'dean'))->assertOk();
         $this->artisan('queue:work database --once')->assertSuccessful();
-        $this->assertRecipients('schedule_approved_by_dean', ['secretary', 'program_head', 'dean', 'vpaa']);
+        $this->assertRecipients('schedule_approved_by_dean', ['vpaa']);
         $this->actingAs($this->users['vpaa'])->postJson("{$base}/return-by-vpaa", $this->scheduleReviewPayload($submissionId, 'vpaa') + ['rejection_reason' => 'Move again'])->assertOk();
         $this->artisan('queue:work database --once')->assertSuccessful();
-        $this->assertRecipients('schedule_returned_by_vpaa', ['secretary', 'program_head', 'dean', 'vpaa']);
+        $this->assertRecipients('schedule_returned_by_vpaa', ['secretary', 'program_head']);
         $this->actingAs($scheduler)->patchJson("/api/schedules/{$this->schedule->id}", ['day' => 'Wednesday'])->assertOk();
         $submissionId = $this->actingAs($scheduler)->postJson("{$base}/submit-schedules")->assertOk()->json('schedule_submission_id');
         $this->actingAs($this->users['dean'])->postJson("{$base}/approve-by-dean", $this->scheduleReviewPayload($submissionId, 'dean'))->assertOk();
         $this->actingAs($this->users['vpaa'])->postJson("{$base}/approve-by-vpaa", $this->scheduleReviewPayload($submissionId, 'vpaa'))->assertOk();
         $this->artisan('queue:work database --once')->assertSuccessful();
         $this->artisan('queue:work database --once')->assertSuccessful();
-        $this->assertRecipients('schedule_approved_by_vpaa', ['secretary', 'program_head', 'dean', 'vpaa']);
+        $this->assertRecipients('schedule_approved_by_vpaa', ['secretary', 'program_head']);
     }
 
     public static function officeRoles(): array
@@ -351,38 +359,33 @@ class SystemNotificationAuthorizationTest extends TestCase
         return [['secretary'], ['director']];
     }
 
-    public function test_program_room_changes_notify_only_affected_programs_and_no_op_updates_are_quiet(): void
+    public function test_program_room_and_draft_schedule_changes_are_quiet(): void
     {
-        $third = Program::create(['department_id' => $this->department->id, 'code' => 'THIRD', 'name' => 'Third']);
-        $thirdHead = User::factory()->create(['role' => 'program_head', 'department_id' => $this->department->id, 'program_id' => $third->id]);
         $this->room->forceFill(['home_program_id' => $this->program->id])->save();
-        $payload = ['assignments' => [['room_id' => $this->room->id, 'program_id' => $this->otherProgram->id]]];
-        $this->actingAs($this->users['secretary'])->putJson('/api/program-rooms', $payload)->assertOk();
-        $this->assertRecipients('program_rooms_updated', ['secretary', 'program_head', 'other_head']);
-        $this->assertSame(0, SystemNotification::where('user_id', $thirdHead->id)->count());
-        $this->putJson('/api/program-rooms', $payload)->assertOk();
-        $this->assertDatabaseCount('system_notifications', 3);
-    }
-
-    public function test_no_op_schedule_updates_are_quiet_and_distinct_rapid_edits_are_preserved(): void
-    {
+        $this->actingAs($this->users['secretary'])->putJson('/api/program-rooms', [
+            'assignments' => [['room_id' => $this->room->id, 'program_id' => $this->otherProgram->id]],
+        ])->assertOk();
+        $this->assertSame($this->otherProgram->id, $this->room->fresh()->home_program_id);
         $url = "/api/schedules/{$this->schedule->id}";
         $this->actingAs($this->users['program_head'])->patchJson($url, ['day' => 'Tuesday'])->assertOk();
-        $this->assertSame(2, SystemNotification::where('type', 'schedule_activity')->count());
         $this->patchJson($url, ['day' => 'Tuesday'])->assertOk();
-        $this->assertSame(2, SystemNotification::where('type', 'schedule_activity')->count());
         $this->patchJson($url, ['day' => 'Wednesday'])->assertOk();
-        $this->assertSame(4, SystemNotification::where('type', 'schedule_activity')->count());
+        $this->assertSame('Wednesday', $this->schedule->fresh()->day);
+        $this->assertDatabaseCount('system_notifications', 0);
     }
 
-    public function test_cross_department_instructor_updates_reach_only_the_responsible_programs_in_both_departments(): void
+    public function test_an_instructor_release_notifies_the_staffing_program_without_echoing_to_the_actor(): void
     {
         $target = Program::create(['department_id' => $this->foreignDepartment->id, 'code' => 'TEACH', 'name' => 'Teaching']);
-        $this->users['teaching_head'] = User::factory()->create(['role' => 'program_head', 'department_id' => $this->foreignDepartment->id, 'program_id' => $target->id]);
+        $this->users['teaching_head'] = $this->grantCapabilities(User::factory()->create([
+            'role' => 'program_head', 'department_id' => $this->foreignDepartment->id, 'program_id' => $target->id,
+        ]), ['schedule.view', 'schedule.assign_instructor']);
         $this->schedule->course->update(['teaching_department_id' => $this->foreignDepartment->id, 'teaching_program_id' => $target->id]);
-        app(SystemNotificationService::class)->notifyInstructorAssignmentProgress($this->schedule, $this->users['foreign_director']);
-        $this->assertRecipients('instructor_assignment_released', ['secretary', 'program_head', 'foreign_director', 'teaching_head']);
-        $this->actingAs($this->users['teaching_head'])->getJson('/api/notifications')->assertJsonCount(1, 'data')->assertJsonPath('unread_count', 1);
+        $this->schedule->update(['status' => 'faculty_assignment']);
+        app(SystemNotificationService::class)->notifyInstructorAssignmentsReleased(collect([$this->schedule]), $this->users['foreign_director']);
+        $this->assertRecipients('instructor_assignment_released', ['teaching_head']);
+        $this->actingAs($this->users['teaching_head'])->getJson('/api/notifications')->assertJsonCount(1, 'data')->assertJsonPath('unread_count', 1)
+            ->assertJsonPath('data.0.metadata.source_department_id', $this->department->id);
     }
 
     public function test_saved_generation_and_conditional_approval_badges_follow_the_workflow(): void

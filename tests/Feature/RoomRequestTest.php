@@ -79,10 +79,7 @@ class RoomRequestTest extends TestCase
             ->where('user_id', $f['ownerSecretary']->id)
             ->where('type', 'room_request_submitted')
             ->exists());
-        $this->assertTrue(SystemNotification::query()
-            ->where('user_id', $f['vpaa']->id)
-            ->where('type', 'room_request_submitted')
-            ->exists(), 'The VPAA was not told about the request.');
+        $this->assertDatabaseMissing('system_notifications', ['user_id' => $f['vpaa']->id, 'type' => 'room_request_submitted']);
     }
 
     /** A Program Head requests rooms for their own program only; the owning department's office decides. */
@@ -103,7 +100,7 @@ class RoomRequestTest extends TestCase
             ->assertJsonPath('data.requesting_program.code', 'BSIT')
             ->json('data.id');
         $this->assertTrue(SystemNotification::query()->where('user_id', $f['ownerSecretary']->id)->where('type', 'room_request_submitted')->exists());
-        $this->assertTrue(SystemNotification::query()->where('user_id', $f['vpaa']->id)->where('type', 'room_request_submitted')->exists());
+        $this->assertDatabaseMissing('system_notifications', ['user_id' => $f['vpaa']->id, 'type' => 'room_request_submitted']);
 
         // The office sees the request but does not act for the Program Head's program.
         $this->actingAs($f['secretary'])->getJson('/api/room-requests')->assertOk()->assertJsonPath('0.can_cancel', false);
@@ -212,20 +209,15 @@ class RoomRequestTest extends TestCase
         $this->assertSame('pending', RoomRequest::find($id)->status);
     }
 
-    public function test_approval_notifies_the_vpaa_that_the_room_is_borrowed(): void
+    public function test_approval_notifies_the_requester_without_copying_vpaa(): void
     {
         $f = $this->fixture();
         $this->approvedGrant($f);
 
-        $notice = SystemNotification::query()
-            ->where('user_id', $f['vpaa']->id)
-            ->where('type', 'room_request_borrowed')
-            ->first();
-        $this->assertNotNull($notice, 'The VPAA was not told about the borrowing.');
-        $this->assertStringContainsString('CIT is borrowing RM-1 from CAS', $notice->message);
+        $this->assertDatabaseHas('system_notifications', ['user_id' => $f['secretary']->id, 'type' => 'room_request_approved']);
+        $this->assertDatabaseMissing('system_notifications', ['user_id' => $f['vpaa']->id]);
     }
 
-    /** The VPAA is only told about borrowing; it cannot take part in it. */
     public function test_the_vpaa_takes_no_part_in_room_requests(): void
     {
         $f = $this->fixture();
@@ -410,10 +402,7 @@ class RoomRequestTest extends TestCase
             ->assertJsonPath('schedules.0.temporarily_online', true)
             ->assertJsonPath('schedules.0.needs_attention', true)
             ->assertJsonPath('schedules.0.original_room', 'RM-1');
-        $this->assertTrue(SystemNotification::query()
-            ->where('user_id', $f['vpaa']->id)
-            ->where('type', 'room_request_returned')
-            ->exists());
+        $this->assertDatabaseMissing('system_notifications', ['user_id' => $f['vpaa']->id, 'type' => 'room_request_returned']);
         $this->assertStringContainsString('Online', (string) SystemNotification::query()
             ->where('user_id', $f['secretary']->id)
             ->where('type', 'room_request_revoked')
@@ -1020,28 +1009,25 @@ class RoomRequestTest extends TestCase
         $this->assertGreaterThan(1, $job->tries);
         $recipients = collect($job->deliveries)->pluck('user_ids')->flatten()->all();
         $this->assertContains((int) $f['ownerSecretary']->id, $recipients);
-        $this->assertContains((int) $f['vpaa']->id, $recipients);
+        $this->assertSame([(int) $f['ownerSecretary']->id], $recipients);
 
         $real = app(SystemNotificationService::class);
-        $calls = 0;
         $flaky = \Mockery::mock(SystemNotificationService::class);
-        $flaky->shouldReceive('createForUsers')->andReturnUsing(function (...$args) use ($real, &$calls): void {
-            if (++$calls === 2) {
-                throw new \RuntimeException('second delivery failed');
-            }
+        $flaky->shouldReceive('createForUsers')->andReturnUsing(function (...$args) use ($real): void {
             $real->createForUsers(...$args);
+            throw new \RuntimeException('delivery attempt failed');
         });
         try {
             $job->handle($flaky);
             $this->fail('The flaky delivery did not fail.');
         } catch (\RuntimeException $exception) {
-            $this->assertSame('second delivery failed', $exception->getMessage());
+            $this->assertSame('delivery attempt failed', $exception->getMessage());
         }
         $this->assertDatabaseCount('system_notifications', 0);
 
         $job->handle($real);
         $this->assertSame(1, SystemNotification::where('user_id', $f['ownerSecretary']->id)->where('type', 'room_request_submitted')->count());
-        $this->assertSame(1, SystemNotification::where('user_id', $f['vpaa']->id)->where('type', 'room_request_submitted')->count());
+        $this->assertDatabaseMissing('system_notifications', ['user_id' => $f['vpaa']->id, 'type' => 'room_request_submitted']);
     }
 
     // RR-06: an explicit semester scopes lists and occupancy.

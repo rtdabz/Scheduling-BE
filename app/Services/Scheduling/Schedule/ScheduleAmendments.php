@@ -223,6 +223,7 @@ final class ScheduleAmendments
                 $change['signatories'] = $this->signatories->stamp($amendment, $final ? ['recommended', 'approved'] : ['reviewed'], $actor, $final, $now);
 
                 if ($final) {
+                    $previouslyReady = $this->notifications->staffableTeachingHandoffs((int) $amendment->department_id, (int) $amendment->semester_id);
                     $published = collect($rows)->map(function (array $row) use ($amendment): Schedule {
                         $schedule = new Schedule([...$row, 'status' => 'faculty_assignment']);
                         $schedule->schedule_amendment_id = $amendment->id;
@@ -237,6 +238,7 @@ final class ScheduleAmendments
                         app(ScheduleDescriptors::class)->for($published),
                         signatories: $change['signatories']);
                     $change['history_version_id'] = $version->id;
+                    $this->notifications->queueReadyTeachingHandoffs($amendment->department, (int) $amendment->semester_id, $actor, $previouslyReady);
                     DB::afterCommit(fn () => ApiCache::forgetGroups(['initial.data', 'faculty.index', 'instructor_assignments.index']));
                 }
             }
@@ -550,10 +552,11 @@ final class ScheduleAmendments
 
     private function recordDecision(ScheduleAmendment $amendment, User $actor, string $action, array $roles): void
     {
+        $proposals = $amendment->proposals();
         $metadata = [
             ...$this->approvalReferences($amendment),
             'section_id' => $amendment->section_id,
-            'program_ids' => array_values(array_filter([$amendment->section->program_id])),
+            'program_ids' => $proposals->pluck('section.program_id')->filter()->unique()->values()->all(),
             'decision_notes' => $amendment->decision_notes,
         ];
         SchedulingAuditLog::create([
@@ -567,12 +570,12 @@ final class ScheduleAmendments
             'created_at' => now(),
         ]);
         $title = match ($amendment->status) {
-            'pending_dean' => 'Schedule Addition submitted to Dean',
-            'pending_vpaa' => 'Schedule Addition forwarded to VPAA',
-            'approved' => 'Schedule Addition approved',
-            default => 'Schedule Addition returned',
+            'pending_dean' => 'Course Addition ready for Dean review',
+            'pending_vpaa' => 'Course Addition ready for VPAA review',
+            'approved' => 'Course Addition approved',
+            default => 'Course Addition returned',
         };
-        $sectionNames = $amendment->proposals()->map(fn ($proposal) => $proposal->section->section_name)->implode(', ');
+        $sectionNames = $proposals->pluck('section.section_name')->implode(', ');
         $this->notifications->queueDecisionNotice($roles, $action, $title,
             sprintf('Course Addition for %s covers %s.', $amendment->course_snapshot['course_code'], $sectionNames),
             $actor, (int) $amendment->department_id, (int) $amendment->semester_id, $amendment->decision_notes, $metadata);

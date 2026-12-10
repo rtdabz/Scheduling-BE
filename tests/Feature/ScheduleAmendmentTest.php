@@ -12,6 +12,7 @@ use App\Models\Schedule;
 use App\Models\ScheduleAmendment;
 use App\Models\ScheduleHistoryVersion;
 use App\Models\ScheduleSubmission;
+use App\Models\SystemNotification;
 use App\Models\Sections;
 use App\Models\Semester;
 use App\Models\User;
@@ -54,6 +55,7 @@ class ScheduleAmendmentTest extends TestCase
     {
         $f = $this->fixture();
         $original = $this->approveOriginal($f);
+        $this->artisan('queue:work database --stop-when-empty --memory=512')->assertSuccessful();
         $old = $f['meeting']->fresh()->getAttributes();
         $approval = $original->fresh()->getAttributes();
         $originalHistory = ScheduleHistoryVersion::query()->where('action', 'schedule_approved_by_vpaa')->sole();
@@ -68,6 +70,7 @@ class ScheduleAmendmentTest extends TestCase
         $id = $this->postJson($url, $this->proposal($f))->assertCreated()
             ->assertJsonPath('original_submission_id', $original->id)->json('id');
         $this->postJson($url, $this->proposal($f))->assertConflict();
+        $this->assertAmendmentNotice('submitted', $f['dean'], $id);
         $this->assertDatabaseCount('schedules', 1);
         $this->postJson("/api/schedule-amendments/{$id}/dean", ['decision' => 'approve'])->assertForbidden();
         $packageUrl = "/api/schedule-amendments/{$id}/review-package";
@@ -98,6 +101,7 @@ class ScheduleAmendmentTest extends TestCase
         $this->assertIsString($deanToken);
         $this->postJson("/api/schedule-amendments/{$id}/dean", ['decision' => 'approve', 'review_token' => $deanToken])->assertOk()
             ->assertJsonPath('status', 'pending_vpaa');
+        $this->assertAmendmentNotice('pending_vpaa', $f['vpaa'], $id);
         $this->assertDatabaseCount('schedules', 1);
         $this->getJson('/api/schedules/pending-department-count')->assertOk()->assertJsonPath('count', 0);
 
@@ -110,6 +114,7 @@ class ScheduleAmendmentTest extends TestCase
             ->assertConflict()->assertJsonPath('error_code', 'submission_stage_changed');
         $decision = $this->postJson("/api/schedule-amendments/{$id}/vpaa", ['decision' => 'approve', 'review_token' => $vpaaToken])
             ->assertOk()->assertJsonPath('status', 'approved');
+        $this->assertAmendmentNotice('approved', $f['secretary'], $id);
         $this->getJson($packageUrl)->assertOk()->assertJsonPath('data.review_token', null);
         $this->getJson('/api/schedules/pending-department-count')->assertOk()->assertJsonPath('count', 0);
         $this->postJson("/api/schedule-amendments/{$id}/vpaa", ['decision' => 'approve'])->assertConflict();
@@ -609,6 +614,15 @@ class ScheduleAmendmentTest extends TestCase
         $this->patchJson($draft, $period)->assertNotFound();
         $this->postJson("{$draft}/confirm", $period)->assertNotFound();
         $this->deleteJson($draft)->assertNotFound();
+    }
+
+    private function assertAmendmentNotice(string $action, User $recipient, int $id): void
+    {
+        $this->artisan('queue:work database --once')->assertSuccessful();
+        $notice = SystemNotification::query()->where('type', 'schedule_amendment_'.$action)->sole();
+        $this->assertSame($recipient->id, $notice->user_id);
+        $this->assertSame($id, $notice->metadata['schedule_amendment_id']);
+        $this->assertTrue(SystemNotification::query()->visibleTo($recipient)->whereKey($notice->id)->exists());
     }
 
     private function fixture(): array

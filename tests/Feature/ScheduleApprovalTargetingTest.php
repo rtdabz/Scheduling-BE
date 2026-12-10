@@ -57,6 +57,7 @@ class ScheduleApprovalTargetingTest extends TestCase
     {
         [$department, $semester, $room, $course, $section] = $this->fixture();
         $vpaa = User::factory()->create(['role' => 'vpaa']);
+        $secretary = User::factory()->create(['role' => 'secretary', 'department_id' => $department->id]);
         $schedule = $this->schedule($department, $semester, $room, $course, $section, ['status' => 'approved_by_dean']);
         $submission = $this->submission($department, $semester, [$section], 'pending_vpaa');
         $failDelivery = true;
@@ -84,7 +85,7 @@ class ScheduleApprovalTargetingTest extends TestCase
 
         $failDelivery = false;
         $this->artisan('queue:work database --once')->assertSuccessful();
-        $this->assertDatabaseHas('system_notifications', ['type' => 'schedule_approved_by_vpaa', 'user_id' => $vpaa->id]);
+        $this->assertDatabaseHas('system_notifications', ['type' => 'schedule_approved_by_vpaa', 'user_id' => $secretary->id]);
         $this->assertDatabaseCount('jobs', 0);
         $this->assertSame(1, SystemNotification::where('type', 'schedule_approved_by_vpaa')->count());
     }

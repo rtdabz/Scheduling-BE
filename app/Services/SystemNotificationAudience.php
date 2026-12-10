@@ -16,11 +16,9 @@ class SystemNotificationAudience
     private const DEPARTMENT = ['secretary', 'director', 'program_head'];
     private const INCOMING_HANDOFFS = ['incoming_cross_department_course', 'incoming_cross_department_courses'];
 
-    private const DEPARTMENT_REVIEW = [...self::DEPARTMENT, 'dean'];
+    private const STAFFING_TASKS = [...self::INCOMING_HANDOFFS, 'instructor_assignment_released'];
 
-    private const FINAL_REVIEW = [...self::DEPARTMENT_REVIEW, 'vpaa'];
-
-    private const ROOM_LENDING = ['secretary', 'director', 'vpaa'];
+    private const ROOM_LENDING = ['secretary', 'director'];
 
     // Outcomes also reach the Program Head whose program sent the request (scoped by `program_ids`).
     private const ROOM_LENDING_OUTCOME = [...self::ROOM_LENDING, 'program_head'];
@@ -29,11 +27,7 @@ class SystemNotificationAudience
     // events (submissions, approvals, returns, assignments), not generator runs.
     // Unregistered types fail closed, which also hides older generation notices.
     private const ROLES = [
-        'schedule_activity' => self::DEPARTMENT,
-        'program_rooms_updated' => self::DEPARTMENT,
-        'instructor_assigned' => self::DEPARTMENT,
         'instructor_assignment_released' => self::DEPARTMENT,
-        'instructor_assignment_completed' => self::DEPARTMENT,
         'incoming_cross_department_course' => self::DEPARTMENT,
         'incoming_cross_department_courses' => self::DEPARTMENT,
         'cross_department_instructor_assignments_completed' => self::DEPARTMENT,
@@ -42,23 +36,25 @@ class SystemNotificationAudience
         'room_recovery' => self::DEPARTMENT,
         'room_recovery_applied' => self::DEPARTMENT,
         'schedule_attention_required' => ['dean', 'vpaa'],
-        'schedule_submitted' => self::DEPARTMENT_REVIEW,
-        'schedule_returned_by_dean' => self::DEPARTMENT_REVIEW,
-        'schedule_approved_by_dean' => self::FINAL_REVIEW,
-        'schedule_approved_by_vpaa' => self::FINAL_REVIEW,
-        'schedule_returned_by_vpaa' => self::FINAL_REVIEW,
-        'schedule_withdrawn' => self::FINAL_REVIEW,
+        'schedule_submitted' => ['dean'],
+        'schedule_amendment_submitted' => ['dean'],
+        'schedule_amendment_pending_vpaa' => ['vpaa'],
+        'schedule_amendment_approved' => self::DEPARTMENT,
+        'schedule_amendment_rejected_by_dean' => self::DEPARTMENT,
+        'schedule_amendment_rejected_by_vpaa' => self::DEPARTMENT,
+        'schedule_returned_by_dean' => self::DEPARTMENT,
+        'schedule_approved_by_dean' => ['vpaa'],
+        'schedule_approved_by_vpaa' => self::DEPARTMENT,
+        'schedule_returned_by_vpaa' => self::DEPARTMENT,
+        'schedule_withdrawn' => ['dean', 'vpaa'],
         'room_transfer_submitted' => ['dean'],
-        'room_transfer_approved' => self::DEPARTMENT_REVIEW,
-        'room_transfer_rejected' => self::DEPARTMENT_REVIEW,
-        // The owner decides room lending; VPAA receives informational progress notices.
+        'room_transfer_approved' => self::DEPARTMENT,
+        'room_transfer_rejected' => self::DEPARTMENT,
         'room_request_submitted' => self::ROOM_LENDING,
         'room_request_approved' => self::ROOM_LENDING_OUTCOME,
         'room_request_rejected' => self::ROOM_LENDING_OUTCOME,
         'room_request_cancelled' => self::ROOM_LENDING,
         'room_request_revoked' => self::ROOM_LENDING_OUTCOME,
-        'room_request_borrowed' => self::ROOM_LENDING,
-        'room_request_returned' => self::ROOM_LENDING,
     ];
 
     public static function rolesFor(string $type): array
@@ -74,20 +70,18 @@ class SystemNotificationAudience
         if (isset($metadata['audience_roles']) && ! in_array($user->role, $metadata['audience_roles'], true)) {
             return false;
         }
-        if ($user->role === 'vpaa' && str_starts_with($type, 'room_request_') && ($metadata['requires_action'] ?? false)) {
-            return false;
-        }
         if ($user->role !== 'vpaa' && ($departmentId === null || (int) $user->department_id !== $departmentId)) {
             return false;
         }
-        if ($user->role === 'vpaa' && $type === 'schedule_withdrawn' && ($metadata['withdrawal_stage'] ?? null) !== 'vpaa_review') {
+        if ($type === 'schedule_withdrawn' && ($metadata['withdrawal_stage'] ?? null) !== $user->role.'_review') {
             return false;
         }
         if ($type === 'schedule_attention_required' && ! in_array($metadata['approval_stage'] ?? null, [$user->role, 'approved'], true)) {
             return false;
         }
-        if (in_array($type, self::INCOMING_HANDOFFS, true)) {
-            return self::canStaffHandoff($user, $metadata['program_ids'] ?? null);
+        if (in_array($type, self::STAFFING_TASKS, true)) {
+            return ! ($metadata['awaiting_vpaa_approval'] ?? false)
+                && self::canStaffHandoff($user, $metadata['program_ids'] ?? null);
         }
         if ($user->role === 'program_head') {
             return $user->program_id !== null
@@ -100,7 +94,8 @@ class SystemNotificationAudience
 
     public static function scope(Builder $query, User $user): Builder
     {
-        $query->where('user_id', $user->id);
+        $query->where('user_id', $user->id)
+            ->where(fn ($sender) => $sender->whereNull('actor_id')->orWhere('actor_id', '!=', $user->id));
         if (! $user->is_active) {
             return $query->whereRaw('1 = 0');
         }
@@ -116,12 +111,9 @@ class SystemNotificationAudience
                 return $query->whereRaw('1 = 0');
             }
             $query->where('department_id', $user->department_id);
-        } else {
-            $query->where(fn ($stage) => $stage->where('type', '!=', 'schedule_withdrawn')
-                ->orWhere('metadata->withdrawal_stage', 'vpaa_review'));
-            $query->where(fn ($action) => $action->where('type', 'not like', 'room_request_%')
-                ->orWhereNull('metadata->requires_action')->orWhere('metadata->requires_action', false));
         }
+        $query->where(fn ($stage) => $stage->where('type', '!=', 'schedule_withdrawn')
+            ->orWhere('metadata->withdrawal_stage', $user->role.'_review'));
         if ($user->role === 'program_head') {
             if ($user->program_id === null || ! $user->program()->where('department_id', $user->department_id)->exists()) {
                 return $query->whereRaw('1 = 0');
@@ -132,7 +124,7 @@ class SystemNotificationAudience
                     ->orWhere(fn ($wide) => $wide->whereNull('metadata->program_ids')->where('metadata->department_wide', true)));
         }
 
-        return in_array($user->role, self::DEPARTMENT, true) ? self::scopeIncomingHandoffs($query, $user) : $query;
+        return in_array($user->role, self::DEPARTMENT, true) ? self::scopeStaffingTasks($query, $user) : $query;
     }
 
     /** @param list<int>|null $programIds A handoff has one receiving program or belongs to its department office. */
@@ -150,16 +142,19 @@ class SystemNotificationAudience
         );
     }
 
-    private static function scopeIncomingHandoffs(Builder $query, User $user): Builder
+    private static function scopeStaffingTasks(Builder $query, User $user): Builder
     {
         if (! self::mayOpenInstructorAssignments($user)) {
-            return $query->whereNotIn('type', self::INCOMING_HANDOFFS);
+            return $query->whereNotIn('type', self::STAFFING_TASKS);
         }
 
         $writablePrograms = app(ScheduleAuthorizationService::class)->writableProgramIdsFor($user);
 
+        $query->where(fn ($ready) => $ready->whereNotIn('type', self::INCOMING_HANDOFFS)
+            ->orWhereNull('metadata->awaiting_vpaa_approval')->orWhere('metadata->awaiting_vpaa_approval', false));
+
         return $query->where(function (Builder $events) use ($user, $writablePrograms): void {
-            $events->whereNotIn('type', self::INCOMING_HANDOFFS);
+            $events->whereNotIn('type', self::STAFFING_TASKS);
             if ($user->isSecretaryOrDirector()) {
                 $events->orWhereNull('metadata->program_ids');
             }

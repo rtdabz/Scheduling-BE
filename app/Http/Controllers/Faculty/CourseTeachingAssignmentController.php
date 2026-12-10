@@ -558,28 +558,24 @@ class CourseTeachingAssignmentController extends Controller
         $source = $this->sourceLabel($courses, $actor);
         $target = $targetProgram?->shortLabel() ?? Departments::find($targetId)?->department_name ?? 'your department';
         $changedCourses = $courses->filter(fn (Course $course): bool => $course->wasChanged(['teaching_department_id', 'teaching_program_id', 'teaching_source_program_id']));
-        $count = $changedCourses->count();
-        if ($count > 0) {
-            $semesterId = (int) $request->attributes->get(AssignmentSemester::ATTRIBUTE)->id;
-            $waiting = $this->coursesWaitingForApproval($changedCourses->modelKeys(), $targetId, $targetProgramId, $semesterId);
-            $allWaiting = count($waiting) === $count;
-            $availability = match (true) {
-                $allWaiting => CrossDepartmentApprovalGate::INCOMING_MESSAGE,
-                $waiting !== [] => 'Approved offerings are available in Cross-Department. The rest are awaiting final VPAA approval.',
-                default => 'View Cross-Department.',
-            };
-            $this->notifications->notifyRoles(
-                ['secretary', 'program_head'],
-                'incoming_cross_department_courses',
-                'Cross-department courses assigned',
-                "{$source} assigned {$count} course".($count === 1 ? '' : 's')." to {$target}. {$availability}",
-                $actor,
-                $targetId,
-                $semesterId,
-                null,
-                ['course_ids' => $changedCourses->modelKeys(), 'source_department_id' => $actor?->department_id,
-                    'teaching_department_id' => $targetId, 'teaching_program_id' => $targetProgramId, 'awaiting_vpaa_approval' => $allWaiting],
-            );
+        $semesterId = (int) $request->attributes->get(AssignmentSemester::ATTRIBUTE)->id;
+        if ($changedCourses->isNotEmpty()) {
+            $ready = $changedCourses->whereIn('id', $this->staffableCourseIds($changedCourses->modelKeys(), $targetId, $targetProgramId, $semesterId));
+            if ($ready->isNotEmpty()) {
+                $count = $ready->count();
+                $this->notifications->notifyRoles(
+                    ['secretary', 'program_head'],
+                    'incoming_cross_department_courses',
+                    'Cross-department courses ready for staffing',
+                    "{$source} assigned {$count} course".($count === 1 ? '' : 's')." to {$target}. Assign instructors in Cross-Department.",
+                    $actor,
+                    $targetId,
+                    $semesterId,
+                    null,
+                    ['course_ids' => $ready->modelKeys(), 'source_department_id' => $actor?->department_id,
+                        'teaching_department_id' => $targetId, 'teaching_program_id' => $targetProgramId],
+                );
+            }
         }
 
         return response()->json(['course_ids' => $courses->pluck('id')->values()->all()]);
@@ -992,27 +988,26 @@ class CourseTeachingAssignmentController extends Controller
             $source = $this->sourceLabel(collect([$course]), $actor);
             $target = $course->teachingProgram?->shortLabel() ?? $course->teachingDepartment?->department_name;
             $semesterId = $this->activeSemester()?->id;
-            $waiting = $semesterId !== null
-                && $this->coursesWaitingForApproval([(int) $course->id], $teachingDepartmentId, $teachingProgramId, (int) $semesterId) !== [];
-            $availability = $waiting ? ' '.CrossDepartmentApprovalGate::INCOMING_MESSAGE : '';
-            $this->notifications->notifyRoles(
-                ['secretary', 'program_head'],
-                'incoming_cross_department_course',
-                'Cross-department course assigned',
-                "{$source} assigned {$course->course_code} to {$target}.{$availability}",
-                $actor,
-                $teachingDepartmentId,
-                $semesterId,
-                null,
-                [
-                    'course_id' => $course->id,
-                    'course_code' => $course->course_code,
-                    'source_department_id' => $course->department_id,
-                    'teaching_department_id' => $teachingDepartmentId,
-                    'teaching_program_id' => $teachingProgramId,
-                    'awaiting_vpaa_approval' => $waiting,
-                ],
-            );
+            if ($semesterId !== null
+                && $this->staffableCourseIds([$course->id], $teachingDepartmentId, $teachingProgramId, $semesterId) !== []) {
+                $this->notifications->notifyRoles(
+                    ['secretary', 'program_head'],
+                    'incoming_cross_department_course',
+                    'Cross-department course ready for staffing',
+                    "{$source} assigned {$course->course_code} to {$target}. Assign instructors in Cross-Department.",
+                    $actor,
+                    $teachingDepartmentId,
+                    $semesterId,
+                    null,
+                    [
+                        'course_id' => $course->id,
+                        'course_code' => $course->course_code,
+                        'source_department_id' => $course->department_id,
+                        'teaching_department_id' => $teachingDepartmentId,
+                        'teaching_program_id' => $teachingProgramId,
+                    ],
+                );
+            }
         }
 
         ApiCache::forgetGroups(['instructor_assignments.index', 'courses.index', 'initial.data']);
@@ -1021,17 +1016,16 @@ class CourseTeachingAssignmentController extends Controller
     }
 
     /** @param list<int> $courseIds @return list<int> */
-    private function coursesWaitingForApproval(array $courseIds, int $receivingDepartmentId, ?int $receivingProgramId, int $semesterId): array
+    private function staffableCourseIds(array $courseIds, int $receivingDepartmentId, ?int $receivingProgramId, int $semesterId): array
     {
         $rows = Schedule::query()->where('semester_id', $semesterId)->whereIn('course_id', $courseIds)
-            ->followsCourseDelegation()->with('section')->get()
+            ->followsCourseDelegation()->with(['section', 'faculty:id,status'])->get()
             ->filter(fn (Schedule $row): bool => (int) $row->department_id !== $receivingDepartmentId
                 || ($receivingProgramId !== null && (int) ($row->section?->program_id ?? $row->program_id) !== $receivingProgramId));
         $unapproved = array_fill_keys($this->approvalGate->unapprovedIncomingIds($rows, $receivingDepartmentId, $semesterId), true);
-        $ready = $rows->filter(fn (Schedule $row): bool => ! isset($unapproved[$row->id])
-            && in_array($row->status, SchedulingPolicy::INSTRUCTOR_ASSIGNED_STATUSES, true))->pluck('course_id');
-
-        return $rows->pluck('course_id')->unique()->diff($ready)->map('intval')->values()->all();
+        return $rows->filter(fn (Schedule $row): bool => ! isset($unapproved[$row->id])
+            && in_array($row->status, SchedulingPolicy::INSTRUCTOR_ASSIGNABLE_STATUSES, true)
+            && ! $row->hasAssignedInstructor())->pluck('course_id')->map('intval')->unique()->values()->all();
     }
 
     /**

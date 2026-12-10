@@ -1012,7 +1012,7 @@ class DepartmentScheduleController extends Controller
         if ($updated > 0) {
             $semester = Semester::query()->find($activeSemesterId);
             $this->notifications->notifyRoles(
-                ['dean', 'secretary', 'program_head'],
+                ['dean'],
                 'schedule_submitted',
                 'Schedule submitted for Dean review',
                 $this->notifications->departmentWorkflowMessage(
@@ -1449,9 +1449,7 @@ class DepartmentScheduleController extends Controller
                 : ' No sections remain for approval.';
         }
         $this->notifications->notifyRoles(
-            $withdrawalStage === 'vpaa_review'
-                ? ['vpaa', 'dean', 'secretary', 'program_head']
-                : ['dean', 'secretary', 'program_head'],
+            $withdrawalStage === 'vpaa_review' ? ['vpaa'] : ['dean'],
             'schedule_withdrawn',
             $reviewer !== null ? "Sections recalled from {$reviewer} review" : 'Schedule submission recalled',
             $message,
@@ -1524,6 +1522,7 @@ class DepartmentScheduleController extends Controller
             }
 
             $submission = $scope['submission'] ?? $this->createLegacySubmission($id, $semesterId, 'pending_vpaa', $scope['section_ids']);
+            $previouslyReady = $this->notifications->staffableTeachingHandoffs($id, $semesterId);
             $updated = Schedule::query()->whereKey($scope['meetings']->modelKeys())->update([
                 'status' => 'faculty_assignment',
                 'updated_at' => $now,
@@ -1541,6 +1540,7 @@ class DepartmentScheduleController extends Controller
             ], $submission->id);
 
             $this->queueReviewNotification($department, $submission, $user, $updated, 'vpaa', 'approved');
+            $this->notifications->queueReadyTeachingHandoffs($department, $semesterId, $user, $previouslyReady);
 
             return ['updated' => $updated, 'submission_id' => (int) $submission->id];
         });
@@ -1640,9 +1640,8 @@ class DepartmentScheduleController extends Controller
         $semester = Semester::query()->findOrFail($submission->semester_id);
         $reviewer = $stage === 'dean' ? 'Dean' : 'VPAA';
         $forwarded = $stage === 'dean' && $decision === 'approved';
-        $audience = ['dean', 'secretary', 'program_head'];
         $this->notifications->queueDecisionNotice(
-            $stage === 'vpaa' || $forwarded ? ['vpaa', ...$audience] : $audience,
+            $forwarded ? ['vpaa'] : ['secretary', 'program_head'],
             "schedule_{$decision}_by_{$stage}",
             "{$reviewer} {$decision} department schedule",
             $this->notifications->departmentWorkflowMessage(
