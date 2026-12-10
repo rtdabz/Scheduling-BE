@@ -34,7 +34,6 @@ use App\Http\Controllers\Rooms\RoomsController;
 use App\Http\Controllers\Scheduling\DepartmentScheduleController;
 use App\Http\Controllers\Scheduling\InitialDataController;
 use App\Http\Controllers\Scheduling\ScheduleAmendmentController;
-use App\Http\Controllers\Scheduling\ScheduleModificationController;
 use App\Http\Controllers\Scheduling\ScheduleConflictController;
 use App\Http\Controllers\Scheduling\ScheduleController;
 use App\Http\Controllers\Scheduling\ScheduleHistoryController;
@@ -273,12 +272,6 @@ Route::middleware(['auth:sanctum', 'active'])->group(function () {
     });
 
     Route::middleware('capability:schedule.approve_vpaa')->group(function () {
-        Route::middleware('role:vpaa')->prefix('schedule-submissions/{submission}/modification')->where(['submission' => '[0-9]+'])->group(function () {
-            Route::post('/', [ScheduleModificationController::class, 'start']);
-            Route::patch('{draft}', [ScheduleModificationController::class, 'move'])->whereUuid('draft');
-            Route::post('{draft}/confirm', [ScheduleModificationController::class, 'confirm'])->whereUuid('draft');
-            Route::delete('{draft}', [ScheduleModificationController::class, 'discard'])->whereUuid('draft');
-        });
         Route::get('schedule-amendments/vpaa', [ScheduleAmendmentController::class, 'vpaaQueue']);
         Route::post('schedule-amendments/{amendment}/vpaa', [ScheduleAmendmentController::class, 'vpaaReview'])->whereNumber('amendment');
         Route::post('departments/{id}/approve-by-vpaa', [DepartmentScheduleController::class, 'approveByVpaa']);

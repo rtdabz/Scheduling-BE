@@ -46,35 +46,37 @@ final class CourseAssignmentCurricula
             ->selectRaw('sections.department_id, sections.program_id, COALESCE(schedules.curriculum_id, sections.curriculum_id) as curriculum_id')
             ->distinct()->toBase()->get()->groupBy('department_id');
 
-        $applicable = $curricula->groupBy('department_id')->flatMap(function (Collection $options, int $departmentId) use ($sections): Collection {
+        $applicable = $curricula->groupBy('department_id')->flatMap(function (Collection $options, int $departmentId) use ($sections, $programId): Collection {
             $cohorts = $sections->get($departmentId);
             if ($cohorts === null) {
-                return $this->legacyOptions($options);
+                return $programId === null
+                    ? $options->groupBy('program_id')->flatMap($this->unambiguousLegacyOptions(...))
+                    : $this->unambiguousLegacyOptions($options);
             }
 
             return $cohorts->groupBy('program_id')->flatMap(function (Collection $programSections) use ($options): Collection {
-                $programId = $programSections->first()->program_id;
+                $cohortProgramId = $programSections->first()->program_id;
                 $selectable = $options->filter(fn (Curriculum $curriculum): bool => $curriculum->program_id === null
-                    || (int) $curriculum->program_id === (int) $programId);
+                    || (int) $curriculum->program_id === (int) $cohortProgramId);
                 $linked = $programSections->pluck('curriculum_id')->filter();
 
-                return $linked->isEmpty() ? $this->legacyOptions($selectable) : $selectable->whereIn('id', $linked);
+                return $linked->isEmpty()
+                    ? $this->unambiguousLegacyOptions($selectable)
+                    : $selectable->whereIn('id', $linked);
             });
         });
 
         return $curricula->whereIn('id', $applicable->pluck('id'))->values();
     }
 
-    private function legacyOptions(Collection $options): Collection
+    private function unambiguousLegacyOptions(Collection $options): Collection
     {
-        return $options->groupBy('program_id')->flatMap(static function (Collection $versions): Collection {
-            if ($versions->count() === 1) {
-                return $versions;
-            }
-            $inTerm = $versions->where('has_term_courses', true);
+        if ($options->count() === 1) {
+            return $options;
+        }
+        $inTerm = $options->where('has_term_courses', true);
 
-            return $inTerm->count() === 1 ? $inTerm : collect();
-        });
+        return $inTerm->count() === 1 ? $inTerm : collect();
     }
 
     /**

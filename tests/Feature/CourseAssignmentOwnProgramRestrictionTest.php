@@ -7,6 +7,7 @@ use App\Models\Course;
 use App\Models\Curriculum;
 use App\Models\Departments;
 use App\Models\Program;
+use App\Models\Sections;
 use App\Models\Semester;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -120,7 +121,9 @@ class CourseAssignmentOwnProgramRestrictionTest extends TestCase
 
         $this->assertNull($f['itCourse']->fresh()->teaching_department_id);
 
-        foreach ([$f['itCourse'], $f['sharedCourse']] as $course) {
+        $section = Sections::query()->where('program_id', $f['bsit']->id)->sole();
+        foreach ([[$f['itCourse'], $f['itCurriculum']], [$f['sharedCourse'], $f['sharedCurriculum']]] as [$course, $curriculum]) {
+            $section->update(['curriculum_id' => $curriculum->id]);
             $this->actingAs($f['itHead'])->postJson('/api/course-teaching-assignments/batch', [
                 'course_ids' => [$course->id],
                 'teaching_department_id' => $f['ccs']->id,
@@ -305,7 +308,7 @@ class CourseAssignmentOwnProgramRestrictionTest extends TestCase
         $sharedCourse = $course('GEC 101', $ccs);
         $soloCourse = $course('GEC 102', $solo);
 
-        $curriculum = function (Departments $dept, ?Program $program, array $courses): void {
+        $curriculum = function (Departments $dept, ?Program $program, array $courses): Curriculum {
             $curriculum = Curriculum::create([
                 'name' => 'Curriculum '.($program?->code ?? $dept->department_code),
                 'code' => 'CURR-'.($program?->code ?? $dept->department_code),
@@ -315,9 +318,11 @@ class CourseAssignmentOwnProgramRestrictionTest extends TestCase
             foreach ($courses as $c) {
                 DB::table('curriculum_course')->insert(['curriculum_id' => $curriculum->id, 'course_id' => $c->id, 'year_level' => '1', 'semester' => 1]);
             }
+
+            return $curriculum;
         };
-        $curriculum($ccs, $bsit, [$itCourse]);
-        $curriculum($ccs, null, [$sharedCourse]);
+        $itCurriculum = $curriculum($ccs, $bsit, [$itCourse]);
+        $sharedCurriculum = $curriculum($ccs, null, [$sharedCourse]);
         $curriculum($solo, $bsn, [$soloCourse]);
 
         $user = fn (string $role, Departments $dept, ?Program $program = null) => $this->grantCapabilities(User::factory()->create([
@@ -328,6 +333,7 @@ class CourseAssignmentOwnProgramRestrictionTest extends TestCase
             'ccs' => $ccs, 'solo' => $solo, 'cas' => $cas,
             'bsit' => $bsit, 'bscs' => $bscs, 'bsis' => $bsis, 'bsn' => $bsn,
             'itCourse' => $itCourse, 'sharedCourse' => $sharedCourse, 'soloCourse' => $soloCourse,
+            'itCurriculum' => $itCurriculum, 'sharedCurriculum' => $sharedCurriculum,
             'itHead' => $user('program_head', $ccs, $bsit),
             'csHead' => $user('program_head', $ccs, $bscs),
             'ccsSecretary' => $user('secretary', $ccs),

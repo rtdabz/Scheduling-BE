@@ -438,6 +438,25 @@ class CourseTeachingAssignmentTest extends TestCase
             ->assertOk()->assertJsonPath('curriculum_id', null)->assertJsonCount(0, 'courses');
     }
 
+    public function test_legacy_curriculum_fallback_considers_shared_and_program_versions_together(): void
+    {
+        $fixture = $this->fixture();
+        $programCurriculum = $this->curriculum($fixture['it']->id, 'active');
+        $programCurriculum->update(['program_id' => $fixture['program']->id]);
+        $this->place($programCurriculum, $fixture['major'], '1');
+
+        $url = '/api/course-teaching-assignments';
+        $this->actingAs($fixture['itSecretary'])->getJson($url)
+            ->assertOk()->assertJsonPath('curriculum_id', null)
+            ->assertJsonCount(0, 'curricula')->assertJsonCount(0, 'courses');
+
+        $programCurriculum->courses()->updateExistingPivot($fixture['major']->id, ['semester' => 2]);
+
+        $this->getJson($url)->assertOk()
+            ->assertJsonPath('curriculum_id', $fixture['curriculum']->id)
+            ->assertJsonCount(1, 'curricula')->assertJsonCount(3, 'courses');
+    }
+
     public function test_active_semester_switch_uses_the_recorded_curriculum_and_preserves_prior_assignments(): void
     {
         $fixture = $this->fixture();

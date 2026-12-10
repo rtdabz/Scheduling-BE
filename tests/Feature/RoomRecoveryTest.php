@@ -887,6 +887,24 @@ class RoomRecoveryTest extends TestCase
         $this->postJson($url.'/approve')->assertOk()->assertJsonPath('applied', true);
         $this->assertEquals($f['replacement']->id, $f['row']->fresh()->room_id);
         $this->assertSame($before[1], $online->fresh()->getRawOriginal());
+
+        $approved = $this->getJson('/api/room-recovery/transfers')->assertOk()
+            ->assertJsonPath('transfers.0.has_approved_timetable', true)->json('transfers.0.preview_schedules');
+        $unaffected->update(['day' => 'Thursday']);
+        $f['replacement']->update(['room_code' => 'R2 Renamed']);
+
+        $current = $this->getJson('/api/room-recovery/transfers')->assertOk()
+            ->assertJsonPath('transfers.0.changes.0.after.room', 'R2')->json('transfers.0.preview_schedules');
+        $this->assertCount(3, $approved);
+        $this->assertSame($approved, $current);
+
+        $legacy = RoomRecoveryPlan::findOrFail($plan['plan_id']);
+        $payload = $legacy->payload;
+        unset($payload['approved_timetable']);
+        $legacy->update(['payload' => $payload]);
+        $this->getJson('/api/room-recovery/transfers')->assertOk()
+            ->assertJsonPath('transfers.0.has_approved_timetable', false)
+            ->assertJsonCount(0, 'transfers.0.preview_schedules')->assertJsonCount(2, 'transfers.0.changes');
     }
 
     public function test_transfer_preview_uses_scoped_official_records_and_preserves_program_head_roles(): void

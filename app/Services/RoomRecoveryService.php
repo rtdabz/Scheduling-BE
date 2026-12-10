@@ -29,6 +29,7 @@ use App\Services\Scheduling\Support\SchedulingPolicy;
 use App\Services\Scheduling\Support\SchedulingSnapshotRepository;
 use App\Support\ApiCache;
 use Closure;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Collection as EloquentCollection;
 use Illuminate\Http\Request;
 use Illuminate\Support\Collection;
@@ -42,6 +43,16 @@ final class RoomRecoveryService
     private const ROOM_ONLY_STATUS = 'reassignment';
 
     private const TRANSFER_EDITABLE_STATUSES = [...Schedule::PLOTTING_EDITABLE_STATUSES, 'faculty_assignment', self::ROOM_ONLY_STATUS];
+
+    private const TRANSFER_SCHEDULE_FIELDS = [
+        'id', 'semester_id', 'section_id', 'course_id', 'department_id', 'room_id',
+        'day', 'start_time', 'end_time', 'mode', 'status', 'is_hybrid',
+        'split_group_id', 'meeting_type', 'meeting_index',
+    ];
+
+    private const TRANSFER_SECTION_FIELDS = 'id,section_name,year_level,semester,department_id,program_id,semester_id,status';
+
+    private const COMPLETED_TRANSFER_STATUSES = ['approved', 'applied'];
 
     public const WORKFLOW_APPLY = 'apply';
 
@@ -823,7 +834,11 @@ final class RoomRecoveryService
                 $this->assertProposalCurrent($plan, $groups, $source, $nextStep);
                 if ($approving) {
                     $enableSunday = $this->applyGroups($request, $plan, $groups, $current, $department, 'room_recovery_applied', 'Reviewed room reassignment');
-                    $this->recordDeanDecision($plan, $request->user(), 'approved', ['applied_at' => now(), 'applied_groups' => $selected]);
+                    $approvedTimetable = $this->approvedTimetable($plan, $current->pluck('section_id')->unique()->all());
+                    $this->recordDeanDecision($plan, $request->user(), 'approved', [
+                        'applied_at' => now(), 'applied_groups' => $selected,
+                        'payload' => [...$plan->payload, 'approved_timetable' => $approvedTimetable],
+                    ]);
                     $this->notifyTransfer($request, $plan, 'approved');
 
                     return ['message' => 'Room schedule reassignment approved and schedule changes applied.'
@@ -1047,6 +1062,24 @@ final class RoomRecoveryService
         $plan->forceFill(['actor_snapshots' => $snapshots])->save();
     }
 
+    private function transferTimetableRows(): Builder
+    {
+        return Schedule::with(['course:id,course_code,course_name,lecture_hours,lab_hours,units,course_category', 'room:id,room_code'])
+            ->select(self::TRANSFER_SCHEDULE_FIELDS)->orderBy('id');
+    }
+
+    private function approvedTimetable(RoomRecoveryPlan $plan, array $sectionIds): array
+    {
+        return $this->transferTimetableRows()
+            ->with(['section:'.self::TRANSFER_SECTION_FIELDS, 'section.program:id,code,name,major'])
+            ->where('semester_id', $plan->semester_id)->whereIn('section_id', $sectionIds)->get()
+            ->map(fn (Schedule $row): array => $row->only(self::TRANSFER_SCHEDULE_FIELDS) + [
+                'course' => $row->course?->toArray(),
+                'section' => $row->section?->toArray(),
+                'room' => $row->room?->toArray(),
+            ])->all();
+    }
+
     public function transfers(Request $request, ?int $semesterId, ?string $planId = null): array
     {
         $user = $request->user();
@@ -1066,46 +1099,54 @@ final class RoomRecoveryService
         $courses = Course::whereIn('id', $proposed->pluck('course_id')->unique())
             ->get(['id', 'course_code', 'course_name', 'lecture_hours', 'lab_hours', 'units', 'course_category'])->keyBy('id');
         $sections = Sections::with('program:id,code,name,major')->whereIn('id', $proposed->pluck('section_id')->unique())
-            ->get(['id', 'section_name', 'year_level', 'semester', 'department_id', 'program_id', 'semester_id', 'status'])->keyBy('id');
+            ->get(explode(',', self::TRANSFER_SECTION_FIELDS))->keyBy('id');
         $signatories = User::query()->where('is_active', true)
             ->where(fn ($query) => $query
                 ->where(fn ($scope) => $scope->whereIn('department_id', $plans->pluck('department_id')->unique())
                     ->whereIn('role', [...User::DEPARTMENT_OFFICE_ROLES, 'program_head', 'dean']))
                 ->orWhere('role', 'vpaa'))
             ->latest()->get(['id', 'name', 'role', 'department_id', 'program_id']);
-        // Requests print as complete section timetables, like Schedule Approval, including linked online sessions.
-        $timetables = Schedule::with(['course:id,course_code,course_name,lecture_hours,lab_hours,units,course_category', 'room:id,room_code'])
-            ->whereIn('section_id', $sections->keys())->whereIn('semester_id', $plans->pluck('semester_id')->unique())
-            ->orderBy('id')->get()->groupBy('section_id');
+        $livePlans = $plans->whereNotIn('status', self::COMPLETED_TRANSFER_STATUSES);
+        $liveSectionIds = $livePlans->flatMap(fn ($plan) => collect($plan->payload['groups'])
+            ->flatMap(fn ($group) => array_column($group['after'], 'section_id')))->unique();
+        $timetables = $this->transferTimetableRows()
+            ->whereIn('section_id', $liveSectionIds)->whereIn('semester_id', $livePlans->pluck('semester_id')->unique())
+            ->get()->groupBy('section_id');
 
         return $plans->map(function ($plan) use ($rooms, $courses, $sections, $signatories, $timetables) {
             // Transfers applied before the approval workflow recorded only their applied groups.
             $groups = collect($plan->payload['groups'])->whereIn('key', $plan->selected_groups ?? $plan->applied_groups ?? []);
             $meetings = collect($plan->payload['meetings'] ?? [])->keyBy('id');
-            $changes = $groups->flatMap(function ($group) use ($meetings, $rooms, $courses, $sections) {
+            $completed = in_array($plan->status, self::COMPLETED_TRANSFER_STATUSES, true);
+            $approvedTimetable = $plan->payload['approved_timetable'] ?? null;
+            $approvedRows = collect($approvedTimetable)->keyBy('id');
+            $changes = $groups->flatMap(function ($group) use ($meetings, $rooms, $courses, $sections, $approvedRows) {
                 $before = collect($group['before'])->keyBy('id');
 
                 // Linked online sessions stay listed beside the meeting they belong to.
-                return collect($group['after'])->map(function ($row) use ($before, $meetings, $rooms, $courses, $sections) {
+                return collect($group['after'])->map(function ($row) use ($before, $meetings, $rooms, $courses, $sections, $approvedRows) {
                     $original = $before[$row['id']];
                     $meeting = $meetings->get($row['id']);
+                    $approved = $approvedRows->get($row['id']);
+                    $row = $approved ?? $row;
                     $placement = fn ($value, $room) => ['room' => $room, 'day' => $value['day'],
                         'start_time' => $value['start_time'], 'end_time' => $value['end_time']];
-                    $proposedRoom = $row['mode'] === 'online' ? 'Online' : ($rooms[$row['room_id']] ?? 'Room TBA');
+                    $roomCode = $approved !== null ? ($approved['room']['room_code'] ?? null) : ($rooms[$row['room_id']] ?? null);
+                    $proposedRoom = $row['mode'] === 'online' ? 'Online' : ($roomCode ?? 'Room TBA');
 
                     return ['schedule_id' => $row['id'], 'mode' => $row['mode'], 'temporarily_online' => (bool) ($meeting['temporarily_online'] ?? false),
                         'course' => $meeting['course'] ?? 'Unknown course',
                         'section' => $meeting['section'] ?? 'Unknown section',
                         'before' => $placement($original, $meeting['room'] ?? 'Room TBA'),
                         'after' => $placement($row, $proposedRoom),
-                        'preview_schedule' => [...array_intersect_key($row, array_flip(['id', 'semester_id', 'section_id', 'course_id',
+                        'preview_schedule' => $approved ?? [...array_intersect_key($row, array_flip(['id', 'semester_id', 'section_id', 'course_id',
                             'department_id', 'room_id', 'day', 'start_time', 'end_time', 'mode', 'status', 'is_hybrid', 'meeting_type', 'meeting_index'])),
                             'course' => $courses->get($row['course_id']), 'section' => $sections->get($row['section_id']),
                             'room' => $row['mode'] === 'online' ? null : ['room_code' => $proposedRoom]]];
                 });
             })->values()->all();
             $proposals = $groups->flatMap(fn ($group) => $group['after'])->keyBy('id');
-            $previewSchedules = $proposals->pluck('section_id')->unique()
+            $previewSchedules = $completed ? ($approvedTimetable ?? []) : $proposals->pluck('section_id')->unique()
                 ->flatMap(fn ($sectionId) => $timetables->get($sectionId, collect()))->where('semester_id', $plan->semester_id)
                 ->map(function (Schedule $row) use ($proposals, $rooms, $sections) {
                     $proposal = $proposals->get($row->id);
@@ -1113,8 +1154,7 @@ final class RoomRecoveryService
                     $roomCode = $proposal ? ($rooms[$roomId] ?? null) : $row->room?->room_code;
                     $mode = $proposal['mode'] ?? $row->mode;
 
-                    return [...$row->only(['id', 'semester_id', 'section_id', 'course_id', 'department_id', 'room_id', 'day', 'start_time', 'end_time',
-                        'mode', 'status', 'is_hybrid', 'split_group_id', 'meeting_type', 'meeting_index']),
+                    return [...$row->only(self::TRANSFER_SCHEDULE_FIELDS),
                         ...($proposal ? array_intersect_key($proposal, array_flip(['room_id', 'mode', 'day', 'start_time', 'end_time'])) : []),
                         'course' => $row->course, 'section' => $sections->get($row->section_id),
                         'room' => $roomId === null || $mode === 'online' ? null : ['room_code' => $roomCode ?? 'Room TBA']];
@@ -1137,6 +1177,7 @@ final class RoomRecoveryService
                 'schedule_ids' => $groups->flatMap(fn ($group) => array_column($group['before'], 'id'))->unique()->values()->all(),
                 'enables_sunday' => $pending && ($plan->payload['include_sunday'] ?? false)
                     && ! $plan->department?->sunday_classes_enabled && $this->hasFlexibleSundayTransfer($groups),
+                ...($completed ? ['has_approved_timetable' => $approvedTimetable !== null] : []),
                 'changes' => $changes, 'preview_schedules' => $previewSchedules];
         })->all();
     }

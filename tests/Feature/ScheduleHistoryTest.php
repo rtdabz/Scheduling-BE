@@ -79,6 +79,38 @@ class ScheduleHistoryTest extends TestCase
         }
     }
 
+    public function test_past_vpaa_modifications_remain_available_as_history(): void
+    {
+        $vpaa = User::factory()->create(['role' => 'vpaa']);
+        $before = ['day' => 'Monday', 'start_time' => '08:00:00', 'end_time' => '09:00:00', 'room_name' => 'R1'];
+        $after = [...$before, 'day' => 'Tuesday', 'room_name' => 'R2'];
+        $version = ScheduleHistoryVersion::create([
+            'actor_user_id' => $vpaa->id,
+            'source' => 'schedule_modification',
+            'action' => 'schedule_modified_by_vpaa',
+            'reason' => 'Moved to another classroom.',
+            'change_summary' => ['placement_changes' => [['schedule_id' => 10, 'before' => $before, 'after' => $after]]],
+        ]);
+        ScheduleHistoryItem::create([
+            'history_version_id' => $version->id,
+            'original_schedule_id' => 10,
+            'before_snapshot' => $before,
+            'after_snapshot' => $after,
+            'snapshot_metadata' => ['room_name' => 'R2'],
+        ]);
+
+        $this->actingAs($vpaa, 'sanctum')->getJson('/api/schedule-history?type=approved')
+            ->assertOk()->assertJsonPath('data.0.id', $version->id);
+        $url = "/api/schedule-history/{$version->id}";
+        $this->getJson($url)->assertOk()
+            ->assertJsonPath('data.modification_reason', $version->reason)
+            ->assertJsonPath('data.snapshots.0.snapshot.day', 'Tuesday');
+        $this->getJson($url.'?placement_version=before')->assertOk()
+            ->assertJsonPath('data.snapshots.0.snapshot.day', 'Monday')
+            ->assertJsonPath('data.snapshots.0.room_name', 'R1');
+        $this->getJson($url.'/export')->assertOk();
+    }
+
     public function test_secretary_is_limited_to_their_department(): void
     {
         $departmentId = DB::table('departments')->insertGetId([
