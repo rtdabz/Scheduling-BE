@@ -555,6 +555,20 @@ class InstructorManagementTest extends TestCase
             ->assertJsonPath('message', 'An archived instructor already has this name in this department. Restore them from Archives instead of adding them again.');
     }
 
+    public function test_deactivation_requires_releasing_active_semester_assignments(): void
+    {
+        $f = $this->fixture();
+        $schedule = $this->schedule($f, ['status' => 'faculty_assignment']);
+        $url = "/api/faculties/{$f['faculty']->id}";
+
+        $this->actingAs($f['vpaa'])->putJson($url, ['status' => 'inactive'])->assertConflict();
+        $this->assertSame('active', $f['faculty']->refresh()->status);
+        $this->assertSame($f['faculty']->id, $schedule->refresh()->faculty_id);
+
+        $schedule->update(['faculty_id' => null]);
+        $this->putJson($url, ['status' => 'inactive'])->assertOk()->assertJsonPath('status', 'inactive');
+    }
+
     private function payload(array $f): array
     {
         return [

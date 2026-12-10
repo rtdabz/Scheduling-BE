@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Faculty;
 
 use App\Http\Controllers\Controller;
 use App\Models\Faculty;
+use App\Models\Schedule;
 use App\Models\Semester;
 use App\Services\FacultyDesignationService;
 use App\Services\FacultyLoadService;
@@ -271,14 +272,19 @@ class FacultyController extends Controller
         }
 
         DB::transaction(function () use ($faculty, $payload, $submitsDesignation, $designationIds): void {
+            Semester::lockPeriods();
+            $faculty = Faculty::query()->lockForUpdate()->findOrFail($faculty->id);
+            if (($payload['status'] ?? null) === 'inactive' && $faculty->status !== 'inactive' && $this->liveScheduleIds($faculty) !== []) {
+                abort(409, 'Reassign or clear all active-semester classes before deactivating this instructor.');
+            }
+
             // A new employment type changes the default hours; refuse it while
             // assigned classes would fall outside the new availability.
             if (isset($payload['employment_type']) && $payload['employment_type'] !== $faculty->employment_type) {
-                $current = Faculty::query()->whereKey($faculty->id)->lockForUpdate()->firstOrFail();
                 app(\App\Services\Scheduling\FacultyAvailabilityImpact::class)->assertNoneOutside(
-                    $current,
+                    $faculty,
                     (string) $payload['employment_type'],
-                    $current->availabilities()->get(),
+                    $faculty->availabilities()->get(),
                     'employment_type',
                 );
             }
@@ -344,7 +350,7 @@ class FacultyController extends Controller
             return [];
         }
 
-        return DB::table('schedules')
+        return Schedule::query()
             ->where('faculty_id', $faculty->id)
             ->where('semester_id', $semesterId)
             ->whereIn('status', SchedulingPolicy::INSTRUCTOR_ASSIGNED_STATUSES)

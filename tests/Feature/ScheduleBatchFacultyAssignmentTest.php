@@ -23,6 +23,36 @@ class ScheduleBatchFacultyAssignmentTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_inactive_instructor_cannot_complete_staffing_and_can_be_replaced(): void
+    {
+        $fixture = $this->fixture();
+        $schedule = $this->schedule($fixture, ['faculty_id' => $fixture['faculty']->id, 'faculty_assignment_done' => true]);
+        $instructorAccount = User::factory()->create(['role' => 'dean', 'department_id' => $fixture['department']->id]);
+        $fixture['faculty']->update(['user_id' => $instructorAccount->id]);
+        $vpaa = User::factory()->create(['role' => 'vpaa']);
+
+        $this->actingAs($fixture['user'])->getJson('/api/instructor-assignments')->assertOk()
+            ->assertJsonPath('schedules.0.faculty_id', $fixture['faculty']->id)
+            ->assertJsonPath('schedules.0.faculty_assignment_done', true);
+        $this->actingAs($vpaa)->patchJson("/api/user/{$instructorAccount->id}/status", ['is_active' => false])->assertOk();
+        $this->actingAs($fixture['user'])->getJson('/api/instructor-assignments')->assertOk()
+            ->assertJsonPath('schedules.0.faculty_id', null)
+            ->assertJsonPath('schedules.0.faculty_assignment_done', false);
+
+        $this->patchJson('/api/schedules/batch-faculty-done', ['ids' => [$schedule->id], 'done' => true])
+            ->assertUnprocessable();
+
+        $replacement = $fixture['faculty']->replicate(['user_id'])->fill(['first_name' => 'Replacement', 'status' => 'active']);
+        $replacement->save();
+        $this->patchJson('/api/schedules/batch-faculty', ['assignments' => [[
+            'schedule_ids' => [$schedule->id],
+            'faculty_id' => $replacement->id,
+        ]]])->assertOk();
+        $this->assertFalse($schedule->refresh()->faculty_assignment_done);
+        $this->patchJson('/api/schedules/batch-faculty-done', ['ids' => [$schedule->id], 'done' => true])->assertOk();
+        $this->assertTrue($schedule->refresh()->faculty_assignment_done);
+    }
+
     public function test_assigns_every_schedule_in_one_request(): void
     {
         $fixture = $this->fixture();

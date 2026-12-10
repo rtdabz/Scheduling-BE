@@ -44,9 +44,14 @@ final class RoomRecoveryService
 
     private const TRANSFER_EDITABLE_STATUSES = [...Schedule::PLOTTING_EDITABLE_STATUSES, 'faculty_assignment', self::ROOM_ONLY_STATUS];
 
-    private const TRANSFER_SCHEDULE_FIELDS = [
+    private const TRANSFER_SCHEDULE_COLUMNS = [
         'id', 'semester_id', 'section_id', 'course_id', 'department_id', 'room_id',
         'day', 'start_time', 'end_time', 'mode', 'status', 'is_hybrid',
+    ];
+
+    // Schedule exposes these split fields through its eager-loaded split relation.
+    private const TRANSFER_SCHEDULE_FIELDS = [
+        ...self::TRANSFER_SCHEDULE_COLUMNS,
         'split_group_id', 'meeting_type', 'meeting_index',
     ];
 
@@ -1065,7 +1070,7 @@ final class RoomRecoveryService
     private function transferTimetableRows(): Builder
     {
         return Schedule::with(['course:id,course_code,course_name,lecture_hours,lab_hours,units,course_category', 'room:id,room_code'])
-            ->select(self::TRANSFER_SCHEDULE_FIELDS)->orderBy('id');
+            ->select(self::TRANSFER_SCHEDULE_COLUMNS)->orderBy('id');
     }
 
     private function approvedTimetable(RoomRecoveryPlan $plan, array $sectionIds): array

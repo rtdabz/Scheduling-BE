@@ -81,7 +81,7 @@ final class ResolveScheduleConflict
 
             $assignmentGroup = $instructorOnly ? $this->assignmentMeetings->linked($target) : collect([$target]);
             if ($instructorOnly) {
-                $this->assignmentMeetings->reopenArchivedAssignments($assignmentGroup);
+                $this->assignmentMeetings->reopenUnavailableAssignments($assignmentGroup);
                 foreach ($assignmentGroup as $meeting) {
                     if ($error = SchedulingPolicy::instructorAssignmentEditError($meeting, $changes['faculty_id'])) {
                         throw new ConflictResolutionException($error);

@@ -27,7 +27,7 @@ final class ApprovedCourseProtection
     {
         $affected = Schedule::query()
             ->where('course_id', $courseId)
-            ->whereIn('status', SchedulingPolicy::VPAA_VISIBLE_STATUSES)
+            ->whereIn('status', [...Schedule::UNDER_REVIEW_STATUSES, ...SchedulingPolicy::VPAA_VISIBLE_STATUSES])
             ->whereHas('academicSemester', fn ($semester) => $semester->where('is_active', true))
             ->whereHas('section', fn ($section) => $section->where('status', 'active'))
             ->when($curriculumId !== null, fn ($query) => $query->where(fn ($scope) => $scope
@@ -41,13 +41,19 @@ final class ApprovedCourseProtection
                 'section_name' => $row->section->section_name,
                 'academic_year' => $row->academicSemester->academic_year,
                 'semester' => $row->academicSemester->semester,
-                'approval_status' => 'approved',
+                'approval_status' => in_array($row->status, Schedule::UNDER_REVIEW_STATUSES, true) ? 'pending review' : 'approved',
                 'schedule_status' => $row->status,
             ])->unique('section_id')->values();
 
         if ($affected->isNotEmpty()) {
+            $message = match (true) {
+                $affected->every(fn (array $section): bool => $section['approval_status'] === 'approved') => self::MESSAGE,
+                $affected->every(fn (array $section): bool => $section['approval_status'] === 'pending review') =>
+                    'Recall or return the affected schedules for revision before changing this course.',
+                default => 'Recall or return pending schedules for revision. VPAA-approved schedules require an authorized revision before this course can change.',
+            };
             throw new HttpResponseException(response()->json([
-                'message' => self::MESSAGE,
+                'message' => $message,
                 'error_code' => 'approved_course_locked',
                 'affected_sections' => $affected,
                 'blocking_sections' => $affected->pluck('section_name'),

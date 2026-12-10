@@ -101,7 +101,7 @@ class CourseTeachingAssignmentController extends Controller
         if ($activeSemester !== null) {
             $semesterId = (int) $activeSemester->id;
             $rows = $this->instructorWorkspace->query($semesterId, $departmentId, $programId)
-                ->delegatedTo($departmentId)->with(['course', 'section', 'faculty:id'])->get();
+                ->delegatedTo($departmentId)->with(['course', 'section', 'faculty:id,status'])->get();
             $visible = $this->instructorWorkspace->visible($request, $rows, $departmentId, $semesterId);
             $incomingRowsByCourse = $this->instructorWorkspace->incoming($visible, $departmentId)->groupBy('course_id');
         }
@@ -1068,7 +1068,7 @@ class CourseTeachingAssignmentController extends Controller
         }
 
         $schedules = Schedule::query()
-            ->with(['section:id,section_name', 'faculty:id,first_name,last_name', 'returnedFromDepartment:id,department_code,department_name', 'sectionTeachingDepartment:id,department_code,department_name', 'sectionTeachingProgram:id,code,name,major'])
+            ->with(['section:id,section_name', 'faculty:id,first_name,last_name,status', 'returnedFromDepartment:id,department_code,department_name', 'sectionTeachingDepartment:id,department_code,department_name', 'sectionTeachingProgram:id,code,name,major'])
             ->where('semester_id', $semester->id)
             ->where('department_id', $departmentId)
             ->when($programId !== null, fn ($query) => $query->where('program_id', $programId))

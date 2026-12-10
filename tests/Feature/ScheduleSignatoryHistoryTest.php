@@ -19,6 +19,7 @@ use App\Services\Scheduling\ScheduleSignatories;
 use Illuminate\Database\QueryException;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
+use PHPUnit\Framework\Attributes\TestWith;
 use Tests\TestCase;
 
 /**
@@ -354,6 +355,40 @@ class ScheduleSignatoryHistoryTest extends TestCase
         } catch (QueryException) {
             $this->assertSame($recorded, ScheduleSubmission::findOrFail($id)->signatories);
         }
+    }
+
+    public function test_course_hours_are_locked_during_both_approval_stages(): void
+    {
+        $course = Course::firstOrFail();
+        $office = $this->grantCapabilities(User::factory()->create(['role' => 'secretary', 'department_id' => $this->department->id]));
+        $submissionId = $this->submit();
+
+        $this->actingAs($office)->putJson("/api/courses/{$course->id}", ['lecture_hours' => 2])
+            ->assertConflict()->assertJsonPath('affected_sections.0.approval_status', 'pending review');
+        $this->actingAs($this->dean)->postJson($this->url('approve-by-dean'), $this->scheduleReviewPayload($submissionId, 'dean'))->assertOk();
+        $this->actingAs($office)->putJson("/api/courses/{$course->id}", ['lecture_hours' => 2])->assertConflict();
+        $this->assertSame(1, (int) $course->refresh()->lecture_hours);
+
+        $this->actingAs($this->vpaa)->postJson($this->url('return-by-vpaa'),
+            $this->scheduleReviewPayload($submissionId, 'vpaa') + ['rejection_reason' => 'Review the number of lecture hours.'])->assertOk();
+        $this->actingAs($office)->putJson("/api/courses/{$course->id}", ['lecture_hours' => 2])->assertOk();
+        $this->assertSame(2, (int) $course->refresh()->lecture_hours);
+    }
+
+    #[TestWith(['dean'])]
+    #[TestWith(['vpaa'])]
+    public function test_approval_refuses_course_hour_changes_since_the_submitted_snapshot(string $stage): void
+    {
+        $submissionId = $this->submit();
+        if ($stage === 'vpaa') {
+            $this->actingAs($this->dean)->postJson($this->url('approve-by-dean'), $this->scheduleReviewPayload($submissionId, 'dean'))->assertOk();
+        }
+
+        Course::query()->update(['lecture_hours' => 2]);
+        $this->actingAs($stage === 'dean' ? $this->dean : $this->vpaa)
+            ->postJson($this->url("approve-by-{$stage}"), $this->scheduleReviewPayload($submissionId, $stage))
+            ->assertUnprocessable()->assertJsonPath('error_code', 'course_hours_changed');
+        $this->assertSame("pending_{$stage}", ScheduleSubmission::findOrFail($submissionId)->status);
     }
 
     private function submit(): int

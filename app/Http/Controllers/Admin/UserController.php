@@ -8,6 +8,7 @@ use App\Http\Requests\User\StoreUserRequest;
 use App\Http\Requests\User\UpdateUserRequest;
 use App\Models\Faculty;
 use App\Models\Program;
+use App\Models\Semester;
 use App\Models\User;
 use App\Notifications\AccountInvitationNotification;
 use App\Services\AdministrativeRoleSlots;
@@ -106,6 +107,8 @@ class UserController extends Controller
         $emailChanged = $newEmail !== strtolower((string) $user->email);
 
         $this->withRoleSlotBackstop($validated, fn () => DB::transaction(function () use ($validated, $request, &$user, $emailChanged) {
+            // Account changes can change the linked instructor's availability for staffing.
+            Semester::lockPeriods();
             $this->ensureRoleSlotAvailable($validated, (bool) $validated['is_active'], $user->id, locked: true);
             $user = User::query()->whereKey($user->id)->lockForUpdate()->firstOrFail();
             AccountVersion::check($user, $validated['expected_version']);
@@ -165,6 +168,8 @@ class UserController extends Controller
         $validated = $request->validate(['is_active' => ['required', 'boolean']]);
         $scope = $user->only(['role', 'department_id', 'program_id']);
         $this->withRoleSlotBackstop($scope, fn () => DB::transaction(function () use ($request, &$user, $validated, $scope): void {
+            // Serialize the linked instructor status change with assignment completion.
+            Semester::lockPeriods();
             $this->roleSlots->lockScope($scope['role'], $scope['department_id'], $scope['program_id']);
             $user = User::query()->whereKey($user->id)->lockForUpdate()->firstOrFail();
             abort_unless($user->only(array_keys($scope)) === $scope, 409, 'The account assignment changed. Reload it before changing its status.');

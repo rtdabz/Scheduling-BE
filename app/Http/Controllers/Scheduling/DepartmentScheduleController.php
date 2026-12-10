@@ -42,7 +42,7 @@ class DepartmentScheduleController extends Controller
     private const SUBMITTABLE_STATUSES = ['draft', 'revision', 'completed', 'rejected', 'rejected_by_dean'];
 
     /** Only schedules still awaiting the Dean or the VPAA can be recalled; VPAA approval is final. */
-    private const WITHDRAWABLE_STATUSES = ['submitted', 'approved_by_dean', 'conditionally_approved'];
+    private const WITHDRAWABLE_STATUSES = Schedule::UNDER_REVIEW_STATUSES;
 
     private const REVIEW_STAGES = [
         'dean' => ['pending_dean', ['submitted']],
@@ -100,6 +100,33 @@ class DepartmentScheduleController extends Controller
                 .'. Return it for revision so the department can resolve '.($count === 1 ? 'it' : 'them').'.',
             'error_code' => 'open_conflicts',
             'conflicts' => array_map(static fn (ScheduleConflictCase $case): array => $case->toArray(), $conflicts),
+        ], 422);
+    }
+
+    /** Compare the configured hours, since a shorter meeting can be intentional. */
+    private function changedCourseHoursResponse(?ScheduleSubmission $submission, Collection $meetings): ?JsonResponse
+    {
+        if ($submission?->snapshot_version_id === null) {
+            return null;
+        }
+
+        $submitted = ScheduleHistoryItem::query()->where('history_version_id', $submission->snapshot_version_id)
+            ->whereIn('original_schedule_id', $meetings->modelKeys())
+            ->pluck('snapshot_metadata', 'original_schedule_id');
+        $changed = $meetings->loadMissing('course')->filter(function (Schedule $meeting) use ($submitted): bool {
+            $original = $submitted->get($meeting->id);
+            if (! isset($original['lecture_hours'], $original['lab_hours']) || $meeting->course === null) {
+                return false;
+            }
+
+            return (int) $original['lecture_hours'] !== (int) $meeting->course->lecture_hours
+                || (int) $original['lab_hours'] !== (int) $meeting->course->lab_hours;
+        });
+
+        return $changed->isEmpty() ? null : response()->json([
+            'message' => 'Course hours changed after submission. Return the schedule for revision so the department can review and re-plot the affected classes.',
+            'error_code' => 'course_hours_changed',
+            'section_ids' => $changed->pluck('section_id')->unique()->values(),
         ], 422);
     }
 
@@ -753,8 +780,8 @@ class DepartmentScheduleController extends Controller
 
         $rows = $this->instructorWorkspace->query($activeSemesterId, $departmentId, $programId)
             ->whereIn('status', SchedulingPolicy::INSTRUCTOR_ASSIGNABLE_STATUSES)
-            ->doesntHave('faculty')
-            ->with(['section', 'course', 'faculty:id'])
+            ->doesntHave('activeFaculty')
+            ->with(['section', 'course', 'faculty:id,status'])
             ->get();
         $visible = $this->instructorWorkspace->visible($request, $rows, $departmentId, $activeSemesterId);
 
@@ -853,15 +880,7 @@ class DepartmentScheduleController extends Controller
             }
 
             $readyStatuses = self::SUBMITTABLE_STATUSES;
-            $protectedStatuses = [
-                'submitted',
-                'approved_by_dean',
-                'conditionally_approved',
-                'approved',
-                'faculty_assignment',
-                'reassignment',
-                'finalized',
-            ];
+            $protectedStatuses = [...Schedule::UNDER_REVIEW_STATUSES, ...SchedulingPolicy::VPAA_VISIBLE_STATUSES];
             $readySectionIds = collect();
             $blockedYears = [];
             $incompleteSectionIds = [];
@@ -1066,6 +1085,9 @@ class DepartmentScheduleController extends Controller
             }
             $sectionIds = $scope['section_ids'];
 
+            if ($changedHours = $this->changedCourseHoursResponse($scope['submission'], $scope['meetings'])) {
+                return $changedHours;
+            }
             if (($openConflicts = $this->openConflictsIn($id, $sectionIds, $semesterId)) !== []) {
                 return $this->openConflictsResponse($openConflicts);
             }
@@ -1493,6 +1515,9 @@ class DepartmentScheduleController extends Controller
             $scope = $this->lockedReviewScope($id, $semesterId, $target, ['pending_vpaa'], ['approved_by_dean', 'conditionally_approved']);
             if ($scope === null) {
                 return $this->staleReviewResponse();
+            }
+            if ($changedHours = $this->changedCourseHoursResponse($scope['submission'], $scope['meetings'])) {
+                return $changedHours;
             }
             if (($openConflicts = $this->openConflictsIn($id, $scope['section_ids'], $semesterId)) !== []) {
                 return $this->openConflictsResponse($openConflicts);

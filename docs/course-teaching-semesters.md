@@ -90,12 +90,17 @@ the same semester as the validated target.
 
 New instructor selections require VPAA approval. A completed class must be
 reopened before replacing its instructor. Completing or reopening a class
-checks every linked meeting. Each meeting must have an instructor before the
+checks every linked meeting. Each meeting must have an active instructor before the
 class can be marked done. Finalized classes must go through schedule
 Reassignment before staffing can change. Clearing one existing assignment
 releases its completion flag. Local timetable editors may clear a retained
 instructor before approval. Cross-Department staffing requires the assignment
 stage, and section-wide clear skips completed classes.
+
+Reassign or clear the instructor's active-semester classes before deactivating
+their instructor profile. If a linked user account becomes inactive, staffing
+views flag its existing assignments for replacement. Account access can still
+be revoked immediately.
 
 Single and bulk instructor changes, section clear, completion and conflict
 resolution use the same meeting groups. A saved split group takes precedence.

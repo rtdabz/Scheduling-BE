@@ -16,6 +16,8 @@ class Schedule extends Model
 
     public const PLOTTING_EDITABLE_STATUSES = self::UNLOCKED_STATUSES;
 
+    public const UNDER_REVIEW_STATUSES = ['submitted', 'approved_by_dean', 'conditionally_approved'];
+
     /**
      * Schedules are never archived. Deleting a class removes it and every split row permanently;
      * Schedule History keeps its own snapshots and is not touched. Rows soft-deleted before this
@@ -32,7 +34,7 @@ class Schedule extends Model
         'section:id,section_name,year_level,semester,department_id,program_id,semester_id',
         'section.program:id,code',
         'course:id,course_code,course_name,lecture_hours,lab_hours,units,course_category,room_type_required,year_level,semester,department_id,teaching_department_id,teaching_program_id,program_id',
-        'faculty:id,first_name,last_name,middle_name,suffix,honorific_prefix,credentials,department_id,program_id',
+        'faculty:id,first_name,last_name,middle_name,suffix,honorific_prefix,credentials,department_id,program_id,status',
         'room:id,room_code,building,room_type,allow_lecture_usage,department_id',
         'department:id,department_name,department_code',
         'program',
@@ -335,9 +337,14 @@ class Schedule extends Model
         return $this->belongsTo(Faculty::class);
     }
 
+    public function activeFaculty()
+    {
+        return $this->belongsTo(Faculty::class, 'faculty_id')->where('status', 'active');
+    }
+
     public function hasAssignedInstructor(): bool
     {
-        return $this->faculty_id !== null && $this->faculty !== null;
+        return $this->faculty_id !== null && $this->faculty?->status === 'active';
     }
 
     public function room()

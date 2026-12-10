@@ -930,7 +930,7 @@ class ScheduleController extends Controller
                 403, ProgramCourseVisibility::ASSIGNED_ELSEWHERE);
             abort_unless($this->authorization->instructorIdsBelongToProgram($request, [$facultyId]),
                 422, ScheduleAuthorizationService::INSTRUCTOR_PROGRAM_FORBIDDEN_MESSAGE);
-            $this->assignmentMeetings->reopenArchivedAssignments($meetings);
+            $this->assignmentMeetings->reopenUnavailableAssignments($meetings);
             foreach ($meetings as $meeting) {
                 if ($error = SchedulingPolicy::instructorAssignmentEditError($meeting, $facultyId, allowRetainedRemoval: true)) {
                     abort(422, $error);
@@ -1583,7 +1583,7 @@ class ScheduleController extends Controller
             if (! $this->authorization->instructorIdsBelongToProgram($request, [$requestedFacultyId])) {
                 return response()->json(['message' => ScheduleAuthorizationService::INSTRUCTOR_PROGRAM_FORBIDDEN_MESSAGE], 422);
             }
-            $this->assignmentMeetings->reopenArchivedAssignments($facultySchedules);
+            $this->assignmentMeetings->reopenUnavailableAssignments($facultySchedules);
             foreach ($facultySchedules as $meeting) {
                 if ($error = SchedulingPolicy::instructorAssignmentEditError($meeting, $requestedFacultyId, allowRetainedRemoval: true)) {
                     return response()->json(['message' => $error], 422);
@@ -2235,7 +2235,7 @@ class ScheduleController extends Controller
             return response()->json(['message' => ScheduleAuthorizationService::MAJOR_INSTRUCTOR_FORBIDDEN_MESSAGE], 403);
         }
 
-        $this->assignmentMeetings->reopenArchivedAssignments($schedules);
+        $this->assignmentMeetings->reopenUnavailableAssignments($schedules);
         foreach ($validated['assignments'] as $assignment) {
             $facultyId = isset($assignment['faculty_id']) ? (int) $assignment['faculty_id'] : null;
             foreach ($schedules->only($assignment['schedule_ids']) as $schedule) {
@@ -2361,7 +2361,7 @@ class ScheduleController extends Controller
             return $waiting;
         }
         if ($validated['done'] && $schedules->loadMissing('faculty')->contains(fn (Schedule $schedule) => ! $schedule->hasAssignedInstructor())) {
-            return response()->json(['message' => 'Assign instructors to every schedule before marking done.'], 422);
+            return response()->json(['message' => 'Assign an active instructor to every class before marking done.'], 422);
         }
         $done = (bool) $validated['done'];
         $changed = $schedules->filter(fn (Schedule $row): bool => (bool) $row->faculty_assignment_done !== $done);

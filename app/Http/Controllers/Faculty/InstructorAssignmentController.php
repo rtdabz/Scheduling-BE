@@ -198,7 +198,7 @@ class InstructorAssignmentController extends Controller
         if ($linkedSchedules->contains(fn (Schedule $meeting): bool => ! $this->userCanManageInstructor($request, $meeting, $departmentId))) {
             return response()->json(['message' => 'You can only assign instructors for linked meetings your department teaches.'], 403);
         }
-        $this->assignmentMeetings->reopenArchivedAssignments($linkedSchedules);
+        $this->assignmentMeetings->reopenUnavailableAssignments($linkedSchedules);
         foreach ($linkedSchedules as $linkedSchedule) {
             if ($error = SchedulingPolicy::instructorAssignmentEditError($linkedSchedule, $facultyId)) {
                 return response()->json(['message' => $error], 422);
@@ -421,7 +421,7 @@ class InstructorAssignmentController extends Controller
                 || $this->approvalGate->unapprovedIncomingIds($group, $departmentId, $activeSemesterId) !== []) {
                 continue;
             }
-            $this->assignmentMeetings->reopenArchivedAssignments($group);
+            $this->assignmentMeetings->reopenUnavailableAssignments($group);
             if ($group->contains(fn (Schedule $meeting): bool => $meeting->faculty_assignment_done)) {
                 continue;
             }

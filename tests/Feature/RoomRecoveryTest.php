@@ -13,10 +13,10 @@ use App\Models\Schedule;
 use App\Models\Sections;
 use App\Models\Semester;
 use App\Models\User;
-use App\Services\Scheduling\Schedule\ScheduleAuthorizationService;
 use App\Services\RoomRecoveryService;
 use App\Services\ScheduleHistoryRecorder;
 use App\Services\Scheduling\Engine\RuleEngine;
+use App\Services\Scheduling\Schedule\ScheduleAuthorizationService;
 use App\Services\Scheduling\Support\SchedulingPolicy;
 use App\Services\SystemNotificationService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -857,6 +857,9 @@ class RoomRecoveryTest extends TestCase
         $plan = $this->preview($f);
         $url = '/api/room-recovery/plans/'.$plan['plan_id'];
         $this->postJson($url.'/submit', ['group_keys' => array_column($plan['groups'], 'key')])->assertOk();
+        $this->getJson('/api/room-recovery?include_schedules=0')->assertOk()
+            ->assertJsonPath('pending_count', 1)->assertJsonPath('schedules', [])
+            ->assertJsonPath('transfers.0.id', $plan['plan_id']);
         foreach ([$f['user'], $f['dean']] as $reviewer) {
             $details = $this->actingAs($reviewer)->getJson('/api/room-recovery/transfers')->assertOk();
             $details->assertJsonPath('transfers.0.changes.1.schedule_id', $online->id)
@@ -868,6 +871,9 @@ class RoomRecoveryTest extends TestCase
             $this->assertEquals($f['replacement']->id, $timetable[$f['row']->id]['room_id']);
             $this->assertNull($timetable[$online->id]['room']);
             $this->assertSame('online', $timetable[$online->id]['mode']);
+            $this->assertSame('details-pair', $timetable[$online->id]['split_group_id']);
+            $this->assertSame('lecture', $timetable[$online->id]['meeting_type']);
+            $this->assertSame(2, $timetable[$online->id]['meeting_index']);
             $this->assertSame('REC102', $timetable[$unaffected->id]['course']['course_code']);
             $this->assertSame('REC-1', $timetable[$unaffected->id]['section']['section_name']);
             $details->assertJsonPath('transfers.0.department_id', $f['department']->id)
@@ -890,6 +896,10 @@ class RoomRecoveryTest extends TestCase
 
         $approved = $this->getJson('/api/room-recovery/transfers')->assertOk()
             ->assertJsonPath('transfers.0.has_approved_timetable', true)->json('transfers.0.preview_schedules');
+        $approvedOnline = collect($approved)->firstWhere('id', $online->id);
+        $this->assertSame('details-pair', $approvedOnline['split_group_id']);
+        $this->assertSame('lecture', $approvedOnline['meeting_type']);
+        $this->assertSame(2, $approvedOnline['meeting_index']);
         $unaffected->update(['day' => 'Thursday']);
         $f['replacement']->update(['room_code' => 'R2 Renamed']);
 

@@ -65,16 +65,17 @@ class InstructorAssignmentMeetings
     /** @param BaseCollection<int, Schedule> $schedules */
     public function forWorkspace(BaseCollection $schedules): BaseCollection
     {
-        $archived = $this->classesWithArchivedInstructors($schedules)->keyBy(self::classKey(...));
+        $unstaffed = $this->classesWithUnavailableInstructors($schedules)->keyBy(self::classKey(...));
 
-        return $schedules->map(function (Schedule $schedule) use ($archived): Schedule {
-            if (! $archived->has(self::classKey($schedule))) {
+        return $schedules->map(function (Schedule $schedule) use ($unstaffed): Schedule {
+            if (! $unstaffed->has(self::classKey($schedule))) {
                 return $schedule;
             }
 
             $row = clone $schedule;
             if (! $row->hasAssignedInstructor()) {
                 $row->faculty_id = null;
+                $row->setRelation('faculty', null);
                 $row->pro_bono = false;
                 $row->pro_bono_confirmed = false;
             }
@@ -87,9 +88,9 @@ class InstructorAssignmentMeetings
     }
 
     /** Reopen affected classes when staffing is changed. Call inside the assignment write transaction. */
-    public function reopenArchivedAssignments(Collection $meetings): void
+    public function reopenUnavailableAssignments(Collection $meetings): void
     {
-        $classes = $this->classesWithArchivedInstructors($meetings);
+        $classes = $this->classesWithUnavailableInstructors($meetings);
         if ($classes->isEmpty()) {
             return;
         }
@@ -115,7 +116,7 @@ class InstructorAssignmentMeetings
      * @param  BaseCollection<int, Schedule>  $schedules
      * @return Collection<int, Schedule>
      */
-    private function classesWithArchivedInstructors(BaseCollection $schedules): Collection
+    private function classesWithUnavailableInstructors(BaseCollection $schedules): Collection
     {
         if ($schedules->isEmpty()) {
             return new Collection;
@@ -126,7 +127,7 @@ class InstructorAssignmentMeetings
         return Schedule::query()->whereIn('semester_id', $schedules->pluck('semester_id')->filter()->unique())
             ->whereIn('section_id', $schedules->pluck('section_id')->filter()->unique())
             ->whereIn('course_id', $schedules->pluck('course_id')->filter()->unique())
-            ->whereNotNull('faculty_id')->doesntHave('faculty')
+            ->whereNotNull('faculty_id')->whereDoesntHave('activeFaculty')
             ->distinct()->get(['semester_id', 'department_id', 'section_id', 'course_id'])
             ->filter(fn (Schedule $schedule): bool => $keys->has(self::classKey($schedule)));
     }

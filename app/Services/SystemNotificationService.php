@@ -225,7 +225,7 @@ class SystemNotificationService
             ->when($programId !== null, fn ($query) => $query->whereHas('section', fn ($section) => $section->where('program_id', $programId)));
 
         $total = (clone $query)->count();
-        $unassigned = (clone $query)->doesntHave('faculty')->count();
+        $unassigned = (clone $query)->doesntHave('activeFaculty')->count();
 
         $department = Departments::find($courseDepartmentId);
         if (! $department) {
@@ -349,7 +349,7 @@ class SystemNotificationService
             ->whereIn('course_id', $rows->pluck('course_id')->unique())
             ->whereIn('status', SchedulingPolicy::INSTRUCTOR_ASSIGNABLE_STATUSES)
             ->where(fn ($pending) => $pending->where('faculty_assignment_done', false)
-                ->orWhereNull('faculty_assignment_done')->orWhereDoesntHave('faculty'))
+                ->orWhereNull('faculty_assignment_done')->orWhereDoesntHave('activeFaculty'))
             ->distinct()->get(['semester_id', 'department_id', 'section_id', 'course_id'])
             ->map(InstructorAssignmentMeetings::classKey(...))->flip();
         $groups = $handoffs->reject(fn (array $handoff): bool => $unfinished->has(InstructorAssignmentMeetings::classKey($handoff['row'])))
