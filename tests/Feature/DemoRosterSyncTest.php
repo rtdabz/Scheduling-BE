@@ -43,7 +43,8 @@ class DemoRosterSyncTest extends TestCase
 
         $roster = json_decode(File::get($this->rosterFile), true, flags: JSON_THROW_ON_ERROR)['accounts'];
         $this->assertSame([$dean->id, $secretary->id, $head->id], array_column($roster, 'source_id'));
-        $this->assertSame(['source_id', 'name', 'role', 'department', 'program'], array_keys($roster[0]));
+        $this->assertSame(['source_id', 'role', 'department', 'program'], array_keys($roster[0]));
+        $this->assertStringNotContainsString($dean->name, File::get($this->rosterFile));
         $this->assertSame(['code' => 'BS', 'name' => 'Sample Program', 'major' => 'Sample Major'], $roster[2]['program']);
         $this->artisan('demo:sync-roster')->assertFailed();
     }
@@ -54,25 +55,30 @@ class DemoRosterSyncTest extends TestCase
         $this->artisan('demo:provision')->assertSuccessful();
         $cit = ['department_code' => 'CIT', 'department_name' => 'College of Information Technology'];
         $new = ['department_code' => 'NEW', 'department_name' => 'New Department'];
-        $dean = ['source_id' => 700, 'name' => 'Registered Dean', 'role' => 'dean', 'department' => $cit, 'program' => null];
-        $secretary = ['source_id' => 701, 'name' => 'Registered Secretary', 'role' => 'secretary', 'department' => $new, 'program' => null];
-        $head = ['source_id' => 702, 'name' => 'Registered Program Head', 'role' => 'program_head', 'department' => $new,
+        // Legacy exports may still contain names. Import uses only the appointment scope.
+        $dean = ['source_id' => 700, 'name' => 'Private Dean Name', 'role' => 'dean', 'department' => $cit, 'program' => null];
+        $secretary = ['source_id' => 701, 'role' => 'secretary', 'department' => $new, 'program' => null];
+        $head = ['source_id' => 702, 'role' => 'program_head', 'department' => $new,
             'program' => ['code' => 'BS', 'name' => 'Sample Program', 'major' => 'Sample Major'],
         ];
 
         File::put($this->rosterFile, json_encode(['accounts' => [$dean, $secretary, $head]], JSON_THROW_ON_ERROR));
         $this->artisan('demo:sync-roster')->assertSuccessful();
         $roster = collect($this->getJson('/api/demo/workspaces')->assertOk()->assertJsonCount(5, 'accounts')->json('accounts'));
-        $account = $roster->firstWhere('name', 'Registered Dean');
-        $this->assertTrue($roster->contains('name', 'Registered Program Head'));
-        $this->assertFalse($roster->contains('name', 'Demo Dean'));
-        $this->assertSame('Sample Major', $roster->firstWhere('name', 'Registered Program Head')['program']['major']);
+        $account = $roster->firstWhere('name', 'DEMO Dean (College of Information Technology)');
+        $this->assertNotNull($account);
+        $this->assertTrue($roster->contains('name', 'DEMO Secretary (New Department)'));
+        $this->assertTrue($roster->contains('name', 'DEMO VPAA'));
+        $this->assertStringStartsWith('DEMO Director (', $roster->firstWhere('role', 'director')['name']);
+        $this->assertFalse($roster->contains('name', 'Private Dean Name'));
+        $this->assertSame('Sample Major', $roster->firstWhere('name', 'DEMO Program Head (New Department)')['program']['major']);
 
         $session = $this->postJson('/api/demo/session', ['account_id' => $account['id']])->assertOk()
-            ->assertJsonPath('user.department.department_code', 'CIT')->assertJsonPath('user.role', 'dean')->assertJsonPath('user.email', null);
+            ->assertJsonPath('user.department.department_code', 'CIT')->assertJsonPath('user.role', 'dean')->assertJsonPath('user.email', null)
+            ->assertJsonPath('user.name', 'DEMO Dean (College of Information Technology)');
         $token = $session->json('token');
         $this->artisan('demo:sync-roster')->assertSuccessful();
-        $this->withToken($token)->getJson('/api/me')->assertOk();
+        $this->withToken($token)->getJson('/api/me')->assertOk()->assertJsonPath('name', 'DEMO Dean (College of Information Technology)');
         $this->app['auth']->forgetGuards();
         $this->flushHeaders();
 

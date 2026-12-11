@@ -7,10 +7,39 @@ use Illuminate\Contracts\Http\Kernel;
 use Illuminate\Foundation\Bootstrap\LoadConfiguration;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\File;
 use Tests\TestCase;
 
 class ProductionDemoSafetyTest extends TestCase
 {
+    public function test_legacy_demo_schema_stays_offline_until_rebuilt_without_names(): void
+    {
+        $directory = sys_get_temp_dir().'/wicars-demo-ready-'.bin2hex(random_bytes(8));
+        File::makeDirectory($directory, 0700);
+        config([
+            'demo.state_directory' => $directory,
+            'database.connections.demo.host' => '127.0.0.1',
+            'database.connections.demo.port' => '3306',
+            'database.connections.demo.database' => 'demo_fixture',
+            'database.connections.demo.username' => 'demo_fixture_user',
+        ]);
+
+        try {
+            DemoRuntime::markSchemaOwned();
+            File::copy($directory.'/demo-db.owned', $directory.'/demo-db.ready');
+
+            $this->assertTrue(DemoRuntime::ownsSchema());
+            $this->assertFalse(DemoRuntime::ready());
+
+            DemoRuntime::markReady(true);
+
+            $this->assertTrue(DemoRuntime::ready());
+        } finally {
+            File::delete([$directory.'/demo-db.owned', $directory.'/demo-db.ready']);
+            rmdir($directory);
+        }
+    }
+
     public function test_preflight_rejects_a_production_schema_before_opening_any_connection(): void
     {
         config([

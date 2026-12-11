@@ -62,14 +62,12 @@ class ProvisionDemoAccess extends Command
             $credentials = [];
             foreach ($campus['accounts'] as $account) {
                 $password = Str::random(24);
-                User::create([
-                    'name' => 'Demo '.$account['label'],
-                    'first_name' => 'Demo',
-                    'last_name' => $account['label'],
+                $department = $departments[$account['department']] ?? null;
+                User::create(DemoAccess::accountName($account['role'], $department?->department_name) + [
                     'username' => $account['username'],
                     'password' => $password,
                     'role' => $account['role'],
-                    'department_id' => ($departments[$account['department']] ?? null)?->id,
+                    'department_id' => $department?->id,
                     'program_id' => ($programs[$account['program']] ?? null)?->id,
                     'is_active' => true,
                 ]);

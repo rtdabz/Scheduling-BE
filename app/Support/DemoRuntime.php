@@ -12,6 +12,8 @@ final class DemoRuntime
 {
     public const MOUNT = '/demo-api';
 
+    private const READY_VERSION = 'anonymous-roster-v1';
+
     public static function mount(Request $request, Application $app): Request
     {
         if (! str_starts_with($request->getPathInfo(), self::MOUNT.'/api/')) {
@@ -117,7 +119,7 @@ final class DemoRuntime
 
     public static function ready(): bool
     {
-        return @file_get_contents(self::stateFile('demo-db.ready')) === self::fingerprint();
+        return @file_get_contents(self::stateFile('demo-db.ready')) === self::readyFingerprint();
     }
 
     public static function ownsSchema(): bool
@@ -134,7 +136,7 @@ final class DemoRuntime
     {
         $path = self::stateFile('demo-db.ready');
         if ($ready) {
-            File::replace($path, self::fingerprint(), 0600);
+            File::replace($path, self::readyFingerprint(), 0600);
         } elseif (is_file($path) && ! unlink($path)) {
             throw new RuntimeException('Could not mark the demo offline before reset.');
         }
@@ -145,6 +147,11 @@ final class DemoRuntime
         $connection = config('database.connections.demo');
 
         return hash('sha256', implode('|', [$connection['host'], $connection['port'], $connection['database'], $connection['username']]));
+    }
+
+    private static function readyFingerprint(): string
+    {
+        return self::READY_VERSION.':'.self::fingerprint();
     }
 
     private static function stateFile(string $name): string

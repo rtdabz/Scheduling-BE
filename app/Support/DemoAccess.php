@@ -3,6 +3,7 @@
 namespace App\Support;
 
 use App\Models\User;
+use App\Services\AdministrativeRoleSlots;
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\File;
@@ -35,6 +36,18 @@ class DemoAccess
     public static function campusSnapshot(): array
     {
         return json_decode(File::get(database_path('seeders/fixtures/demo-campus.json')), true, flags: JSON_THROW_ON_ERROR);
+    }
+
+    /** @return array{name: string, first_name: string, last_name: string} */
+    public static function accountName(string $role, ?string $departmentName = null): array
+    {
+        $title = $role === 'vpaa' ? 'VPAA' : AdministrativeRoleSlots::roleLabel($role);
+        if ($role !== 'vpaa' && $departmentName !== null && trim($departmentName) !== '') {
+            $departmentName = mb_substr(trim($departmentName), 0, 247 - mb_strlen($title));
+            $title .= " ({$departmentName})";
+        }
+
+        return ['name' => "DEMO {$title}", 'first_name' => 'DEMO', 'last_name' => $title];
     }
 
     /** @return Collection<int, User> */

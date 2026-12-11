@@ -58,11 +58,10 @@ class SyncDemoRoster extends Command
                 fn ($program) => $program->whereColumn('programs.department_id', 'users.department_id'),
             ))
             ->with(['department:id,department_code,department_name', 'program:id,code,name,major'])
-            ->orderBy('id')->get(['id', 'name', 'role', 'department_id', 'program_id']);
+            ->orderBy('id')->get(['id', 'role', 'department_id', 'program_id']);
 
         $rows = $accounts->map(fn (User $user): array => [
             'source_id' => $user->id,
-            'name' => $user->name,
             'role' => $user->role,
             'department' => $user->department->only(['department_code', 'department_name']),
             'program' => $user->role === 'program_head' ? $user->program->only(['code', 'name', 'major']) : null,
@@ -78,7 +77,6 @@ class SyncDemoRoster extends Command
         $roster = Validator::make(json_decode(File::get($path), true, flags: JSON_THROW_ON_ERROR), [
             'accounts' => ['present', 'array', 'list'],
             'accounts.*.source_id' => ['required', 'integer', 'min:1', 'distinct'],
-            'accounts.*.name' => ['required', 'string', 'max:255'],
             'accounts.*.role' => ['required', Rule::in(DemoAccess::ROSTER_ROLES)],
             'accounts.*.department' => ['required', 'array:department_code,department_name'],
             'accounts.*.department.department_code' => ['required', 'string', 'max:255'],
@@ -112,7 +110,9 @@ class SyncDemoRoster extends Command
                 if ($account->exists && $account->is_active && array_diff_assoc($scope, $account->only(array_keys($scope))) !== []) {
                     $this->deactivate($account);
                 }
-                $pending[] = [$account, $scope + ['name' => $row['name'], 'is_active' => true, 'allow_google_login' => false]];
+                $pending[] = [$account, $scope + DemoAccess::accountName($row['role'], $department->department_name) + [
+                    'is_active' => true, 'allow_google_login' => false,
+                ]];
             }
 
             foreach ($managed as $account) {

@@ -16,7 +16,7 @@ The production Laravel installation serves `/api` for university workspaces and 
 
 Create an empty database and a new database user in the hosting database panel. Grant that user migration and application privileges on the demo schema only. The preflight verifies the selected schema, authenticated account, and grants. It rejects reused production database details. Reset refuses an existing schema it did not initialize. Repeat resets of an initialized demo require `--force`.
 
-The demo bootstrap provides Laravel with only the dedicated demo connection. Demo authentication, cache, files, and queued jobs use their own storage. It suppresses outgoing mail and real-time broadcasts. The reset parent reads the eligible appointment roster from production and passes the existing private roster export to an isolated Artisan child. That child can migrate and seed only the demo schema. The roster transfers display names, roles, and department or program scope. Production credentials and tokens stay in their original database.
+The demo bootstrap provides Laravel with only the dedicated demo connection. Demo authentication, cache, files, and queued jobs use their own storage. It suppresses outgoing mail and real-time broadcasts. The reset parent reads the eligible appointment roster from production and passes the private roster export to an isolated Artisan child. That child can migrate and seed only the demo schema. The roster transfers roles and department or program scope and generates anonymous labels in the demo. Production names, credentials, and tokens stay in their original database.
 
 ## Deploy in order
 
@@ -56,6 +56,8 @@ WICARS_DEMO_RUNTIME=1 php artisan queue:work --queue=scheduling,default --stop-w
 For a subsequent roster refresh, use `php artisan demo:sync-roster --export` and then `WICARS_DEMO_RUNTIME=1 php artisan demo:sync-roster`. Initialization or reset replaces the demo’s contents with sample data and the current roster. Retain `storage/framework/demo-db.owned` and `storage/framework/demo-db.ready` across deployments so the host can recognize its initialized schema.
 
 ## Verification before release
+
+A demo initialized by a release that copied real names stays offline until the isolated schema is rebuilt. After confirming the demo data can be discarded, run the read-only check followed by `php artisan demo:reset --force`. The reset removes the old demo history and replaces the roster export with data that excludes names.
 
 - Verified locally with separate MariaDB schemas and restricted users. Initialization and reset preserved the regular records. A demo-only write was removed by the demo reset.
 - Verified locally with cached Laravel routes and configuration. The three registered roles opened their respective demo workspaces, demo and regular tokens were rejected across environments, and regular authentication remained available.
