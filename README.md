@@ -7,6 +7,31 @@
 <a href="https://packagist.org/packages/laravel/framework"><img src="https://img.shields.io/packagist/l/laravel/framework" alt="License"></a>
 </p>
 
+## WICARS demo access
+
+The demo uses a separate SQLite database with fictional departments, programs, and scheduling data. It creates five accounts with the regular application permissions for VPAA, Dean, Secretary, Program Head, and Director. The Secretary and Director are assigned to separate departments because they share a department office slot.
+
+From the backend directory, set up a fresh local demo. The provisioning command displays each account's generated password once.
+
+```powershell
+Copy-Item .env.demo.example .env.demo
+New-Item -ItemType File storage/app/wicars-demo.sqlite
+$env:APP_CONFIG_CACHE = 'bootstrap/cache/wicars-demo-config.php'
+php artisan key:generate --env=demo
+php artisan migrate --env=demo --no-interaction
+php artisan demo:provision --env=demo
+php artisan serve --env=demo --host=127.0.0.1 --port=8010 --no-reload
+```
+
+From the frontend directory in a separate terminal, point Vite at the demo API and start it.
+
+```powershell
+$env:VITE_API_BASE_URL = 'http://127.0.0.1:8010/api'
+npm run dev -- --host 127.0.0.1 --port 5175
+```
+
+Open [the demo sign-in page](http://127.0.0.1:5175/login). For background schedule generation, open another backend terminal, set the same `APP_CONFIG_CACHE` value, and run `php artisan queue:work --env=demo --queue=scheduling,default --tries=1`.
+
 ## About Laravel
 
 Laravel is a web application framework with expressive, elegant syntax. We believe development must be an enjoyable and creative experience to be truly fulfilling. Laravel takes the pain out of development by easing common tasks used in many web projects, such as:

@@ -2,6 +2,7 @@
 .DS_Store
 .env
 .env.backup
+.env.demo
 .env.migrate
 .env.production
 .phpactor.json
@@ -18,6 +19,7 @@
 /public/hot
 /public/storage
 /storage/*.key
+/storage/app/wicars-demo.sqlite*
 /storage/pail
 /vendor
 Homestead.json
