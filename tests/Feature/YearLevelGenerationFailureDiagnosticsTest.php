@@ -20,6 +20,7 @@ use App\Services\Scheduling\Recommendations\RecommendationEngine;
 use App\Services\Scheduling\Recommendations\RecommendationProvider;
 use App\Services\Scheduling\Recommendations\RecommendationResult;
 use App\Services\Scheduling\Recommendations\RecommendationSource;
+use App\Services\Scheduling\Support\DepartmentCourseRules;
 use App\Services\Scheduling\YearLevel\YearLevelScheduleGenerationService;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -822,6 +823,52 @@ class YearLevelGenerationFailureDiagnosticsTest extends TestCase
         }
 
         $this->assertSame(0, Schedule::query()->count());
+    }
+
+    public function test_saved_field_course_uses_a_field_room_through_preview_and_save(): void
+    {
+        Queue::fake();
+        ['user' => $user, 'semester' => $semester, 'department' => $department, 'section' => $section, 'course' => $course, 'room' => $lecture] = $this->patternFixture();
+        $course->update(['course_code' => 'PATH FIT 1']);
+        $lecture->update(['room_code' => 'NEE 204']);
+        $field = Rooms::create(['room_code' => 'FIELD', 'room_type' => 'field', 'status' => 'available']);
+        DepartmentCourseRules::put((int) $department->id, (int) $course->id, null, ['is_field' => true]);
+
+        $payload = [
+            'semester_id' => $semester->id,
+            'department_id' => $department->id,
+            'year_level' => 1,
+            'section_configs' => [['section_id' => $section->id, 'course_ids' => [$course->id]]],
+            'rule_overrides' => ['field_course_codes' => []],
+        ];
+
+        $sync = $this->actingAs($user)->postJson('/api/schedule-recommendations/year-level-preview', $payload)->assertOk();
+        $queued = $this->postJson('/api/schedule-recommendations/year-level-preview/queue', $payload)->assertAccepted();
+        Queue::pushed(GenerateYearLevelSchedulePreview::class)->first()->handle($this->app->make(YearLevelScheduleGenerationService::class));
+        $polled = $this->getJson('/api/schedule-recommendations/generation-runs/'.$queued->json('run_id'))
+            ->assertOk()->assertJsonPath('status', 'completed');
+
+        foreach ([$sync->json('schedules'), $polled->json('result.schedules')] as $rows) {
+            $this->assertSame(['field'], array_column($rows, 'mode'));
+            $this->assertSame([$field->id], array_column($rows, 'room_id'));
+        }
+
+        $this->assertDatabaseCount('schedules', 0);
+        $operation = $polled->json('result.schedules.0');
+        $operation['start_time'] = substr($operation['start_time'], 0, 5);
+        $operation['end_time'] = substr($operation['end_time'], 0, 5);
+        $this->postJson('/api/schedules/batch', [
+            'preserve_existing' => true,
+            'operations' => [[...$operation, 'room_id' => $lecture->id, 'mode' => 'on-site']],
+        ])->assertUnprocessable()->assertJsonFragment([
+            'rule' => 'room_type_match',
+            'message' => "Course PATH FIT 1 requires a 'field' room, but 'NEE 204' is a 'lecture' room.",
+        ]);
+        $this->postJson('/api/schedules/batch', [
+            'preserve_existing' => true,
+            'operations' => [$operation],
+        ])->assertSuccessful();
+        $this->assertDatabaseHas('schedules', ['course_id' => $course->id, 'mode' => 'field', 'room_id' => $field->id]);
     }
 
     /** @return array<string, mixed> */

@@ -129,9 +129,10 @@ final class DepartmentCourseRules
             ];
         }
 
+        // Save validation still enforces these department field requirements.
         $fieldCodes = array_flip(array_map(
             static fn ($code): string => SchedulingPolicy::normalizeCourseCode((string) $code),
-            $rules['field_course_codes'] ?? [],
+            [...self::fieldCourseCodes($departmentId), ...($rules['field_course_codes'] ?? [])],
         ));
         if ($fieldCodes !== [] && $scope !== []) {
             $codes = DB::table('courses')->whereIn('id', array_values($scope))->pluck('course_code', 'id');
