@@ -9,6 +9,8 @@
 
 ## WICARS demo access
 
+For a production deployment that shares the main Laravel install and `.env`, use the [dedicated MySQL demo runbook](docs/demo-production-deployment.md). The SQLite instructions below remain available for a standalone local demo.
+
 The demo uses a separate SQLite database with synthetic accounts matching the active institutional appointments, a snapshot of the academic catalog, and the existing room inventory. It provides five sample sections per year level in each academic department, distributed across its programs, and synthetic instructors for scheduling practice. Movement Competency Training and the BSIT practicum use the shared FIELD room in the demo. NSTP is represented as a teaching office with its existing Director scope.
 
 From the backend directory, set up a fresh local demo. The provisioning command also displays generated passwords for credential-based access to the demo API.
@@ -39,7 +41,7 @@ npm run dev -- --mode demo --host 127.0.0.1 --port 5175
 
 Open [the demo workspace picker](http://127.0.0.1:5175/demo), select a role and any available department and account options, then open the workspace. The regular frontend running on port 5173 links there from **Demo access** beside **Login**. For background schedule generation, open another backend terminal, set the same `APP_CONFIG_CACHE` value, and run `php artisan queue:work --env=demo --queue=scheduling,default --tries=1`.
 
-To link a hosted demo, set `VITE_DEMO_URL` on the regular frontend to the demo picker URL. Build the separate demo frontend with `npm run build -- --mode demo`, `VITE_API_BASE_URL` pointing at its demo API, and `VITE_PRIMARY_LOGIN_URL` pointing at the regular sign-in page. Set the demo API's `APP_URL`, `FRONTEND_URL`, and `CORS_ALLOWED_ORIGINS` for those hosts. Run it under `APP_ENV=demo` with its own SQLite database and application key. Demo visitors share the sample data and receive separate one-hour sessions.
+For standalone demo hosting, set `VITE_DEMO_URL` on the regular frontend to the demo picker URL. Build the separate demo frontend with `npm run build -- --mode demo`, `VITE_API_BASE_URL` pointing at its demo API, and `VITE_PRIMARY_LOGIN_URL` pointing at the regular sign-in page. Set `APP_URL`, `FRONTEND_URL`, and `CORS_ALLOWED_ORIGINS` for those hosts. Run the standalone backend under `APP_ENV=demo` with its own SQLite database and application key. Demo visitors share the sample data and receive separate one-hour sessions.
 
 The campus snapshot provisions starter accounts, 13 curricula, and 43 rooms. The picker groups the accounts by role, department, and program, including the Education majors. Departments with program-specific curricula use one active curriculum per program. Departments with a shared curriculum use one active department-wide version. The demo keeps the latest active Business Administration version and omits GEE 15 and MATH 1 from first-semester BSIT. The snapshot files live under `database/seeders/fixtures/`.
 

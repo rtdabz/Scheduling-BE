@@ -84,6 +84,19 @@ return [
             ]) : [],
         ],
 
+        'demo' => [
+            'driver' => 'mysql',
+            'host' => env('DB_DEMO_HOST', env('DB_HOST', '127.0.0.1')),
+            'port' => env('DB_DEMO_PORT', env('DB_PORT', '3306')),
+            'database' => env('DB_DEMO_DATABASE'),
+            'username' => env('DB_DEMO_USERNAME'),
+            'password' => env('DB_DEMO_PASSWORD'),
+            'charset' => 'utf8mb4',
+            'collation' => 'utf8mb4_unicode_ci',
+            'prefix' => '',
+            'strict' => true,
+        ],
+
         'pgsql' => [
             'driver' => 'pgsql',
             'url' => env('DB_URL'),

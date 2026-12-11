@@ -25,6 +25,10 @@ class DemoAccess
 
     public static function enabled(): bool
     {
+        if (DemoRuntime::active()) {
+            return DB::getDefaultConnection() === DemoDatabase::CONNECTION && DB::getDriverName() === 'mysql';
+        }
+
         return app()->environment('demo') && DB::getDriverName() === 'sqlite';
     }
 

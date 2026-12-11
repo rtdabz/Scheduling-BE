@@ -5,6 +5,7 @@ namespace App\Http\Middleware;
 use App\Models\User;
 use App\Support\CapabilityRegistry;
 use App\Support\DemoAccess;
+use App\Support\DemoRuntime;
 use Closure;
 use Illuminate\Http\Request;
 use Laravel\Sanctum\PersonalAccessToken;
@@ -15,6 +16,9 @@ class EnsureUserIsActive
     public function handle(Request $request, Closure $next): Response
     {
         $token = $request->user()?->currentAccessToken();
+        if (DemoRuntime::active() && (! $token instanceof PersonalAccessToken || $token->name !== DemoAccess::TOKEN_NAME)) {
+            return response()->json(['message' => 'Open a demo workspace to continue.'], 401);
+        }
         if ($token instanceof PersonalAccessToken && $token->name === DemoAccess::TOKEN_NAME && ! DemoAccess::enabled()) {
             return response()->json(['message' => 'Demo sessions require the demo environment.'], 401);
         }

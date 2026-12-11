@@ -28,7 +28,7 @@ class ProvisionDemoAccess extends Command
     public function handle(RoleSeeder $roles, DemoCitFacilitiesSeeder $citFacilities): int
     {
         if (! DemoAccess::enabled()) {
-            $this->error('Demo provisioning requires APP_ENV=demo and a separate SQLite database.');
+            $this->error('Demo provisioning requires the isolated demo runtime or a standalone SQLite demo.');
 
             return self::FAILURE;
         }

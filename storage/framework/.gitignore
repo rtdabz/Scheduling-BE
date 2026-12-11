@@ -1,4 +1,6 @@
 compiled.php
+demo-db.*
+demo-reset.lock
 config.php
 down
 events.scanned.php

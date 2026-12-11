@@ -1,6 +1,7 @@
 #!/usr/bin/env php
 <?php
 
+use App\Support\DemoRuntime;
 use Illuminate\Foundation\Application;
 use Symfony\Component\Console\Input\ArgvInput;
 
@@ -13,6 +14,16 @@ require __DIR__.'/vendor/autoload.php';
 /** @var Application $app */
 $app = require_once __DIR__.'/bootstrap/app.php';
 
-$status = $app->handleCommand(new ArgvInput);
+$input = new ArgvInput;
+if (getenv('WICARS_DEMO_RUNTIME') === '1') {
+    $command = $input->getFirstArgument();
+    if (! in_array($command, ['demo:reset', 'demo:sync-roster', 'queue:work'], true)) {
+        fwrite(STDERR, "This command is unavailable in the demo runtime.\n");
+        exit(1);
+    }
+    DemoRuntime::boot($app, worker: $command !== 'demo:reset');
+}
+
+$status = $app->handleCommand($input);
 
 exit($status);

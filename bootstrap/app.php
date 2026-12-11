@@ -1,6 +1,7 @@
 <?php
 
 use App\Support\SingleActiveSession;
+use App\Http\Middleware\RequireDemoApiAccess;
 use Illuminate\Auth\AuthenticationException;
 use Illuminate\Foundation\Application;
 use Illuminate\Foundation\Configuration\Exceptions;
@@ -24,6 +25,7 @@ return Application::configure(basePath: dirname(__DIR__))
             \App\Http\Middleware\ResolvePdfPreview::class,
         );
         $middleware->appendToGroup('api', [
+            RequireDemoApiAccess::class,
             \App\Http\Middleware\ConditionalGetJson::class,
             \App\Http\Middleware\IdempotentRequests::class,
         ]);

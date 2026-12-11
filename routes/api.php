@@ -49,8 +49,8 @@ use App\Http\Middleware\ResolvePdfPreview;
 use Illuminate\Support\Facades\Route;
 
 Route::post('/login', [AuthController::class, 'login'])->middleware('throttle:10,1');
-Route::get('/demo/workspaces', DemoWorkspaceController::class)->middleware('throttle:60,1,demo-workspaces:');
-Route::post('/demo/session', [AuthController::class, 'demoSession'])->middleware('throttle:10,1,demo-session:');
+Route::get('/demo/workspaces', DemoWorkspaceController::class)->name('demo.workspaces')->middleware('throttle:60,1,demo-workspaces:');
+Route::post('/demo/session', [AuthController::class, 'demoSession'])->name('demo.session')->middleware('throttle:10,1,demo-session:');
 Route::post('/forgot-password', [AuthController::class, 'forgotPassword'])->middleware('throttle:5,1');
 Route::post('/reset-password', [AuthController::class, 'resetPassword'])->middleware('throttle:5,1');
 Route::get('/auth/google/redirect', [AuthController::class, 'googleRedirect'])->middleware('throttle:20,1');

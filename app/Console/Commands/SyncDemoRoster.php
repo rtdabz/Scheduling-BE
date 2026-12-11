@@ -6,6 +6,7 @@ use App\Models\Departments;
 use App\Models\User;
 use App\Support\ApiCache;
 use App\Support\DemoAccess;
+use App\Support\DemoRuntime;
 use Illuminate\Console\Command;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\File;
@@ -23,8 +24,8 @@ class SyncDemoRoster extends Command
     public function handle(): int
     {
         $export = (bool) $this->option('export');
-        if ($export ? app()->environment('demo') : ! DemoAccess::enabled()) {
-            $this->error('Export from the regular application and import into the separate SQLite demo.');
+        if ($export ? app()->environment('demo') || DemoRuntime::active() : ! DemoAccess::enabled()) {
+            $this->error('Export from the regular application and import into the isolated demo.');
 
             return self::FAILURE;
         }
