@@ -1,7 +1,8 @@
 <?php
 
-use App\Support\SingleActiveSession;
+use App\Http\Middleware\RejectUnavailableDemo;
 use App\Http\Middleware\RequireDemoApiAccess;
+use App\Support\SingleActiveSession;
 use Illuminate\Auth\AuthenticationException;
 use Illuminate\Foundation\Application;
 use Illuminate\Foundation\Configuration\Exceptions;
@@ -20,6 +21,7 @@ return Application::configure(basePath: dirname(__DIR__))
         ['prefix' => 'api', 'middleware' => ['api', 'auth:sanctum', 'active']],
     )
     ->withMiddleware(function (Middleware $middleware) {
+        $middleware->append(RejectUnavailableDemo::class);
         $middleware->prependToPriorityList(
             \Illuminate\Contracts\Auth\Middleware\AuthenticatesRequests::class,
             \App\Http\Middleware\ResolvePdfPreview::class,

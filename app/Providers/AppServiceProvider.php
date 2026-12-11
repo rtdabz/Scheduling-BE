@@ -20,9 +20,9 @@ use App\Services\Scheduling\Support\SchedulingPolicy;
 use App\Services\Scheduling\Support\SchedulingQueryCounter;
 use App\Support\LiveUpdateRecorder;
 use App\Support\LiveUpdates;
+use Illuminate\Database\Events\QueryExecuted;
 use Illuminate\Http\Middleware\TrustProxies;
 use Illuminate\Queue\Events\JobProcessing;
-use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\ServiceProvider;
@@ -74,7 +74,7 @@ class AppServiceProvider extends ServiceProvider
         });
 
         $queryCounter = $this->app->make(SchedulingQueryCounter::class);
-        DB::listen(function ($query) use ($queryCounter): void {
+        Event::listen(QueryExecuted::class, function (QueryExecuted $query) use ($queryCounter): void {
             $queryCounter->record();
 
             if ((bool) config('app.performance_logging', false)) {

@@ -7,7 +7,7 @@ The production Laravel installation serves `/api` for university workspaces and 
 | Area | Files |
 | --- | --- |
 | Environment and database | `.env.example`, `config/database.php`, `config/demo.php`, `app/Support/DemoDatabase.php`, `storage/framework/.gitignore` |
-| Runtime and access | `app/Support/DemoRuntime.php`, `app/Support/DemoAccess.php`, `public/index.php`, `bootstrap/app.php`, `routes/api.php`, `app/Http/Middleware/RequireDemoApiAccess.php`, `app/Http/Middleware/EnsureUserIsActive.php` |
+| Runtime and access | `app/Support/DemoRuntime.php`, `app/Support/DemoAccess.php`, `public/index.php`, `bootstrap/app.php`, `routes/api.php`, `app/Http/Middleware/RejectUnavailableDemo.php`, `app/Http/Middleware/RequireDemoApiAccess.php`, `app/Http/Middleware/EnsureUserIsActive.php`, `app/Providers/AppServiceProvider.php` |
 | Initialization and worker entry | `artisan`, `app/Console/Commands/ResetDemoDatabase.php`, `app/Console/Commands/ProvisionDemoAccess.php`, `app/Console/Commands/SyncDemoRoster.php` |
 | Verification | `tests/Feature/ProductionDemoSafetyTest.php` and existing demo provisioning and roster tests |
 | Frontend repository | `src/lib/demoAccess.ts`, `src/lib/pdfPreview.ts`, `src/lib/sameSiteDemo.test.ts`, `README.md`, and rebuilt `dist/` |

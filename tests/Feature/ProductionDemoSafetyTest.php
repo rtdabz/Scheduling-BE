@@ -3,6 +3,8 @@
 namespace Tests\Feature;
 
 use App\Support\DemoRuntime;
+use Illuminate\Contracts\Http\Kernel;
+use Illuminate\Foundation\Bootstrap\LoadConfiguration;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Tests\TestCase;
@@ -46,5 +48,24 @@ class ProductionDemoSafetyTest extends TestCase
         $this->assertSame('https://api.example.test/demo-api/api/demo/workspaces?page=2', $mounted->fullUrl());
         $regular = Request::create('https://api.example.test/api/me');
         $this->assertSame($regular, DemoRuntime::mount($regular, $this->app));
+    }
+
+    public function test_disabled_demo_returns_json_even_with_a_bearer_token(): void
+    {
+        $app = require base_path('bootstrap/app.php');
+        $app->afterBootstrapping(LoadConfiguration::class, static function ($app): void {
+            $app['config']->set('demo.enabled', false);
+        });
+        $request = Request::create('https://api.example.test/demo-api/api/me', server: [
+            'SCRIPT_NAME' => '/index.php',
+            'SCRIPT_FILENAME' => '/public/index.php',
+            'HTTP_ACCEPT' => 'application/json',
+            'HTTP_AUTHORIZATION' => 'Bearer 1|fixture',
+        ]);
+
+        $response = $app->make(Kernel::class)->handle(DemoRuntime::mount($request, $app));
+
+        $this->assertSame(404, $response->getStatusCode());
+        $this->assertSame(['message' => 'Demo access is disabled.'], json_decode($response->getContent(), true));
     }
 }
