@@ -2,10 +2,12 @@
 
 namespace App\Models;
 
+use App\Support\DemoAccess;
 use Illuminate\Database\Eloquent\Collection as EloquentCollection;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Support\Collection;
+use Illuminate\Validation\ValidationException;
 
 class Curriculum extends Model
 {
@@ -22,6 +24,28 @@ class Curriculum extends Model
         'year_level', 'semester', 'lecture_units', 'lab_units', 'lecture_minutes', 'laboratory_minutes',
         'conversion_snapshot', 'prerequisites_text',
     ];
+
+    public function save(array $options = [])
+    {
+        if ($this->status !== 'active' || $this->department_id === null
+            || ! $this->isDirty(['status', 'department_id', 'program_id']) || ! DemoAccess::enabled()) {
+            return parent::save($options);
+        }
+
+        return $this->getConnection()->transaction(function () use ($options) {
+            $anotherIsActive = self::query()->active()->where('department_id', $this->department_id)
+                ->when($this->program_id !== null, fn ($query) => $query->where(
+                    fn ($scope) => $scope->whereNull('program_id')->orWhere('program_id', $this->program_id),
+                ))
+                ->when($this->exists, fn ($query) => $query->whereKeyNot($this->getKey()))->exists();
+
+            if ($anotherIsActive) {
+                throw ValidationException::withMessages(['status' => 'The demo allows one active curriculum for this department or program.']);
+            }
+
+            return parent::save($options);
+        }, 3);
+    }
 
     protected static function booted(): void
     {

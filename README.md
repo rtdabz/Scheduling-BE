@@ -9,9 +9,9 @@
 
 ## WICARS demo access
 
-The demo uses a separate SQLite database with fictional departments, programs, and scheduling data. It creates five accounts with the regular application permissions for VPAA, Dean, Secretary, Program Head, and Director. The Secretary and Director are assigned to separate departments because they share a department office slot.
+The demo uses a separate SQLite database with synthetic accounts matching the active institutional appointments, a snapshot of the academic catalog, and the existing room inventory. It provides five sample sections per year level in each academic department, distributed across its programs, and synthetic instructors for scheduling practice. Movement Competency Training and the BSIT practicum use the shared FIELD room in the demo. NSTP is represented as a teaching office with its existing Director scope.
 
-From the backend directory, set up a fresh local demo. The provisioning command displays each account's generated password once.
+From the backend directory, set up a fresh local demo. The provisioning command also displays generated passwords for credential-based access to the demo API.
 
 ```powershell
 Copy-Item .env.demo.example .env.demo
@@ -20,17 +20,34 @@ $env:APP_CONFIG_CACHE = 'bootstrap/cache/wicars-demo-config.php'
 php artisan key:generate --env=demo
 php artisan migrate --env=demo --no-interaction
 php artisan demo:provision --env=demo
-php artisan serve --env=demo --host=127.0.0.1 --port=8010 --no-reload
 ```
 
-From the frontend directory in a separate terminal, point Vite at the demo API and start it.
+Start the demo API from the backend directory. Use this command for an existing demo database as well.
+
+```powershell
+$env:APP_ENV = 'demo'
+$env:APP_CONFIG_CACHE = 'bootstrap/cache/wicars-demo-config.php'
+php -S 127.0.0.1:8010 -t public public/index.php
+```
+
+From the frontend directory in a separate terminal, start the dedicated demo frontend.
 
 ```powershell
 $env:VITE_API_BASE_URL = 'http://127.0.0.1:8010/api'
-npm run dev -- --host 127.0.0.1 --port 5175
+npm run dev -- --mode demo --host 127.0.0.1 --port 5175
 ```
 
-Open [the demo sign-in page](http://127.0.0.1:5175/login). For background schedule generation, open another backend terminal, set the same `APP_CONFIG_CACHE` value, and run `php artisan queue:work --env=demo --queue=scheduling,default --tries=1`.
+Open [the demo workspace picker](http://127.0.0.1:5175/demo), select a role and any available department and account options, then open the workspace. The regular frontend running on port 5173 links there from **Demo access** beside **Login**. For background schedule generation, open another backend terminal, set the same `APP_CONFIG_CACHE` value, and run `php artisan queue:work --env=demo --queue=scheduling,default --tries=1`.
+
+To link a hosted demo, set `VITE_DEMO_URL` on the regular frontend to the demo picker URL. Build the separate demo frontend with `npm run build -- --mode demo`, `VITE_API_BASE_URL` pointing at its demo API, and `VITE_PRIMARY_LOGIN_URL` pointing at the regular sign-in page. Set the demo API's `APP_URL`, `FRONTEND_URL`, and `CORS_ALLOWED_ORIGINS` for those hosts. Run it under `APP_ENV=demo` with its own SQLite database and application key. Demo visitors share the sample data and receive separate one-hour sessions.
+
+The campus snapshot provisions starter accounts, 13 curricula, and 43 rooms. The picker groups the accounts by role, department, and program, including the Education majors. Departments with program-specific curricula use one active curriculum per program. Departments with a shared curriculum use one active department-wide version. The demo keeps the latest active Business Administration version and omits GEE 15 and MATH 1 from first-semester BSIT. The snapshot files live under `database/seeders/fixtures/`.
+
+The registered roster replaces starter Deans, Secretaries, and Program Heads with demo-only accounts using the registered display names and academic assignments. The demo keeps its separate VPAA and Director workspaces. Passwords, email addresses, and production sessions are excluded from the export. Inactive or archived appointments stop appearing and their demo sessions are revoked after the next sync.
+
+For an initial refresh in a shared local checkout, run `php artisan demo:sync-roster --export` from the regular environment, then `php artisan demo:sync-roster --env=demo` from the demo environment. Both commands default to the private file under `storage/app/private/`. For continuous refreshes on a hosted deployment, set `DEMO_ROSTER_PATH` to a shared private file accessible by the two schedulers and run Laravel's scheduler in both environments. The regular scheduler exports the display roster every five minutes and the demo scheduler imports it. The demo API does not need a production database connection.
+
+To refresh an older demo to the campus catalog snapshot, provision a separate SQLite file and keep the previous demo file as a backup.
 
 ## About Laravel
 

@@ -8,6 +8,7 @@ use App\Models\User;
 use App\Services\AuthenticationAuditService;
 use App\Services\Scheduling\Schedule\ScheduleAuthorizationService;
 use App\Support\CapabilityRegistry;
+use App\Support\DemoAccess;
 use App\Support\SingleActiveSession;
 use Illuminate\Auth\Events\PasswordReset;
 use Illuminate\Auth\Passwords\PasswordBroker;
@@ -20,6 +21,7 @@ use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Password;
 use Illuminate\Support\Str;
+use Illuminate\Validation\Rule;
 use Illuminate\Validation\Rules\Password as PasswordRule;
 use Throwable;
 
@@ -69,6 +71,26 @@ class AuthController extends Controller
         }
 
         return $this->authenticatedResponse($request, $user, 'password');
+    }
+
+    public function demoSession(Request $request): JsonResponse
+    {
+        abort_unless(DemoAccess::enabled(), 404);
+
+        $selection = $request->validate([
+            'account_id' => ['required_without:role', 'integer', 'min:1', 'prohibits:role'],
+            'role' => ['required_without:account_id', 'string', Rule::in(array_keys(DemoAccess::USERNAMES))],
+        ]);
+        $user = DemoAccess::accounts(
+            isset($selection['account_id']) ? (int) $selection['account_id'] : null,
+            $selection['role'] ?? null,
+        )->first();
+
+        if (! $user || ! $this->capabilities->supportsRole($user->role)) {
+            return response()->json(['message' => 'This demo workspace is unavailable.'], 503);
+        }
+
+        return $this->authenticatedResponse($request, $user, 'demo')->header('Cache-Control', 'no-store');
     }
 
     public function googleRedirect(): JsonResponse
@@ -288,11 +310,13 @@ class AuthController extends Controller
     private function authenticatedResponse(Request $request, User $user, string $method): JsonResponse
     {
         $user->forceFill(['last_login_at' => now()])->save();
-        $token = $this->sessions->start($user, "wicars-{$method}")->plainTextToken;
+        $session = $method === 'demo'
+            ? $user->createToken(DemoAccess::TOKEN_NAME, expiresAt: now()->addHour())
+            : $this->sessions->start($user, "wicars-{$method}");
         $this->audit->record($request, 'login_succeeded', $user, ['method' => $method]);
 
         return response()->json([
-            'token' => $token,
+            'token' => $session->plainTextToken,
             'user' => $this->userPayload($user->fresh()),
         ]);
     }

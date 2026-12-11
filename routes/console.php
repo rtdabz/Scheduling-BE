@@ -15,6 +15,11 @@ Artisan::command('inspire', function () {
     $this->comment(Inspiring::quote());
 })->purpose('Display an inspiring quote');
 
+if (config('demo.roster_path')) {
+    Schedule::command(app()->environment('demo') ? 'demo:sync-roster' : 'demo:sync-roster --export')
+        ->everyFiveMinutes()->withoutOverlapping();
+}
+
 Schedule::command('cache:prune-expired')
     ->hourly()
     ->withoutOverlapping()

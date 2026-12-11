@@ -1,0 +1,703 @@
+{
+    "semester": {
+        "academic_year": "2026-2027",
+        "semester": "1st"
+    },
+    "departments": [
+        {
+            "code": "CAS",
+            "name": "College of Arts and Sciences"
+        },
+        {
+            "code": "CBA",
+            "name": "College of Business Administration"
+        },
+        {
+            "code": "CCJPS",
+            "name": "College of Criminal Justice and Public Safety"
+        },
+        {
+            "code": "CHM",
+            "name": "College of Hospitality Management"
+        },
+        {
+            "code": "CIT",
+            "name": "College of Information Technology"
+        },
+        {
+            "code": "CLIS",
+            "name": "College of Library and Information Science"
+        },
+        {
+            "code": "CMID",
+            "name": "College of Midwifery"
+        },
+        {
+            "code": "COED",
+            "name": "College of Education"
+        },
+        {
+            "code": "NSTP",
+            "name": "National Service Training Program"
+        }
+    ],
+    "programs": [
+        {
+            "key": "CAS/BAS",
+            "department": "CAS",
+            "code": "BAS",
+            "name": "Bachelor of Arts in Sociology",
+            "major": ""
+        },
+        {
+            "key": "COED/BEED",
+            "department": "COED",
+            "code": "BEED",
+            "name": "Bachelor in Elementary Education",
+            "major": ""
+        },
+        {
+            "key": "CLIS/BLIS",
+            "department": "CLIS",
+            "code": "BLIS",
+            "name": "Bachelor of Library in Information Science",
+            "major": ""
+        },
+        {
+            "key": "COED/BPED/Physical Education",
+            "department": "COED",
+            "code": "BPED",
+            "name": "Physical Education",
+            "major": "Physical Education"
+        },
+        {
+            "key": "CBA/BSBA",
+            "department": "CBA",
+            "code": "BSBA",
+            "name": "Bachelor of Science in Business Administration",
+            "major": ""
+        },
+        {
+            "key": "CCJPS/BSC",
+            "department": "CCJPS",
+            "code": "BSC",
+            "name": "Bachelor of Science in Criminology",
+            "major": ""
+        },
+        {
+            "key": "CAS/BSCD",
+            "department": "CAS",
+            "code": "BSCD",
+            "name": "Bachelor of Science in Community Development",
+            "major": ""
+        },
+        {
+            "key": "COED/BSED/English",
+            "department": "COED",
+            "code": "BSED",
+            "name": "Bachelor of Secondary Education",
+            "major": "English"
+        },
+        {
+            "key": "COED/BSED/Filipino",
+            "department": "COED",
+            "code": "BSED",
+            "name": "Bachelor of Secondary Education",
+            "major": "Filipino"
+        },
+        {
+            "key": "COED/BSED/Social Studies",
+            "department": "COED",
+            "code": "BSED",
+            "name": "Bachelor of Secondary Education",
+            "major": "Social Studies"
+        },
+        {
+            "key": "CHM/BSHM",
+            "department": "CHM",
+            "code": "BSHM",
+            "name": "Bachelor of Science in Hospitality Management",
+            "major": ""
+        },
+        {
+            "key": "CIT/BSIT",
+            "department": "CIT",
+            "code": "BSIT",
+            "name": "Bachelor of Science in Information Technology",
+            "major": ""
+        },
+        {
+            "key": "CMID/BSM",
+            "department": "CMID",
+            "code": "BSM",
+            "name": "Bachelor of Science in Midwifery",
+            "major": ""
+        }
+    ],
+    "accounts": [
+        {
+            "username": "demo.vpaa",
+            "role": "vpaa",
+            "label": "VPAA",
+            "department": null,
+            "program": null
+        },
+        {
+            "username": "demo.dean",
+            "role": "dean",
+            "label": "Dean",
+            "department": "CIT",
+            "program": null
+        },
+        {
+            "username": "demo.secretary",
+            "role": "secretary",
+            "label": "Secretary",
+            "department": "CIT",
+            "program": null
+        },
+        {
+            "username": "demo.program-head",
+            "role": "program_head",
+            "label": "Program Head",
+            "department": "CAS",
+            "program": "CAS/BAS"
+        },
+        {
+            "username": "demo.director",
+            "role": "director",
+            "label": "Director",
+            "department": "NSTP",
+            "program": null
+        },
+        {
+            "username": "demo.dean.cas",
+            "role": "dean",
+            "label": "CAS Dean",
+            "department": "CAS",
+            "program": null
+        },
+        {
+            "username": "demo.secretary.cas",
+            "role": "secretary",
+            "label": "CAS Secretary",
+            "department": "CAS",
+            "program": null
+        },
+        {
+            "username": "demo.program-head.bscd",
+            "role": "program_head",
+            "label": "Community Development Program Head",
+            "department": "CAS",
+            "program": "CAS/BSCD"
+        },
+        {
+            "username": "demo.secretary.cba",
+            "role": "secretary",
+            "label": "CBA Secretary",
+            "department": "CBA",
+            "program": null
+        },
+        {
+            "username": "demo.secretary.ccjps",
+            "role": "secretary",
+            "label": "CCJPS Secretary",
+            "department": "CCJPS",
+            "program": null
+        },
+        {
+            "username": "demo.dean.cba",
+            "role": "dean",
+            "label": "CBA Dean",
+            "department": "CBA",
+            "program": null
+        },
+        {
+            "username": "demo.dean.ccjps",
+            "role": "dean",
+            "label": "CCJPS Dean",
+            "department": "CCJPS",
+            "program": null
+        },
+        {
+            "username": "demo.secretary.cmid",
+            "role": "secretary",
+            "label": "CMID Secretary",
+            "department": "CMID",
+            "program": null
+        },
+        {
+            "username": "demo.dean.cmid",
+            "role": "dean",
+            "label": "CMID Dean",
+            "department": "CMID",
+            "program": null
+        },
+        {
+            "username": "demo.dean.chm",
+            "role": "dean",
+            "label": "CHM Dean",
+            "department": "CHM",
+            "program": null
+        },
+        {
+            "username": "demo.secretary.chm",
+            "role": "secretary",
+            "label": "CHM Secretary",
+            "department": "CHM",
+            "program": null
+        },
+        {
+            "username": "demo.secretary.clis",
+            "role": "secretary",
+            "label": "CLIS Secretary",
+            "department": "CLIS",
+            "program": null
+        },
+        {
+            "username": "demo.dean.clis",
+            "role": "dean",
+            "label": "CLIS Dean",
+            "department": "CLIS",
+            "program": null
+        },
+        {
+            "username": "demo.program-head.coedbsedenglish",
+            "role": "program_head",
+            "label": "COED BSED English Program Head",
+            "department": "COED",
+            "program": "COED/BSED/English"
+        },
+        {
+            "username": "demo.program-head.coedbeed",
+            "role": "program_head",
+            "label": "COED BEED Program Head",
+            "department": "COED",
+            "program": "COED/BEED"
+        },
+        {
+            "username": "demo.program-head.coedbsedsocial-studies",
+            "role": "program_head",
+            "label": "COED BSED Social Studies Program Head",
+            "department": "COED",
+            "program": "COED/BSED/Social Studies"
+        },
+        {
+            "username": "demo.program-head.coedbsedfilipino",
+            "role": "program_head",
+            "label": "COED BSED Filipino Program Head",
+            "department": "COED",
+            "program": "COED/BSED/Filipino"
+        },
+        {
+            "username": "demo.dean.coed",
+            "role": "dean",
+            "label": "COED Dean",
+            "department": "COED",
+            "program": null
+        },
+        {
+            "username": "demo.program-head.coedbpedphysical-education",
+            "role": "program_head",
+            "label": "COED BPED Physical Education Program Head",
+            "department": "COED",
+            "program": "COED/BPED/Physical Education"
+        },
+        {
+            "username": "demo.secretary.coed",
+            "role": "secretary",
+            "label": "COED Secretary",
+            "department": "COED",
+            "program": null
+        }
+    ],
+    "rooms": [
+        {
+            "code": "BA 201",
+            "building": "Building 1",
+            "type": "lecture",
+            "status": "available",
+            "allow_lecture_usage": false,
+            "department": "CBA",
+            "program": null
+        },
+        {
+            "code": "BA 202",
+            "building": "Building 1",
+            "type": "lecture",
+            "status": "available",
+            "allow_lecture_usage": false,
+            "department": "CBA",
+            "program": null
+        },
+        {
+            "code": "BA 203",
+            "building": "Building 1",
+            "type": "lecture",
+            "status": "available",
+            "allow_lecture_usage": false,
+            "department": "CBA",
+            "program": null
+        },
+        {
+            "code": "BA 204",
+            "building": "Building 1",
+            "type": "lecture",
+            "status": "available",
+            "allow_lecture_usage": false,
+            "department": "CBA",
+            "program": null
+        },
+        {
+            "code": "BA 205",
+            "building": "Building 1",
+            "type": "lecture",
+            "status": "available",
+            "allow_lecture_usage": false,
+            "department": "CBA",
+            "program": null
+        },
+        {
+            "code": "BA 206",
+            "building": "Building 1",
+            "type": "lecture",
+            "status": "available",
+            "allow_lecture_usage": false,
+            "department": "CBA",
+            "program": null
+        },
+        {
+            "code": "BA Simulation",
+            "building": "Building 1",
+            "type": "laboratory",
+            "status": "available",
+            "allow_lecture_usage": false,
+            "department": "CBA",
+            "program": null
+        },
+        {
+            "code": "BUILDING 6-101",
+            "building": "Building 6",
+            "type": "lecture",
+            "status": "available",
+            "allow_lecture_usage": false,
+            "department": "CMID",
+            "program": null
+        },
+        {
+            "code": "COLD KITCHEN",
+            "building": "Building 3",
+            "type": "laboratory",
+            "status": "not available",
+            "allow_lecture_usage": false,
+            "department": "CHM",
+            "program": null
+        },
+        {
+            "code": "CompLab1",
+            "building": "Building 4",
+            "type": "laboratory",
+            "status": "available",
+            "allow_lecture_usage": true,
+            "department": "CIT",
+            "program": null
+        },
+        {
+            "code": "CompLab2",
+            "building": "Building 4",
+            "type": "laboratory",
+            "status": "available",
+            "allow_lecture_usage": true,
+            "department": "CIT",
+            "program": null
+        },
+        {
+            "code": "CompLab3",
+            "building": "Building 4",
+            "type": "laboratory",
+            "status": "available",
+            "allow_lecture_usage": true,
+            "department": "CIT",
+            "program": null
+        },
+        {
+            "code": "CompLab4",
+            "building": "Building 4",
+            "type": "laboratory",
+            "status": "available",
+            "allow_lecture_usage": true,
+            "department": "CIT",
+            "program": null
+        },
+        {
+            "code": "Educ 101",
+            "building": "Building 2",
+            "type": "lecture",
+            "status": "available",
+            "allow_lecture_usage": false,
+            "department": "COED",
+            "program": "COED/BEED"
+        },
+        {
+            "code": "Educ 102",
+            "building": "Building 2",
+            "type": "lecture",
+            "status": "available",
+            "allow_lecture_usage": false,
+            "department": "COED",
+            "program": "COED/BPED/Physical Education"
+        },
+        {
+            "code": "Educ 103",
+            "building": "Building 2",
+            "type": "lecture",
+            "status": "available",
+            "allow_lecture_usage": false,
+            "department": "COED",
+            "program": null
+        },
+        {
+            "code": "Educ 104",
+            "building": "Building 2",
+            "type": "lecture",
+            "status": "available",
+            "allow_lecture_usage": false,
+            "department": "COED",
+            "program": null
+        },
+        {
+            "code": "Educ 105",
+            "building": "Building 2",
+            "type": "lecture",
+            "status": "available",
+            "allow_lecture_usage": false,
+            "department": "CLIS",
+            "program": null
+        },
+        {
+            "code": "FIELD",
+            "building": null,
+            "type": "field",
+            "status": "available",
+            "allow_lecture_usage": false,
+            "department": null,
+            "program": null
+        },
+        {
+            "code": "GF",
+            "building": "Building 5",
+            "type": "lecture",
+            "status": "available",
+            "allow_lecture_usage": false,
+            "department": "CLIS",
+            "program": null
+        },
+        {
+            "code": "HM 201",
+            "building": "Building 3",
+            "type": "lecture",
+            "status": "not available",
+            "allow_lecture_usage": false,
+            "department": "CHM",
+            "program": null
+        },
+        {
+            "code": "HM 202",
+            "building": "Building 3",
+            "type": "lecture",
+            "status": "available",
+            "allow_lecture_usage": false,
+            "department": "CHM",
+            "program": null
+        },
+        {
+            "code": "HM 203",
+            "building": "Building 3",
+            "type": "lecture",
+            "status": "not available",
+            "allow_lecture_usage": false,
+            "department": "CHM",
+            "program": null
+        },
+        {
+            "code": "HM 204",
+            "building": "Building 3",
+            "type": "lecture",
+            "status": "available",
+            "allow_lecture_usage": false,
+            "department": "CHM",
+            "program": null
+        },
+        {
+            "code": "HM 205",
+            "building": "Building 3",
+            "type": "lecture",
+            "status": "available",
+            "allow_lecture_usage": false,
+            "department": "CHM",
+            "program": null
+        },
+        {
+            "code": "HM Simulation",
+            "building": "Building 3",
+            "type": "laboratory",
+            "status": "available",
+            "allow_lecture_usage": false,
+            "department": "CHM",
+            "program": null
+        },
+        {
+            "code": "HOT KITCHEN",
+            "building": "Building 3",
+            "type": "laboratory",
+            "status": "available",
+            "allow_lecture_usage": false,
+            "department": "CHM",
+            "program": null
+        },
+        {
+            "code": "IT 105",
+            "building": "Building 4",
+            "type": "lecture",
+            "status": "not available",
+            "allow_lecture_usage": false,
+            "department": "CIT",
+            "program": null
+        },
+        {
+            "code": "Lib Bldg",
+            "building": "Building 5",
+            "type": "lecture",
+            "status": "available",
+            "allow_lecture_usage": false,
+            "department": "CLIS",
+            "program": null
+        },
+        {
+            "code": "NB 1",
+            "building": "New Building",
+            "type": "lecture",
+            "status": "available",
+            "allow_lecture_usage": false,
+            "department": "CIT",
+            "program": null
+        },
+        {
+            "code": "NEE 101",
+            "building": "NEE Building",
+            "type": "lecture",
+            "status": "available",
+            "allow_lecture_usage": false,
+            "department": "CMID",
+            "program": null
+        },
+        {
+            "code": "NEE 102",
+            "building": "NEE Building",
+            "type": "lecture",
+            "status": "available",
+            "allow_lecture_usage": false,
+            "department": "CMID",
+            "program": null
+        },
+        {
+            "code": "NEE 103",
+            "building": "NEE Building",
+            "type": "lecture",
+            "status": "available",
+            "allow_lecture_usage": false,
+            "department": "CMID",
+            "program": null
+        },
+        {
+            "code": "NEE 104",
+            "building": "NEE Building",
+            "type": "lecture",
+            "status": "available",
+            "allow_lecture_usage": false,
+            "department": "CMID",
+            "program": null
+        },
+        {
+            "code": "NEE 201",
+            "building": "NEE Building",
+            "type": "lecture",
+            "status": "available",
+            "allow_lecture_usage": false,
+            "department": "CAS",
+            "program": null
+        },
+        {
+            "code": "NEE 202",
+            "building": "NEE Building",
+            "type": "lecture",
+            "status": "available",
+            "allow_lecture_usage": false,
+            "department": "CAS",
+            "program": "CAS/BAS"
+        },
+        {
+            "code": "NEE 203",
+            "building": "NEE Building",
+            "type": "lecture",
+            "status": "available",
+            "allow_lecture_usage": false,
+            "department": "CAS",
+            "program": "CAS/BSCD"
+        },
+        {
+            "code": "NEE 204",
+            "building": "NEE Building",
+            "type": "lecture",
+            "status": "available",
+            "allow_lecture_usage": false,
+            "department": "CIT",
+            "program": null
+        },
+        {
+            "code": "NEE 301",
+            "building": "NEE Building",
+            "type": "lecture",
+            "status": "available",
+            "allow_lecture_usage": false,
+            "department": "COED",
+            "program": null
+        },
+        {
+            "code": "NEE 302",
+            "building": "NEE Building",
+            "type": "lecture",
+            "status": "available",
+            "allow_lecture_usage": false,
+            "department": "COED",
+            "program": null
+        },
+        {
+            "code": "NEE 303",
+            "building": "NEE Building",
+            "type": "lecture",
+            "status": "available",
+            "allow_lecture_usage": false,
+            "department": "COED",
+            "program": null
+        },
+        {
+            "code": "NEE 304",
+            "building": "NEE Building",
+            "type": "lecture",
+            "status": "available",
+            "allow_lecture_usage": false,
+            "department": "CLIS",
+            "program": null
+        },
+        {
+            "code": "ONLINE",
+            "building": null,
+            "type": "online",
+            "status": "available",
+            "allow_lecture_usage": false,
+            "department": null,
+            "program": null
+        }
+    ]
+}
