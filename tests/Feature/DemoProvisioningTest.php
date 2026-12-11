@@ -154,8 +154,12 @@ class DemoProvisioningTest extends TestCase
             'department_id' => $cit->id,
             'program_id' => Program::query()->where('code', 'BSIT')->value('id'),
         ]);
+        $legacyAccount = User::query()->where('username', 'demo.vpaa')->sole();
+        $legacyAccount->forceFill(['name' => 'Legacy Personal Name'])->save();
         $directory = $this->getJson('/api/demo/workspaces')->assertOk()
             ->assertJsonCount(25, 'accounts')->assertJsonCount(9, 'departments')->assertJsonPath('shared_rooms', 2)
+            ->assertJsonMissing(['name' => 'Legacy Personal Name'])
+            ->assertJsonFragment(['id' => $legacyAccount->id, 'name' => 'DEMO VPAA'])
             ->assertJsonMissing(['id' => $ordinary->id, 'name' => $ordinary->name])
             ->assertJsonMissing(['id' => $unlisted->id, 'name' => $unlisted->name])->json();
 

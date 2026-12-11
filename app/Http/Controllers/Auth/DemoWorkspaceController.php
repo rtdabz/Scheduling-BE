@@ -36,7 +36,7 @@ class DemoWorkspaceController extends Controller
         return response()->json([
             'accounts' => $accounts->map(fn (User $user): array => [
                 'id' => $user->id,
-                'name' => $user->name,
+                'name' => DemoAccess::accountName($user->role, $user->department?->department_name)['name'],
                 'role' => $user->role,
                 'department_id' => $user->department_id,
                 'program' => $user->program?->only(['id', 'code', 'name', 'major']),
